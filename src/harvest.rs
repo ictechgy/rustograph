@@ -94,6 +94,11 @@ pub struct DeclRef {
     /// 트레이트(`I: Iterator`)와 `F: FnMut() -> Result<u8, io::Error>`를 흔히 이름 붙이는 자리라, 넘어가면 하위 모듈의
     /// 그 이름이 크레이트 루트의 `trait Iterator`·`type Result<T>`로 거짓 간선을 달았다(rustc는 prelude로 푼다).
     pub root_fallback: bool,
+    /// 경로가 앞 `::`로 시작하는가 — [`path_segments`]가 버리는 구문 사실이다. `root_fallback`이 거짓인 자리(제네릭
+    /// bound)에서 쓴다: 2015 판에서 `::Tr`은 크레이트 루트 경로라 크레이트 루트에서 찾고([`ModTree::edition_2015`]), 2018
+    /// 판 이후의 `::dep`은 외부 크레이트라 선언 모듈의 같은 이름 아이템을 보지 않는다. 필드 타입·별칭 우변·매크로 본문은
+    /// 아직 이 구분을 쓰지 않는다.
+    pub leading_colon: bool,
     /// 소유 아이템의 선언 파일 — 같은 경로의 선언이 여럿이면 소스 인스턴스 ID로 옮길 때 쓴다.
     pub file: PathBuf,
     /// 소유 아이템의 파일 안 바이트 시작 위치(syn span, 속성 포함).
@@ -491,6 +496,7 @@ pub(crate) fn decls_with_markers<'a>(
                                     tentative: true,
                                     slot: DeclSlot::Any,
                                     root_fallback: true,
+                                    leading_colon: false,
                                     file: file.clone(),
                                     start: item.span().byte_range().start,
                                 });
@@ -1064,12 +1070,8 @@ pub fn decl_edges(refs: &[DeclRef], tree: &ModTree, dep_crates: &DepCrates) -> V
     for r in refs {
         // 이름공간은 경로의 자리가 정한다([`DeclSlot`]). `#[cfg]`로 갈린 대안 임포트를 지나면 대안마다 간선이고,
         // 간선은 거쳐 온 임포트의 조건을 함께 싣는다.
-        let resolve = if r.root_fallback {
-            ModTree::resolve_all
-        } else {
-            ModTree::resolve_all_scoped
-        };
-        for to in resolve_decl_path(tree, resolve, &r.module, &r.path, dep_crates, r.slot) {
+        let (resolve, module) = decl_resolver(tree, r);
+        for to in resolve_decl_path(tree, resolve, &module, &r.path, dep_crates, r.slot) {
             let cfg = with_import_cfg(&r.cfg, &to.cfg);
             if to.target == r.owner
                 || !seen.insert((
@@ -1091,6 +1093,33 @@ pub fn decl_edges(refs: &[DeclRef], tree: &ModTree, dep_crates: &DepCrates) -> V
         }
     }
     edges
+}
+
+/// 선언 참조 `r`을 풀 해석과 그 출발 모듈.
+///
+/// - 필드 타입·별칭 우변·매크로 본문([`DeclRef::root_fallback`])은 예전 해석 그대로 선언 모듈에서
+///   [`ModTree::resolve_all`]이다.
+/// - 제네릭 bound·기본값·where 절은 선언 모듈에서 크레이트 루트로 넘어가지 않는 [`ModTree::resolve_all_scoped`]다.
+///   다만 앞 `::` 경로([`DeclRef::leading_colon`])는 판에 따라 다르다. 2015 판에서 `::Tr`·`::m::Tr`은 크레이트 루트
+///   경로라 크레이트 루트 모듈에서 [`ModTree::resolve_all`]로 푼다(루트의 `extern crate`·`use`가 들인 이름도 루트에서
+///   보인다). 2018 판 이후의 `::dep::Tr`은 외부 크레이트라 [`ModTree::resolve_all_extern`]이다 — 선언 모듈에 같은 이름의
+///   `mod dep`이 있어도 그것이 아니다.
+///
+/// 판은 [`ModTree::edition_2015`]가 알려 준다(소스 수확은 cargo 메타데이터의 판으로 채운다 — 매니페스트에 판이 없으면
+/// cargo가 2015로 준다).
+fn decl_resolver(tree: &ModTree, r: &DeclRef) -> (ResolveFn, String) {
+    if r.root_fallback {
+        return (ModTree::resolve_all, r.module.clone());
+    }
+    if !r.leading_colon {
+        return (ModTree::resolve_all_scoped, r.module.clone());
+    }
+    let root = crate_of(&r.module);
+    if tree.edition_2015.contains(&root) {
+        (ModTree::resolve_all, root)
+    } else {
+        (ModTree::resolve_all_extern, r.module.clone())
+    }
 }
 
 /// 경로 하나를 이름공간 자리에서 해석하는 [`ModTree`] 메서드 — [`ModTree::resolve_all`]이나 크레이트 루트로 넘어가지
@@ -1275,12 +1304,12 @@ impl<'a> DeclOwner<'a> {
     /// 타입 이름으로 바꾼다. `root_fallback`은 [`DeclRef::root_fallback`]이다.
     fn push_paths(
         &self,
-        paths: Vec<(Vec<String>, PathPos)>,
+        paths: Vec<(Vec<String>, PathPos, bool)>,
         cfg: &Option<String>,
         root_fallback: bool,
         out: &mut Vec<DeclRef>,
     ) {
-        for (path, pos) in paths {
+        for (path, pos, leading_colon) in paths {
             let Some(slot) = decl_slot(&path, pos, &self.type_params, &self.const_params) else {
                 continue;
             };
@@ -1293,6 +1322,7 @@ impl<'a> DeclOwner<'a> {
                 tentative: false,
                 slot,
                 root_fallback,
+                leading_colon,
                 file: self.file.clone(),
                 start: self.start,
             });
@@ -1572,7 +1602,7 @@ pub fn signature_edges(b: &BodyItem, tree: &ModTree, dep_crates: &DepCrates) -> 
     for t in &b.signature_surface {
         let mut sv = DeclTypeVisitor::default();
         sv.visit_type(t);
-        for (p, pos) in sv.paths {
+        for (p, pos, _) in sv.paths {
             let Some(slot) = decl_slot(&p, pos, &type_params, &const_params) else {
                 continue;
             };
@@ -2465,8 +2495,8 @@ enum PathPos {
 /// ([`PathPos`])를 함께 적는다. 표현식 안의 타입(`size_of::<N>()`의 `N`)은 다시 타입 자리다.
 #[derive(Default)]
 struct DeclTypeVisitor {
-    /// (경로 세그먼트, 자리).
-    paths: Vec<(Vec<String>, PathPos)>,
+    /// (경로 세그먼트, 자리, 앞 `::`로 시작하는가).
+    paths: Vec<(Vec<String>, PathPos, bool)>,
     /// 지금 방문 중인 자리가 표현식 안인가.
     in_expr: bool,
 }
@@ -2498,7 +2528,7 @@ impl Visit<'_> for DeclTypeVisitor {
 
     fn visit_generic_argument(&mut self, arg: &syn::GenericArgument) {
         match bare_argument(arg) {
-            Some(name) => self.paths.push((vec![name], PathPos::BareArg)),
+            Some(name) => self.paths.push((vec![name], PathPos::BareArg, false)),
             None => syn::visit::visit_generic_argument(self, arg),
         }
     }
@@ -2509,7 +2539,8 @@ impl Visit<'_> for DeclTypeVisitor {
         } else {
             PathPos::Type
         };
-        self.paths.push((path_segments(p), pos));
+        self.paths
+            .push((path_segments(p), pos, p.leading_colon.is_some()));
         syn::visit::visit_path(self, p);
     }
 }

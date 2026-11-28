@@ -1151,6 +1151,99 @@ fn main() {
     assert!(analysis::cycles(&modules).cycles.is_empty());
 }
 
+/// 2015 판의 앞 `::` 경로(`T: ::Tr`, `T: ::m::MTr`, 별칭 `T: ::ATr`)는 크레이트 루트 경로다 — bound가 크레이트 루트로
+/// 넘어가지 않게 한 뒤에도 그 판에서는 루트에서 찾는다. 경로 세그먼트가 앞 `::`를 버려 그것을 잃던 때는 rustc가 경고하지
+/// 않는 세 트레이트를 `dead`가 냈다. 같은 이름의 `trait Tr`을 둔 하위 모듈의 `::Tr`도 루트의 것이다. 2018 판 이후의
+/// `::dep::DTr`은 외부 크레이트라, 하위 모듈에서든 같은 이름 `mod dep` 옆에서든 그 모듈이 아니다. rustc는 하위 모듈의
+/// `Tr`과 `mod dep`의 `DTr`만 쓰이지 않는다고 경고한다.
+#[test]
+fn edition_2015_leading_colon_bounds_resolve_from_the_crate_root() {
+    let ws = Workspace::new(
+        "leadcolon",
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = ['app15', 'app18', 'dep']\nresolver = '2'\n",
+            ),
+            (
+                "app15/Cargo.toml",
+                "[package]\nname='app15'\nversion='0.1.0'\nedition='2015'\n",
+            ),
+            (
+                "app15/src/main.rs",
+                r#"
+trait Tr {}
+impl Tr for u8 {}
+mod m { pub trait MTr {} impl MTr for u8 {} }
+trait ATr {}
+mod sub {
+    pub struct S<T: ::Tr>(pub T);
+    pub struct S2<T: ::m::MTr>(pub T);
+    #[allow(type_alias_bounds)]
+    pub type A<T: ::ATr> = Option<T>;
+}
+mod shadow {
+    pub trait Tr {}
+    pub struct Sh<T: ::Tr>(pub T);
+}
+fn main() {
+    let _ = (sub::S(1u8), sub::S2(1u8), shadow::Sh(1u8));
+    let _: sub::A<u8> = None;
+}
+"#,
+            ),
+            (
+                "app18/Cargo.toml",
+                "[package]\nname='app18'\nversion='0.1.0'\nedition='2021'\n\
+                 [dependencies]\ndep = { path = '../dep' }\n",
+            ),
+            (
+                "app18/src/main.rs",
+                r#"
+mod dep { pub trait DTr {} }
+mod sub { pub struct S<T: ::dep::DTr>(pub T); }
+struct R<T: ::dep::DTr>(T);
+fn main() { let _ = (sub::S(1u8), R(1u8)); }
+"#,
+            ),
+            (
+                "dep/Cargo.toml",
+                "[package]\nname='dep'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("dep/src/lib.rs", "pub trait DTr {}\nimpl<T> DTr for T {}\n"),
+        ],
+    );
+    let doc = symbols(ws.path());
+    for (from, to) in [
+        ("app15::sub::S", "app15::Tr"),
+        ("app15::sub::S2", "app15::m::MTr"),
+        ("app15::sub::A", "app15::ATr"),
+        ("app15::shadow::Sh", "app15::Tr"),
+        ("app18::sub::S", "dep::DTr"),
+        ("app18::R", "dep::DTr"),
+    ] {
+        assert!(
+            has_edge(&doc, from, to, EdgeKind::References),
+            "missing {from} -> {to}"
+        );
+    }
+    for (from, to) in [
+        ("app15::shadow::Sh", "app15::shadow::Tr"),
+        ("app18::sub::S", "app18::dep::DTr"),
+        ("app18::R", "app18::dep::DTr"),
+    ] {
+        assert!(
+            !doc.edges.iter().any(|e| e.from == from && e.to == to),
+            "{from} -> {to}"
+        );
+    }
+    let report = analysis::dead(&doc).unwrap();
+    assert_eq!(
+        unreachable_ids(&report),
+        ["app15::shadow::Tr", "app18::dep::DTr"]
+    );
+}
+
 /// 의존 크레이트를 타입 별칭으로만 쓰는 크레이트(`pub type Mine = Option<dep::Shared>;`)는 그 의존을 쓴다 —
 /// 별칭 우변을 수확하지 않던 때는 `deps`가 `unused: app -> dep`을 냈다(`cargo check`는 그 의존 없이는
 /// 컴파일되지 않는다). 별칭이 가리키는 의존 크레이트의 타입도 그 별칭에서 닿는다.

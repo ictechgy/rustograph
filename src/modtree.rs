@@ -583,7 +583,9 @@ impl ModTree {
     ///
     /// 그 넘어가기는 2015 판 `use` 경로(크레이트 기준)의 의미다. 2018 판 이후에는 어느 판에서든 `use`가 아닌 경로의
     /// 첫 세그먼트가 그 모듈의 이름·외부 크레이트·prelude이고, 2015 판도 `use`가 아닌 경로는 그 모듈 기준이다(크레이트
-    /// 루트는 앞 `::`로만 — 경로 세그먼트는 앞 `::`를 버린다). 그래서 하위 모듈의 `T: Iterator`·`F: FnMut() ->
+    /// 루트는 앞 `::`로만 — 경로 세그먼트는 앞 `::`를 버리니, 앞 `::` 경로는 호출자가 판에 따라 크레이트 루트에서
+    /// [`ModTree::resolve_all`]로, 2018 판 이후면 [`ModTree::resolve_all_extern`]으로 푼다:
+    /// [`crate::harvest::DeclRef::leading_colon`]). 그래서 하위 모듈의 `T: Iterator`·`F: FnMut() ->
     /// Result<u8, io::Error>`는 prelude의 것인데, 넘어가면 크레이트 루트의 `trait Iterator`·`type Result<T>`로 거짓
     /// 간선이 붙었다. 제네릭 bound·기본값·where 절이 쓴다([`crate::harvest::DeclRef::root_fallback`]). 다른 해석
     /// 자리는 아직 [`ModTree::resolve_all`]이다 — 넘어가기를 빼면 보존이 좁아져 반례 말뭉치 근거가 필요하다.
@@ -601,6 +603,24 @@ impl ModTree {
             ns.map_or(Want::Any, Want::Prefer),
             false,
         )
+    }
+
+    /// 2018 판 이후의 앞 `::` 경로(`::dep::Tr`)를 해석한다 — 첫 세그먼트는 외부 크레이트 이름뿐이라, 모듈 `from`의 이름
+    /// (같은 이름의 `mod dep`)도 크레이트 루트 아이템도 보지 않고 선언된 의존 별칭과 다른 워크스페이스 크레이트 루트만
+    /// 찾는다([`ModTree::resolve_unbound`]의 그 갈래). 경로 세그먼트는 앞 `::`를 버리니 호출자가 구별해 부른다 — 제네릭
+    /// bound·기본값·where 절이 쓴다([`crate::harvest::DeclRef::leading_colon`]).
+    pub(crate) fn resolve_all_extern(
+        &self,
+        from: &str,
+        segs: &[String],
+        dep_crates: &DepCrates,
+        ns: Option<Ns>,
+    ) -> Vec<Resolved> {
+        let Some((first, rest)) = segs.split_first() else {
+            return Vec::new();
+        };
+        let want = ns.map_or(Want::Any, Want::Prefer);
+        self.resolve_unbound(from, first, rest, dep_crates, want, false)
     }
 
     /// 경로 해석의 본체 — `want`는 마지막 세그먼트를 찾는 이름공간이다. 접두사 세그먼트는 늘 타입 이름공간이다.
