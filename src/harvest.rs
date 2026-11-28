@@ -1085,7 +1085,14 @@ fn resolve_decl_path(
 ) -> Vec<Resolved> {
     match slot {
         DeclSlot::Type => tree.resolve_all(module, path, dep_crates, Some(Ns::Type)),
-        DeclSlot::Value => tree.resolve_all(module, path, dep_crates, Some(Ns::Value)),
+        DeclSlot::Value => {
+            let found = tree.resolve_all(module, path, dep_crates, Some(Ns::Value));
+            if found.is_empty() {
+                decl_type_relative_prefix(tree, module, path, dep_crates)
+            } else {
+                found
+            }
+        }
         // 타입 이름공간에 묶인 것이 없으면 해석이 다른 이름공간으로 넘어가니, 그렇게 얻은 대상은 버린다.
         DeclSlot::TypeOrConstParam => tree
             .resolve_all(module, path, dep_crates, Some(Ns::Type))
@@ -1094,6 +1101,44 @@ fn resolve_decl_path(
             .collect(),
         DeclSlot::Any => tree.resolve_all(module, path, dep_crates, None),
     }
+}
+
+/// 값 이름공간에서 풀리지 않은 표현식 자리 경로(`[u8; S::K]`의 연관 상수, `[u8; E::B as usize]`의 배리언트,
+/// `[u8; S::len()]`의 연관 함수, `<S as Tr>::K`)의 앞부분 타입 — 마지막 세그먼트를 뺀 경로를 타입 이름공간에서
+/// 해석해 타입 아이템([`is_prefix_type`])만 남긴다. rustc는 그 경로를 앞부분 타입의 사용으로 본다. 연관 상수·배리언트는
+/// 정점이 없어 예전에는 아무것도 잇지 않았고, 그렇게만 쓰는 타입이 rustc 경고 없이 unreachable이었다. 본문의 타입
+/// 상대 경로(`BodyVisitor::type_relative_value`·`type_relative_call`)와 같은 앞부분 규칙이다 — 다른 이름공간으로
+/// 넘어간 해석(`use std::f64;` 옆 `fn f64`의 `f64::DIGITS`)은 버린다. 앞부분이 모듈이면(매크로가 만든 상수
+/// `m::G`) 잇지 않는다 — 본문은 호출이 아닌 경로에서만 모듈을 잇는데, 선언의 표현식 자리는 호출과 경로를 가르지
+/// 않는다. 앞부분 타입 아래의 메서드(`S::len`)는 잇지 않는다 — 선언 간선은 메서드 색인을 보지 않는다.
+fn decl_type_relative_prefix(
+    tree: &ModTree,
+    module: &str,
+    path: &[String],
+    dep_crates: &DepCrates,
+) -> Vec<Resolved> {
+    let Some((_, prefix)) = path.split_last().filter(|(_, prefix)| !prefix.is_empty()) else {
+        return Vec::new();
+    };
+    tree.resolve_all(module, prefix, dep_crates, Some(Ns::Type))
+        .into_iter()
+        .filter(|owner| is_prefix_type(tree, &owner.target))
+        .collect()
+}
+
+/// 정점 `id`가 타입 상대 경로(`Type::name`)의 앞부분으로 이을 타입인가 — 부모 모듈의 타입 이름공간 아이템
+/// (struct·enum·union·trait·타입 별칭)이고 모듈이 아니다. 아이템 표의 타입 이름에는 `mod`도 있어, 정점이 있는
+/// 모듈·순환이나 깊이로 건너뛴 모듈([`ModTree::skipped_mods`])·파일이 없어 싣지 않은 `mod`([`ModTree::unloaded_mods`])를
+/// 뺀다 — 뒤의 둘은 정점이 없어 이으면 유령 정점으로 가는 간선이다.
+fn is_prefix_type(tree: &ModTree, id: &str) -> bool {
+    !tree.modules.contains_key(id)
+        && !tree.skipped_mods.contains_key(id)
+        && !tree.unloaded_mods.contains(id)
+        && id.rsplit_once("::").is_some_and(|(parent, name)| {
+            tree.modules
+                .get(parent)
+                .is_some_and(|m| m.type_items.contains(name))
+        })
 }
 
 /// 정점 `id`가 타입 이름공간에 있을 수 있는가 — 부모 모듈의 타입 이름공간 아이템(struct·enum·union·trait·타입
@@ -1919,9 +1964,7 @@ impl BodyVisitor<'_> {
         for owner in self.path_prefix_owners(prefix) {
             if self.dep_crates.external.contains(owner.target.as_str()) {
                 resolved = true;
-            } else if self.type_item(&owner.target)
-                && !self.tree.modules.contains_key(&owner.target)
-            {
+            } else if is_prefix_type(self.tree, &owner.target) {
                 resolved = true;
                 hit |= self.push_associated(&owner, name);
             }
@@ -1932,12 +1975,13 @@ impl BodyVisitor<'_> {
         }
     }
 
-    /// [`Self::path_prefix_owners`] 가운데 타입(모듈·외부 크레이트가 아닌 타입 이름공간 아이템)만 — 타입 상대 경로의
-    /// 메서드 후보와 타입 간선을 다는 대상이다.
+    /// [`Self::path_prefix_owners`] 가운데 타입(모듈·외부 크레이트가 아닌 타입 이름공간 아이템 — [`is_prefix_type`])만
+    /// — 타입 상대 경로의 메서드 후보와 타입 간선을 다는 대상이다. 선언의 표현식 자리도 같은 판정을 쓴다
+    /// ([`decl_type_relative_prefix`]).
     fn path_prefix_types(&mut self, prefix: &[String]) -> Vec<Resolved> {
-        self.path_prefix_owners(prefix)
+        self.resolve_in(prefix, Ns::Type)
             .into_iter()
-            .filter(|ty| self.type_item(&ty.target) && !self.tree.modules.contains_key(&ty.target))
+            .filter(|ty| is_prefix_type(self.tree, &ty.target))
             .collect()
     }
 

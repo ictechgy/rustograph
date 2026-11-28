@@ -839,6 +839,98 @@ fn main() {
     assert!(report.findings.is_empty(), "{:?}", unreachable_ids(&report));
 }
 
+/// 선언 타입의 표현식 자리에서 값으로 풀리지 않는 `Type::ITEM`(연관 상수 `OnlyAssoc::K`, 배리언트 `E::B as usize`,
+/// const 연관 함수 `Sz::len()`, `<S as Tr>::K`, 별칭 앞부분 `Front::N`, 별칭의 const 기본값 `{ AlD::D }`)은 앞부분
+/// 타입을 이름 붙인다. rustc는 `Unused`·`fn f64`(과 배리언트 `A`)만 경고하는데 예전에는 그 타입들이 모두 unreachable이었다.
+/// 앞부분이 다른 이름공간으로 넘어간 해석(`use std::f64;` 옆 `fn f64`)과 모듈(그래프 밖 재노출 `m::MAX`)은 잇지 않는다.
+/// `#[cfg]`로 갈린 임포트를 앞부분으로 쓰면 대안마다 그 조건을 단 간선이다.
+#[test]
+fn expression_position_type_relative_paths_reference_the_prefix_type() {
+    let ws = Workspace::new(
+        "exprassoc",
+        &[
+            ("Cargo.toml", &manifest("exprassoc")),
+            (
+                "src/main.rs",
+                r#"
+#![allow(deprecated)]
+use std::f64;
+fn f64() {}
+struct OnlyAssoc;
+impl OnlyAssoc { const K: usize = 2; }
+enum E { A, B }
+struct H { a: [u8; OnlyAssoc::K], b: [u8; f64::DIGITS as usize], g: [u8; m::MAX as usize] }
+fn sig(x: [u8; E::B as usize]) -> usize { x.len() }
+struct AlD;
+impl AlD { const D: usize = 1; }
+type Al<const N: usize = { AlD::D }> = [u8; N];
+trait Tr { const K: usize; }
+struct S;
+impl Tr for S { const K: usize = 3; }
+struct Q { q: [u8; <S as Tr>::K] }
+struct Behind;
+impl Behind { const N: usize = 1; }
+type Front = Behind;
+struct R { r: [u8; Front::N] }
+struct Sz;
+impl Sz { const fn len() -> usize { 4 } }
+struct L { l: [u8; Sz::len()] }
+mod m { pub use std::u8::MAX; }
+mod u { pub struct Lim; impl Lim { pub const N: usize = 1; } }
+mod w { pub struct Lim; impl Lim { pub const N: usize = 1; } }
+#[cfg(unix)]
+use crate::u::Lim;
+#[cfg(windows)]
+use crate::w::Lim;
+struct F { f: [u8; Lim::N] }
+struct Unused;
+fn main() {
+    let h = H { a: [0; 2], b: [0; 15], g: [0; 255] };
+    let a: Al = [0; 1];
+    let q = Q { q: [0; 3] };
+    let r = R { r: [0; 1] };
+    let l = L { l: [0; 4] };
+    let f = F { f: [0; 1] };
+    let _ = (h.a, h.b, h.g, sig([0; 1]), a, q.q, r.r, l.l, f.f);
+}
+"#,
+            ),
+        ],
+    );
+    let doc = symbols(ws.path());
+    for (from, to, kind) in [
+        ("exprassoc::H", "exprassoc::OnlyAssoc", EdgeKind::References),
+        ("exprassoc::sig", "exprassoc::E", EdgeKind::Signature),
+        ("exprassoc::Al", "exprassoc::AlD", EdgeKind::References),
+        ("exprassoc::Q", "exprassoc::Tr", EdgeKind::References),
+        ("exprassoc::R", "exprassoc::Front", EdgeKind::References),
+        ("exprassoc::L", "exprassoc::Sz", EdgeKind::References),
+    ] {
+        assert!(has_edge(&doc, from, to, kind), "missing {from} -> {to}");
+    }
+    for (to, cfg) in [
+        ("exprassoc::u::Lim", "unix"),
+        ("exprassoc::w::Lim", "windows"),
+    ] {
+        assert!(
+            doc.edges.iter().any(|e| e.from == "exprassoc::F"
+                && e.to == to
+                && e.kind == EdgeKind::References
+                && e.cfg.as_deref() == Some(cfg)),
+            "missing exprassoc::F -> {to} under {cfg}"
+        );
+    }
+    assert!(!doc
+        .edges
+        .iter()
+        .any(|e| e.from == "exprassoc::H" && (e.to == "exprassoc::f64" || e.to == "exprassoc::m")));
+    let report = analysis::dead(&doc).unwrap();
+    assert_eq!(
+        unreachable_ids(&report),
+        ["exprassoc::Unused", "exprassoc::f64"]
+    );
+}
+
 /// 의존 크레이트를 타입 별칭으로만 쓰는 크레이트(`pub type Mine = Option<dep::Shared>;`)는 그 의존을 쓴다 —
 /// 별칭 우변을 수확하지 않던 때는 `deps`가 `unused: app -> dep`을 냈다(`cargo check`는 그 의존 없이는
 /// 컴파일되지 않는다). 별칭이 가리키는 의존 크레이트의 타입도 그 별칭에서 닿는다.
