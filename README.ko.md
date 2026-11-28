@@ -418,12 +418,16 @@ rustc처럼 자리대로 풉니다 — 타입 자리는 타입 이름공간이 �
 풀리는 앞부분(`use std::f64;` 옆 `fn f64`의 `f64::DIGITS`)과 모듈 앞부분(매크로가 `m` 안에 만든 상수의 `m::G` —
 본문의 호출이 아닌 경로라면 잇습니다)도 잇지 않습니다. 제네릭 bound·기본값·`where` 절은 타입 별칭·struct·enum·union의
 것만 수확합니다 — trait(제네릭·supertrait·연관 타입)·fn·impl의 것은 읽지 않아, 다른 곳에서 이름 붙지 않으면
-`fn f<T>() where T: OnlyWhere`의 `OnlyWhere`는 여전히 dead에 나옵니다. 타입 제네릭 매개변수와 `Self`는 뺍니다. const
-제네릭 매개변수는 같은 이름의 모듈 아이템을 가립니다 — 표현식 자리의 `N`은 그 매개변수이고, 맨 인자 `Buf<N>`은 그
-이름의 타입이 보이지 않으면 그 매개변수입니다. 두 데이터 타입(별칭도 하나로 칩니다) 사이의 이 간선을 `cycles`가
-세는지는 레벨마다 묻는 질문에 따라 다르고, `dead`·`rules`는 늘 씁니다. `deps`는 `#[cfg]`를 평가하지 않습니다 — 어느
-빌드도 켜지 않는 조건 아래에서만 이름 붙인 의존(`#[cfg(any())] type Never = never::X;`, 그런 필드나 bound)도 쓰인
-것으로 셉니다.
+`fn f<T>() where T: OnlyWhere`의 `OnlyWhere`는 여전히 dead에 나옵니다. 타입 제네릭 매개변수와 `Self`는 뺍니다. 제네릭
+매개변수 자신의 `#[cfg]`는 필드의 것처럼 그 bound·기본값 간선의 조건에 더합니다. bound·기본값·`where` 절에서 선언 모듈에
+묶이지 않은 이름은 크레이트 루트의 같은 이름 아이템으로 넘어가지 않습니다 — 하위 모듈의 `I: Iterator`·`F: FnMut() ->
+Result<u8, io::Error>`는 prelude의 `Iterator`·`Result`이지 크레이트 루트의 `trait Iterator`·`type Result<T>`가 아닙니다
+(필드·별칭 우변·시그니처 경로는 아직 넘어갑니다). const 제네릭 매개변수는 같은 이름의 모듈 아이템을 가립니다 — 표현식
+자리의 `N`은 그 매개변수이고, 맨 인자 `Buf<N>`은 그 이름의 타입이 보이지 않으면 그 매개변수입니다. 두 데이터 타입(별칭도
+하나로 칩니다) 사이의 이 간선을 `cycles`가 세는지는 레벨마다 묻는 질문에 따라 다르고, `dead`·`rules`는 늘 씁니다.
+`deps`는 타깃·feature·프로필과 무관하게 어느 빌드에서도 거짓인 조건(`#[cfg(any())]`·`#[cfg(false)]`·
+`#[cfg(not(all()))]`, 그런 모듈 안) 아래의 사용을 쓰지 않습니다 — rustc가 컴파일하지 않는 코드입니다. 타깃·feature 조건은
+평가하지 않아, `#[cfg(windows)]`나 `#[cfg(feature = "x")]` 아래에서만 이름 붙인 의존은 쓰인 것으로 셉니다.
 
 - 심볼 레벨은 어느 코드가 재귀하는지 — 어느 호출·사용이 자기에게 되돌아오는지 — 를 묻습니다. 서로를 필드로
   담는 재귀 데이터 정의(`enum Expr { Block(Box<Stmt>) }`와 `struct Stmt { e: Expr }`, 또는 `type Link =
@@ -438,8 +442,10 @@ rustc처럼 자리대로 풉니다 — 타입 자리는 타입 이름공간이 �
   `Node`)도 그런 쌍입니다. 그 레벨에서 상수·매크로는 자기 모듈로 접히므로, 모듈 상수를 가리키는 별칭이나
   struct(크레이트 루트의 `type Arr = [AE; LEN];`)는 그 모듈의 코드가 그것을 쓰면 그 모듈과 순환을 이룹니다. bound도
   그런 의존입니다 — `struct Node<V: Visitor>`와, 기본 메서드가 `&Node<Self>`를 받는 `Visitor`는 type 레벨 순환이고 둘이
-  다른 모듈이면 module 레벨 순환입니다. 심볼 레벨에서는 순환이 아닙니다 — 되돌아오는 간선은 기본 메서드에서 나가고
-  트레이트는 그 메서드를 `contains`할 뿐입니다.
+  다른 모듈이면 module 레벨 순환입니다. 이 경우 심볼 레벨에서는 순환이 아닙니다 — 되돌아오는 간선은 기본 메서드에서
+  나가고 트레이트는 그 메서드를 `contains`할 뿐입니다. 다만 const 매개변수의 기본값은 그 상수의 심볼 레벨 사용입니다 —
+  `struct Holder<const N: usize = DEF>`, `const DEF: usize = make();`, 본문이 `Holder`를 이름 붙이는 `const fn make`는
+  사용이 되돌아와 `cycles --level symbol`이 `DEF -> Holder -> make`를 보고합니다.
 
 impl 본문·시그니처의 `Self`는 impl self 타입이고, `<T as Tr>::m()`은 `T`의 impl 메서드를, `<T>::m()`과
 값으로 넘긴 연관 함수(`.map(T::new)`)는 `T`의 같은 이름 메서드를 가리킵니다. 타입 경로를 거친 호출(`T::new()`, 튜플

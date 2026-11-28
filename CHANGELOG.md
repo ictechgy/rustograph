@@ -13,7 +13,8 @@
 크레이트의 비공개 struct)과, 다른 이름공간의 로컬 아이템이나 임포트로 가던 값·타입 경로(글롭이 들인 `fn Foo` 옆
 `use crate::types::Foo`(이름 있는 struct)의 `Foo()`는 이제 fn이다), 임포트 표가 수렴하는 동안 거둬진 앞 바퀴의
 대상(rustc가 쓰이지 않는다고 경고하는 정점으로 가던 거짓 간선)이다. 그 밖에 거짓 간선을 지워 보존이 좁아지는
-곳은 아래 항목마다 적었다(타입 경로의 앞부분, 파일을 찾지 못한 `mod`, 선언 타입의 const 제네릭 매개변수와 표현식 자리). 반례
+곳은 아래 항목마다 적었다(타입 경로의 앞부분, 파일을 찾지 못한 `mod`, 선언 타입의 const 제네릭 매개변수와 표현식 자리,
+제네릭 bound가 크레이트 루트로 넘어가던 해석, 어느 빌드도 켜지 않는 조건 아래의 `deps` 사용 증거). 반례
 말뭉치(크레이트 10개와 zerocopy 0.8.50, 대안 임포트·조건 전파는 크레이트 17개)에서 이름공간·대안 임포트 변경으로
 사라진 간선은 어느 빌드에도 없는 tokio 간선 6개(조건이 출발 모듈의 조건과 모순)뿐이다. Rust 라이브러리 호출자를
 깨는 변경은 공개 구조체 필드 추가, `modtree::Module::imports`의 타입 변경(`Binding::Alternatives` 포함), `modtree::Module::unresolved_imports`
@@ -185,8 +186,8 @@
   Node { next: Link }`)를 순환으로 세지 않는다. type·module 레벨은 이 간선을 쓴다 — 서로를 가리키는 별칭과 타입은
   type 레벨 순환이고 둘이 다른 모듈이면 module 레벨 순환이며, 모듈 상수를 가리키는 별칭(`type Arr = [AE; LEN];`)은
   상수가 모듈로 접혀 그 모듈과 순환일 수 있다(같은 필드를 가진 struct처럼). 그래서 `cycles --level type`·`--level
-  module`의 `--strict`가 새로 실패할 수 있다. `deps`는 `#[cfg]`를 평가하지 않아, 어느 빌드도 켜지 않는 조건 아래
-  별칭(`#[cfg(any())] type Never = never::X;`)에서만 이름 붙인 의존도 쓰인 것으로 센다(필드와 같다). trait·fn·impl
+  module`의 `--strict`가 새로 실패할 수 있다. `deps`는 어느 빌드도 켜지 않는 조건 아래 별칭(`#[cfg(any())] type
+  Never = never::X;`)을 사용 증거로 쓰지 않는다(아래 `deps` 항목). trait·fn·impl
   제네릭의 bound·기본값과 impl 연관 타입(`type Item = Y;`)은 수확하지 않는다(struct·enum·union의 것은 아래 항목).
 - 선언 타입(필드·별칭 우변과 제네릭·fn과 메서드 시그니처)의 경로를 rustc처럼 자리대로 푼다. 표현식 자리(배열 길이
   `[u8; N]`, 중괄호 인자 `Buf<{ N }>`, 별칭의 const 기본값)는 값 이름공간이 먼저다 — 이전에는 타입 이름공간부터 찾아,
@@ -212,10 +213,20 @@
   bound에서만 쓰는 크레이트(`struct S<T: dep::Tr>`)에서 `deps`가 그 의존을 unused로 보고했다. 제네릭 매개변수는 같은
   이름의 모듈 아이템을 가린다(`struct S<T: Clone>` 옆 `struct T`, const 매개변수 `N` 옆 `const N`은 rustc처럼 dead로
   남는다). 간선은 아이템의 `#[cfg]`와 거쳐 온 임포트의 조건을 싣고, `#[cfg]`로 두 번 선언한 struct는 선언마다 자기
-  bound를 가리킨다. type·module 레벨에서는 bound도 의존이라, struct가 bound로 이름 붙이는 트레이트의 기본 메서드가 그
-  struct를 쓰면(`struct Node<V: Visitor>`와 `fn visit(&self, n: &Node<Self>) { .. }`) 새 순환이 생길 수 있다 — 심볼
-  레벨은 아니다. `deps`는 `#[cfg]`를 평가하지 않아 `#[cfg(any())]` 아래 bound에서만 이름 붙인 의존도 쓰인 것으로 센다
-  (필드·별칭과 같다). trait의 제네릭·supertrait·연관 타입 bound, fn·impl 제네릭은 아직 수확하지 않는다.
+  bound를 가리킨다. 제네릭 매개변수 자신의 `#[cfg]`(`struct P<#[cfg(unix)] X: UnixOnly, #[cfg(windows)] X: WinOnly>`)는
+  필드의 것처럼 그 간선의 조건에 더한다 — 별칭 제네릭도 같다(그 조건을 버리면 `--target` 리눅스가 쓰이지 않는 `WinOnly`를
+  내지 못한다). bound·기본값·where 절에서 선언 모듈에 묶이지 않은 첫 세그먼트는 크레이트 루트의 같은 이름 아이템으로
+  넘어가지 않는다 — 하위 모듈의 `I: Iterator`·`F: FnMut() -> Result<u8, io::Error>`는 prelude의 것이다. 넘어가면 크레이트
+  루트의 `trait Iterator`(rustc가 쓰이지 않는다고 경고한다)를 살리고, 루트의 `type Result<T>`로 가는 간선이 거짓 module
+  순환 `crate ↔ retry`를 만들었다. 별칭 제네릭에도 같은 규칙이라, 하위 모듈 별칭의 `T: Clone` 옆 크레이트 루트 `trait
+  Clone`을 이제 `dead`가 낸다(rustc도 경고한다). 필드·별칭 우변·시그니처 경로는 그 넘어가기를 그대로 쓴다(2015 판 `use`
+  의미에서 온 기존 해석). 라이브러리 API: 0.8에서 새로 생긴 `harvest::DeclRef`에 그 구분인 `root_fallback`이 더해졌다
+  ([0.8 migration](docs/MIGRATING-0.8.md)). type·module 레벨에서는 bound도 의존이라, struct가 bound로 이름 붙이는 트레이트의 기본 메서드가
+  그 struct를 쓰면(`struct Node<V: Visitor>`와 `fn visit(&self, n: &Node<Self>) { .. }`) 새 순환이 생길 수 있다 — 이
+  경우는 심볼 레벨 순환이 아니다. 기본값은 심볼 레벨 사용이기도 해서, `struct Holder<const N: usize = DEF>`와
+  `const DEF: usize = make();`, 본문이 `Holder`를 이름 붙이는 `const fn make`는 심볼 레벨 순환 `DEF -> Holder -> make`가
+  된다(`cycles --level symbol --strict`가 새로 실패할 수 있다). trait의 제네릭·supertrait·연관 타입 bound, fn·impl
+  제네릭은 아직 수확하지 않는다.
 - 선언 타입(필드·별칭·제네릭·시그니처)의 표현식 자리에서 값으로 풀리지 않는 경로의 앞부분이 타입 아이템이면 그 타입으로
   간선을 단다 — 연관 상수 `[u8; OnlyAssoc::K]`, 배리언트 캐스트 `fn sig(x: [u8; E::B as usize])`, const 연관 함수
   `[u8; Sz::len()]`, `<S as Tr>::K`, 별칭의 const 기본값 `{ AlD::D }`. 연관 상수·배리언트는 정점이 없어 이전에는 아무
@@ -226,14 +237,28 @@
   갈린 임포트를 지나면 대안마다 그 조건을 단 간선이다. 같은 경로를 나눠 쓰는 두 선언(`enum E2`와
   `#[allow(non_upper_case_globals)] const E2`)은 본문의 `E2::V`처럼 둘 다 추정 간선을 받는다 — 경로만으로 이름공간을
   가르지 못하는 기존 정체 규칙이다.
-- 위 두 항목의 반례 말뭉치 17개 결과(main `0235808` 대비): 새 간선 142개(모두 struct 제네릭 bound·기본값의
-  references — hashbrown 113(`A: Allocator = Global`)·rowan 9·ra_ap_hir_ty 8·zerocopy 5·clap_builder 4·ra_ap_hir_def·
-  syn·tokio 각 1). 표현식 자리 규칙만으로는 17개 모두 그래프가 바이트 단위로 같다. 잃은 간선 0, 정점 ID·그래프
-  limitation·`deps` 같음. 새로 낸 dead 0, 사라진 dead는 `--tests` 3(rowan 2·tokio 1)·`--retain-public`·`--tests
-  --retain-public`·리눅스·windows 각 1(tokio). 심볼(29)·type(97)·module(34) 레벨 순환은 수와 구성원 모두 그대로다.
-  zerocopy module 레벨 note의 추정 간선 수가 267에서 266이 됐다 — 추정 간선뿐이던 `zerocopy::wrappers → zerocopy`가
-  `MaybeUninit<T: KnownLayout>` bound로 확정 간선이 됐다. clap_builder `--target`의 "cfg-gated edges kept" 셈은 880에서
-  882다(`feature = "error-context"` 조건을 단 새 간선 둘).
+- `deps`가 어느 빌드에서도 켜지지 않는 조건 — 타깃·feature·프로필과 무관하게 거짓인 `#[cfg(any())]`·`#[cfg(false)]`·
+  `#[cfg(not(all()))]`, 그런 조건의 모듈 안 — 아래의 경로를 사용 증거로 쓰지 않는다(`graph::Document`의 crate 안
+  `without_never_enabled`). rustc는 그 코드를 컴파일하지 않아 그것만으로 쓰인 의존을 `-W unused-crate-dependencies`로
+  경고하는데, 이전에는 필드·별칭·본문·bound 어디서든 그런 경로가 그 의존을 쓰인 것으로 만들어 미사용 의존이 limitation
+  없이 사라졌다 — 이제 `unused`에 나오고 `deps --strict`가 실패할 수 있다. 타깃·feature 조건(`#[cfg(windows)]`,
+  `#[cfg(feature = "x")]`)은 여전히 평가하지 않아 그 아래에서만 이름 붙인 의존은 쓰인 것으로 센다.
+- 위 세 항목(struct·enum·union 제네릭, 선언 표현식 자리, `deps`)의 반례 말뭉치 결과(main `0235808` 대비 — 5차와 같은
+  크레이트 17개에 petgraph 0.8.3·winnow 1.0.4·indexmap 2.14.2·futures-util 0.3.34·regex-automata 0.4.19를 더한 22개):
+  새 간선 308개(모두 struct 제네릭 bound·기본값의 references — hashbrown 113(`A: Allocator = Global`)·petgraph 92·
+  winnow 73·rowan 9·ra_ap_hir_ty 8·zerocopy 5·clap_builder 4·ra_ap_hir_def·regex-automata·syn·tokio 각 1). 표현식 자리
+  규칙만으로는 17개 모두 그래프가 바이트 단위로 같았다. 잃은 간선 0, 정점 ID·그래프 limitation 같음. `deps`는 22개 모두
+  같다 — 어느 빌드도 켜지 않는 조건 아래에서만 쓰인 의존도, 매개변수 `#[cfg]`·크레이트 루트로 넘어가던 bound도 말뭉치에는
+  없었다(그 셋은 fixture로 확인했다: 매개변수 조건이 있는 bound는 `--target`마다 rustc와 같고, 하위 모듈 bound의
+  `Iterator`·`Default`·별칭 bound의 `Clone`은 rustc처럼 크레이트 루트 트레이트를 dead로 내고, `#[cfg(any())]` 아래에서만
+  쓰인 의존은 rustc `-W unused-crate-dependencies`처럼 unused다). 새로 낸 dead 0, 사라진 dead는 `--tests` 6(rowan
+  `api::Language`·`ast::AstNode`, winnow `error::StrContext`·`StrContextValue`(`ContextError<C = StrContext>`), petgraph
+  `graphmap::NodeTrait`, tokio `util::linked_list::Link`)·`--retain-public`·`--tests --retain-public`·리눅스·windows 각
+  1(tokio `Link`). 심볼(48)·type(155)·module(55) 레벨 순환은 수와 구성원 모두 그대로다. 바뀐 셈: zerocopy module
+  레벨 note의 추정 간선 수가 267에서 266(추정 간선뿐이던 `zerocopy::wrappers → zerocopy`가 `MaybeUninit<T:
+  KnownLayout>` bound로 확정이 됐다), `--target`의 "cfg-gated edges kept"가 clap_builder 880 → 882·petgraph 805 →
+  808·winnow 1012 → 1049(windows 1011 → 1048), winnow `--tests`의 외부 트레이트 impl 메서드 셈 68 → 72(새로 닿은 타입의
+  메서드).
 - 문서: README·README.ko 그래프 모델이 두 데이터 타입 사이의 필드 간선을 심볼 레벨 `cycles`는 빼고 type·module
   레벨은 세는 근거를 나란히 적는다 — 심볼 레벨은 어느 코드가 재귀하는지, type·module 레벨은 그 단위를 계층으로
   나눌 수 있는지를 묻는다.

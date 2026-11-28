@@ -256,8 +256,8 @@ alike. Add the new fields, or end such patterns with `..`.
 
 - `harvest::ModuleDecls` adds `decl_refs`, the declaration-level path
   references (field types, type alias right-hand sides, the generic bounds,
-  defaults and `where` clauses of type aliases only — not of structs, enums,
-  traits or fns — and `macro_rules!` bodies) as the new public
+  defaults and `where` clauses of type aliases, structs, enums and unions —
+  not of traits, fns or impls — and `macro_rules!` bodies) as the new public
   `harvest::DeclRef`.
   Resolve them with the new `harvest::decl_edges` after the imports are filled,
   as the source harvest does. `DeclRef::slot` (the new `harvest::DeclSlot`,
@@ -265,7 +265,11 @@ alike. Add the new fields, or end such patterns with `..`.
   type positions, `Value` for expression positions such as array lengths,
   `TypeOrConstParam` for a bare generic argument named like a const parameter
   (a type only, otherwise the parameter and no edge), and `Any` for
-  `macro_rules!` bodies.
+  `macro_rules!` bodies. `DeclRef::root_fallback` says whether a first
+  segment that is not bound in the declaring module may fall back to a
+  same-name crate-root item: `true` for field types, alias right-hand sides
+  and `macro_rules!` bodies, `false` for generic bounds, defaults and `where`
+  clauses, where an unbound name is the prelude's.
 - `harvest::Harvest` adds `foreign_self_impls`, the number of impl blocks whose
   self type is not a workspace vertex. `Harvest::default()` starts it at zero.
 - `harvest::impls` keeps its signature but now also returns the method bodies

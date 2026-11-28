@@ -212,15 +212,24 @@ Vertices: `crate`, `module`, `struct`, `enum`, `trait`, `union`, `typealias`,
   and unions only: on a trait (its generics, supertraits and associated
   types), a fn or an impl they are not read, so `OnlyWhere` in
   `fn f<T>() where T: OnlyWhere` is still reported when nothing else names
-  it. Generic type parameters and `Self` are excluded. A const generic
+  it. Generic type parameters and `Self` are excluded. A generic parameter's
+  own `#[cfg]` is added to its bound and default edges, as a field's is. A
+  name in a bound, default or `where` clause that is not bound in the
+  declaring module does not fall back to a same-name crate-root item: in a
+  submodule, `I: Iterator` and `F: FnMut() -> Result<u8, io::Error>` name the
+  prelude's `Iterator` and `Result`, not a crate-root `trait Iterator` or
+  `type Result<T>` (field, alias right-hand-side and signature paths still
+  take that fallback). A const generic
   parameter hides same-name module items: `N` in an expression position is
   the parameter, and a bare `Buf<N>` is the parameter unless a type named `N`
   is in scope. Whether `cycles` counts that edge between two data types (an
   alias counts as one) depends on the question each level asks; `dead` and
-  `rules` always use it. `deps` does not evaluate `#[cfg]`: a dependency named
-  only under a condition that no build enables
-  (`#[cfg(any())] type Never = never::X;`, or such a field or bound) still
-  counts as used.
+  `rules` always use it. `deps` ignores a use under a condition that is false
+  in every build whatever the target, features and profile
+  (`#[cfg(any())]`, `#[cfg(false)]`, `#[cfg(not(all()))]`, or a module under
+  one), since rustc never compiles it. It does not evaluate target or feature
+  conditions: a dependency named only under `#[cfg(windows)]` or
+  `#[cfg(feature = "x")]` still counts as used.
   - Symbol level asks which code recurses — which calls and uses loop back to
     themselves. Mutually recursive data definitions
     (`enum Expr { Block(Box<Stmt>) }` with `struct Stmt { e: Expr }`, or
@@ -244,8 +253,12 @@ Vertices: `crate`, `module`, `struct`, `enum`, `trait`, `union`, `typealias`,
     alias or struct. A bound is such a dependency too: `struct Node<V: Visitor>`
     and a `Visitor` whose default method takes `&Node<Self>` form a type-level
     cycle (and a module-level one when they live in different modules). Symbol
-    level sees no cycle there: the edge back leaves the default method, and
-    the trait only `contains` it.
+    level sees no cycle in that case: the edge back leaves the default method,
+    and the trait only `contains` it. A const parameter's default is a
+    symbol-level use of the const, though: with
+    `struct Holder<const N: usize = DEF>`, `const DEF: usize = make();` and a
+    `const fn make` whose body names `Holder`, the uses loop back and
+    `cycles --level symbol` reports `DEF -> Holder -> make`.
 - `Self` in an impl body or signature resolves to the impl's self type.
   `<T as Tr>::m()` calls `T`'s impl method, `<T>::m()` and an associated
   function passed as a value (`.map(T::new)`) reach `T`'s same-name method.

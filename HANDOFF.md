@@ -9,10 +9,11 @@
   v0.6.0은 2026-10-25, v0.5.0은 2026-10-13에 발행됐다. v0.4.2는 태그 없이 v0.5.0으로 이어졌다.
 - 5차 브랜치(타입 별칭 우변·제네릭 간선, 선언 타입 경로의 자리별 해석)는
   [PR #60](https://github.com/ictechgy/rustograph/pull/60)으로 `main`에 스쿼시 머지됐다(`0235808`, 아래 그 날짜 절).
-- **브랜치 `ccr-37904670-hxdjsx`**(`origin/main` `0235808` 위에서 다시 시작)에 아래 커밋이 있다(push하지 않음). 둘 다 5차
-  절의 후속 후보이고 사용자 결정이 필요 없는 정확도 결함(rustc가 쓰인다고 보는 아이템을 `dead`가 내던 것)이다. 둘 다
-  간선을 더하기만 하고 공개 Rust API는 바뀌지 않는다(새 함수는 crate 안 비공개). 사용자 변화는 CHANGELOG `[Unreleased]`,
-  README·README.ko 그래프 모델, AGENTS.md 수확 의미론에 있다.
+- **브랜치 `ccr-37904670-hxdjsx`**(`origin/main` `0235808` 위에서 다시 시작)에 아래 커밋이 있다. `e4d6e9c`까지는 코디네이터가
+  [PR #61](https://github.com/ictechgy/rustograph/pull/61)로 push했고, 독립 리뷰 반영(`ad86317`부터)은 push하지 않았다. 처음 둘은
+  5차 절의 후속 후보이고 사용자 결정이 필요 없는 정확도 결함(rustc가 쓰인다고 보는 아이템을 `dead`가 내던 것)이다. 공개
+  Rust API 변화는 0.8에서 새로 생긴 `harvest::DeclRef`의 필드 `root_fallback`뿐이다([0.8 migration](docs/MIGRATING-0.8.md)).
+  사용자 변화는 CHANGELOG `[Unreleased]`, README·README.ko 그래프 모델, AGENTS.md 수확 의미론에 있다.
   - `7509d43` fix(harvest): 선언 타입(필드·별칭·제네릭·시그니처)의 표현식 자리에서 값으로 풀리지 않는 경로의 앞부분이 타입
     아이템이면 그 타입으로 간선을 단다(`decl_type_relative_prefix`) — 연관 상수 `[u8; OnlyAssoc::K]`, 배리언트 캐스트
     `[u8; E::B as usize]`, const 연관 함수 `[u8; Sz::len()]`, `<S as Tr>::K`, 별칭의 const 기본값 `{ AlD::D }`. 이전에는
@@ -23,7 +24,47 @@
   - `e94db0a` fix(harvest): struct·enum·union 제네릭 매개변수의 bound·기본값·`where` 절을 그 타입의 `references` 간선으로
     수확한다(5차에 별칭에 쓴 `DeclOwner::push_generics` 그대로 — 제네릭 매개변수 가리기·`Self`·자리 규칙·`#[cfg]`·소스
     인스턴스 ID가 같다). trait(제네릭·supertrait·연관 타입 bound)·fn·impl 제네릭은 하지 않았다 — 아래 후속 후보.
-  - docs: README·README.ko 그래프 모델, AGENTS.md, CHANGELOG, 이 HANDOFF.
+  - `e4d6e9c` docs: README·README.ko 그래프 모델, AGENTS.md, CHANGELOG, HANDOFF.
+  - `ad86317` fix(harvest) — 리뷰 1: 제네릭 매개변수 자신의 `#[cfg]`를 그 bound·기본값 간선 조건에 더한다(`with_attr_cfg` —
+    필드의 `field_cfg`와 같은 규칙, struct·enum·union과 별칭 모두).
+  - `ae28835` fix(harvest) — 리뷰 3: 제네릭 bound·기본값·where 절 경로는 첫 세그먼트가 선언 모듈에 묶이지 않으면 크레이트
+    루트의 같은 이름 아이템으로 넘어가지 않는다(`ModTree::resolve_all_scoped`, 새 공개 필드 `DeclRef::root_fallback` —
+    의존 별칭·다른 워크스페이스 크레이트 루트는 그대로 찾는다).
+  - `e626b4d` fix(deps) — 리뷰 4: 어느 빌드에서도 켜지지 않는 조건(`any()`·`false`·`not(all())`, 그런 모듈 안) 아래의 경로를
+    사용 증거로 쓰지 않는다(crate 안 `graph::Document::without_never_enabled` — 팩트 없이 평가해 확실히 거짓인 것만).
+  - docs — 리뷰 2·nit와 위 셋: README·README.ko, AGENTS.md, CHANGELOG, 0.8 migration, 이 HANDOFF.
+- **독립 리뷰(PR #61, `e4d6e9c` 대상 — blocker 없음, should-fix 넷) 반영** — 리뷰어 fixture(스크래치
+  `r6-review-rustograph/fx/`, 사본 `r6-rustograph/fxr/`)를 `cargo check`(리눅스·windows)로 다시 확인하고 main(`0235808`)·
+  `e4d6e9c`·고친 뒤 바이너리로 대조했다(바이너리 md5가 셋 다 다르다 — 대상 디렉터리를 나눴다).
+  - 1(매개변수 `#[cfg]`): r3 `struct P<#[cfg(unix)] X: UnixOnly + ?Sized, #[cfg(windows)] X: WinOnly + ?Sized>` — rustc 리눅스
+    `WinOnly`, windows `UnixOnly`. main은 리눅스·windows 모두 여덟(그 트레이트 포함), `e4d6e9c`는 0(`--strict` 1 → 0), 고친
+    뒤 리눅스 `WinOnly`·windows `UnixOnly`만.
+  - 2(심볼 레벨 순환): r4 `struct Holder<const N: usize = DEF>` + `const DEF: usize = make();` + `Holder<1>`을 이름 붙이는
+    `const fn make`(rustc 경고 없음) — `e4d6e9c`·고친 뒤 모두 `cycle: r4::DEF -> r4::Holder -> r4::make`(main 0). 간선을
+    빼면 `DEF`가 거짓 dead라 그대로 두고 문서를 고쳤다(README·README.ko·CHANGELOG — "심볼 레벨은 아니다"는 트레이트 bound
+    경우만). 같은 고리를 필드 `[u8; DEF]`로 쓰면(r4b) rustc가 E0391(상수 평가 순환)로 거부한다 — 기본값 형태만 컴파일된다.
+    type 레벨 `r4::Dep -> r4::Gen`(`Gen<T = Dep>`와 `Gen`을 쓰는 `Dep::touch`)도 새로 생긴다(README의 type 레벨 규칙).
+  - 3(크레이트 루트 폴백): 그 폴백은 MVP(`17ea497`)부터 있던 2015 판 `use`(크레이트 기준) 의미다. 2018 판 이후 `use`가
+    아닌 경로의 첫 세그먼트는 그 모듈의 이름·외부 크레이트·prelude이고, 2015 판도 `use`가 아닌 경로는 모듈 기준이다(루트는
+    앞 `::`). 그래서 bound·기본값·where 절에서는 빼는 것이 맞다 — 필드·별칭 우변·시그니처·본문은 보존이 좁아져 이번에
+    건드리지 않았다(아래 후속 후보). r1(루트 `trait Iterator`·`trait Default`, 하위 모듈 `S<I: Iterator, D: Default = u8>` —
+    rustc가 두 트레이트를 경고): main 넷, `e4d6e9c` 둘(두 트레이트를 숨김), 고친 뒤 main과 같은 넷. r6(`retry::Retry<F: FnMut()
+    -> Result<u8, std::io::Error>>`, 루트 `type Result<T>`): `e4d6e9c`의 거짓 간선 `Retry → Result`와 module 순환
+    `r6 -> r6::retry`가 사라진다(main과 같은 0). a8(하위 모듈 별칭 `type A<T: Clone>` 옆 루트 `trait Clone`, `use super::*`·
+    `super::Sup`·`{ super::DEF }`·`#[cfg(unix)]` const 기본값 `{ crate::DEF }`): rustc 리눅스 경고 `Clone`·`Sized2`·`Q`와 같다
+    — 별칭 bound는 main부터 루트로 넘어갔으니 `Clone`은 main 대비 새로 낸 dead다(rustc가 경고하는 참 사실).
+  - 4(`deps`): a6의 `#[cfg(any())] struct Never<T: never::X>`는 main `unused: app -> never`(맞음), `e4d6e9c` 0 unused·limitation
+    없음, 고친 뒤 `unused: app -> never`. a7(`d1`~`d5`를 `#[cfg(any())]` 필드·`#[cfg(not(all()))]` 별칭·`#[cfg(any())] mod` 본문·
+    `#[cfg(all(unix, any()))]` fn·`#[cfg(false)]` struct에서만, `d7`을 `#[cfg(feature = "nope")]`에서만 씀 — rustc `-W
+    unused-crate-dependencies`는 `d1`~`d5`·`d7` 경고): main·`e4d6e9c`는 0 unused(필드·별칭·본문의 그런 경로는 main부터 증거였다),
+    고친 뒤 `d1`~`d5`. `d7`은 feature 조건을 평가하지 않아 쓰인 것으로 남는다(README에 적었다).
+  - nit: 같은 경로의 `enum E2`·`const E2`는 기존 추정 간선 limitation이 센다 — 리뷰어 제안(선언 앞부분 간선에 이름공간
+    표시, `identity.rs`가 signature 간선에 하듯)은 아래 후속 후보에 적었다. r1의 배열 길이 블록 안 `struct L`이 모듈 `L`을
+    살리는 것(main부터)도 후속 후보에 적었다. r1의 const 매개변수 `Kk`(rustc 경고 struct `Kk`·`kk::Z`)는 세 바이너리 모두
+    rustc와 같다. r5(갈린 임포트·모듈 경로 별칭을 앞부분으로 쓴 배열 길이)는 리눅스에서 `e4d6e9c`·고친 뒤가 rustc와 같은
+    `b::X` 하나다(main은 넷, windows 빌드는 fixture가 컴파일되지 않는다).
+  - 반례 말뭉치(22개, 아래 줄): `e4d6e9c`와 고친 뒤가 22개 모두 그래프·dead·cycles·deps에서 같다 — 매개변수 `#[cfg]`,
+    루트로 넘어가던 bound, 켜지지 않는 조건 아래에서만 쓰인 의존이 말뭉치에 없다.
 - **재현과 근거**(스크래치 `r6-rustograph/fx/`, 모두 `cargo check` 통과 — 리눅스, cfg 갈림은 `--target
   x86_64-pc-windows-msvc`도. main(`0235808`) 바이너리와 새 바이너리로 대조):
   - x1(위 다섯 형태 + 별칭 앞부분 `Front::N`): rustc 경고는 배리언트 `A`와 `Unused`뿐인데 main은 `AlD`·`Behind`·`E`·
@@ -70,6 +111,12 @@
   - 심볼 29·type 97·module 34 순환은 수와 구성원 모두 그대로다. zerocopy module 레벨 note의 추정 간선 수가 267 → 266 —
     추정 간선뿐이던 `zerocopy::wrappers → zerocopy`가 `MaybeUninit<T: KnownLayout>` bound로 확정이 됐다. clap_builder
     `--target`의 "cfg-gated edges kept" 셈이 880 → 882(`feature = "error-context"` 조건의 새 간선 둘).
+  - 리뷰 반영 뒤 크레이트 다섯(petgraph 0.8.3·winnow 1.0.4·indexmap 2.14.2·futures-util 0.3.34·regex-automata 0.4.19)을
+    더해 22개를 main·`e4d6e9c`·고친 뒤로 다시 돌렸다. `e4d6e9c`와 고친 뒤는 22개 모두 같다. main 대비 다섯의 몫: 새 간선
+    petgraph 92·winnow 73·regex-automata 1(모두 struct bound·기본값), 사라진 dead `--tests`에서 petgraph `graphmap::NodeTrait`·
+    winnow `error::StrContext`·`StrContextValue`(`ContextError<C = StrContext>`), 늘어난 셈 `--target` "cfg-gated edges kept"
+    (petgraph 805 → 808, winnow 1012 → 1049·windows 1011 → 1048)·winnow `--tests`의 외부 트레이트 impl 메서드 68 → 72. 잃은
+    간선·새로 낸 dead·`deps` 차이 0, 순환(심볼 48·type 155·module 55) 수와 구성원 그대로. indexmap·futures-util은 변화 없음.
 - **검증**(2026-11-28, 로컬 cargo 1.97, `CARGO_PROFILE_DEV_DEBUG=0`·`-j 2`, `CARGO_TARGET_DIR`는 스크래치): `cargo fmt
   --check`, `cargo clippy --locked --all-targets -- -D warnings` 0(`7509d43` 상태도 따로 돌림), `cargo test --locked`(26개
   실행 단위 604개 통과, 실패 0 — 새 통합 테스트 2개), `scripts/coverage.sh` 94.87%(게이트 90%, 그 안의 테스트 실패 0),
@@ -78,6 +125,14 @@
   --all-targets` 통과. 새 테스트 2개는 `origin/main`의 `src/harvest.rs`로 돌리면 둘 다 실패하고(나머지 42개는 통과), 변이
   7개(표현식 자리 폴백 끄기·앞부분 거르기 끄기·모듈 앞부분 잇기·폴백 대상의 임포트 조건 버리기, struct·enum·union 제네릭
   수확 각각 끄기)를 모두 잡는다. `7509d43` 상태의 `syntax_coverage`(43개)도 통과한다.
+  리뷰 반영 뒤(`e626b4d` 위, 2026-11-28) 다시 돌렸다: `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings` 0
+  (`ad86317`·`ae28835` 상태도 사본에서 따로 — 각 상태의 `syntax_coverage` 45·46개 통과), `cargo test --locked`(26개 실행 단위
+  607개 통과, 실패 0 — 리뷰 반영의 새 통합 테스트 3개), `scripts/coverage.sh` 94.9%(게이트 90%), `scripts/verify-cli-contract.sh
+  <바이너리>` OK, `rules --strict` 0(종료 코드 0), `cycles --level symbol --strict` 0(종료 코드 0, type 23·module 2), 자기 분석
+  `deps` 0 unused, `scripts/verify-self-dead.sh <바이너리>` 0건 일치, MSRV `cargo +1.96.0 check --locked --all-targets` 통과.
+  리뷰 반영의 새 테스트 3개는 `e4d6e9c`의 src로 돌리면 3개 모두 실패하고(나머지 44개는 통과), 변이 6개(매개변수 조건 버리기·
+  제네릭 참조에 루트 폴백 되살리기·`resolve_unbound`가 플래그 무시·폴백 없는 해석이 의존 크레이트까지 놓치기·`deps`
+  거르기 끄기·간선만 거르기)를 모두 잡는다.
   **실행하지 않음**: `--features semantic` test·clippy와 MSRV의 semantic check(공유 디스크 여유가 3GB 남짓이라 ra_ap 빌드를
   하지 않았다 — `sem.rs`는 `harvest`를 부르지 않고, semantic 테스트가 읽는 `tests/fixture`의 syn 그래프는 main과 새
   바이너리에서 바이트 단위로 같다. CI `semantic-lint`·`msrv`·test 잡), GLM 리뷰(`packet-ask` 없음).
@@ -87,9 +142,9 @@
 
 ### 다음 할 일
 
-1. 코디네이터가 이 브랜치를 push하고 PR을 연다(템플릿 제목 Change / Verification / Contract and policy — 본문 초안은 이
-   세션의 스크래치 `pr/rustograph-r6.md`). CI(특히 `semantic-lint`·`msrv`·coverage — semantic은 로컬에서 돌리지 않았다)를
-   확인한다.
+1. 코디네이터가 리뷰 반영 커밋(`ad86317`부터)을 [PR #61](https://github.com/ictechgy/rustograph/pull/61)에 push하고 본문을
+   갱신한다(초안은 이 세션의 스크래치 `pr/rustograph-r6.md`). CI(특히 `semantic-lint`·`msrv`·coverage — semantic은 로컬에서
+   돌리지 않았다)를 확인한다.
 2. **0.8.0 릴리스**(사용자 결정): 절차는 아래 3차 절 "다음 할 일" 2번과 같다.
 3. isthmus `compatibility.json`의 rustograph 핀(현재 0.4.1) 갱신을 isthmus 쪽에 알린다.
 
@@ -122,7 +177,20 @@
 - **같은 경로를 나눠 쓰는 두 선언**(x2·x2b, main부터): `enum E2`와 `#[allow(non_upper_case_globals)] const E2`처럼 경로가
   같은 타입·값 선언은 소스 인스턴스 ID로 갈리고, references 간선은 둘 다로 추정 간선이 된다(`identity::Identities::targets`
   — references는 이름공간을 증명하지 못해 모두 보존). 그래서 `E2::V`가 쓰이지 않는 const도 살린다. 간선이 대상 이름공간을
-  싣거나(타입 앞부분이면 타입 정점만) 정체 규칙이 종류로 거르면 고쳐진다.
+  싣거나(타입 앞부분이면 타입 정점만) 정체 규칙이 종류로 거르면 고쳐진다 — 리뷰어 제안: 선언 앞부분 간선에 이름공간
+  표시를 달아 `identity.rs`가 signature 간선에서 하듯 타입 정점만 고른다. 지금은 기존 추정 간선 limitation이 센다.
+- **필드·별칭 우변·시그니처·본문의 크레이트 루트 폴백**(리뷰 3, main부터): `ModTree::resolve_unbound`가 하위 모듈의 묶이지
+  않은 첫 세그먼트를 크레이트 루트의 같은 이름 아이템으로 푸는 것은 2015 판 `use` 의미다. 이번에 bound·기본값·where 절만
+  뺐다. 필드 `Option<Result<u8, io::Error>>`(루트에 `type Result<T>`)는 main부터 거짓 간선·module 순환이고(리뷰어 r6의
+  필드형), r2의 `Box<dyn Iterator<Item = u8>>`·`fn g<D: Default>`·`<u8 as Default>::default()`도 루트 트레이트를 살린다.
+  다른 자리에서도 빼려면(2015 판 크레이트의 `use` 경로만 남기고) 보존이 좁아지니 반례 말뭉치 대조가 필요하다. 2015 판의
+  앞 `::` 경로(`T: ::Foo` — 크레이트 루트)는 경로 세그먼트가 `::`를 버려 이제 bound에서 잇지 않는다(드물다).
+- **기본값이 닫는 심볼 레벨 순환**(리뷰 2, 알려진 형태): `struct Holder<const N: usize = DEF>`·`const DEF: usize = make();`·
+  `Holder`를 이름 붙이는 `const fn make`는 심볼 레벨 순환이다(사용이 되돌아온다 — README에 적었다). 간선을 빼면 `DEF`가
+  거짓 dead다. 같은 고리를 필드 배열 길이로 쓰면 rustc가 E0391로 거부한다.
+- **선언 표현식 블록 안의 아이템**(리뷰 nit, main부터): `[u8; { struct L; impl L { const N: usize = 3; } L::N }]`의 블록 안
+  `struct L`은 정점이 없고 블록 안의 `impl L`·`L::N` 경로가 모듈의 `struct L`로 풀려, rustc가 경고하는 모듈 `L`을 살린다. 선언 타입 방문자가
+  블록 안 아이템 이름을 지역 묶음으로 가리면 된다.
 
 ## 타입 별칭 우변·제네릭 간선, 선언 타입 경로의 자리별 해석 브랜치 (2026-11-25, 5차) — PR #60으로 머지됨(`0235808`)
 
