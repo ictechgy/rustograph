@@ -1014,6 +1014,70 @@ fn main() {
     );
 }
 
+/// 제네릭 매개변수의 `#[cfg]`는 그 bound·기본값 간선의 조건이다 — 필드의 `#[cfg]`와 같다. rustc는 리눅스에서
+/// `WinOnly`·`WinA`를, windows에서 `UnixOnly`·`UnixA`를 쓰이지 않는다고 경고하는데, 매개변수 조건을 버리던 때는
+/// `--target`이 어느 쪽도 내지 못했다(struct와 별칭 모두).
+#[test]
+fn generic_parameter_cfg_is_carried_onto_bound_edges() {
+    let ws = Workspace::new(
+        "paramcfg",
+        &[
+            ("Cargo.toml", &manifest("paramcfg")),
+            (
+                "src/main.rs",
+                r#"
+trait UnixOnly {}
+trait WinOnly {}
+trait UnixA {}
+trait WinA {}
+struct P<#[cfg(unix)] X: UnixOnly + ?Sized, #[cfg(windows)] X: WinOnly + ?Sized> { x: Box<X> }
+#[allow(type_alias_bounds)]
+type PA<#[cfg(unix)] X: UnixA + ?Sized, #[cfg(windows)] X: WinA + ?Sized> = Box<X>;
+#[cfg(unix)]
+type PX = dyn UnixOnly;
+#[cfg(windows)]
+type PX = dyn WinOnly;
+#[cfg(unix)]
+type AX = dyn UnixA;
+#[cfg(windows)]
+type AX = dyn WinA;
+fn take(p: Option<&P<PX>>, a: Option<PA<AX>>) -> bool { p.is_none() && a.is_none() }
+fn main() { let _ = take(None, None); }
+"#,
+            ),
+        ],
+    );
+    let doc = symbols(ws.path());
+    for (from, to, cfg) in [
+        ("paramcfg::P", "paramcfg::UnixOnly", "unix"),
+        ("paramcfg::P", "paramcfg::WinOnly", "windows"),
+        ("paramcfg::PA", "paramcfg::UnixA", "unix"),
+        ("paramcfg::PA", "paramcfg::WinA", "windows"),
+    ] {
+        assert!(
+            doc.edges.iter().any(|e| e.from == from
+                && e.to == to
+                && e.kind == EdgeKind::References
+                && e.cfg.as_deref() == Some(cfg)),
+            "missing {from} -> {to} under {cfg}"
+        );
+    }
+    for (triple, unused) in [
+        (
+            "x86_64-unknown-linux-gnu",
+            ["paramcfg::WinA", "paramcfg::WinOnly"],
+        ),
+        (
+            "x86_64-pc-windows-msvc",
+            ["paramcfg::UnixA", "paramcfg::UnixOnly"],
+        ),
+    ] {
+        let target = doc.for_target(triple, &rustograph::cfgeval::Facts::from_triple(triple));
+        let report = analysis::dead(&target).unwrap();
+        assert_eq!(unreachable_ids(&report), unused, "{triple}");
+    }
+}
+
 /// 의존 크레이트를 타입 별칭으로만 쓰는 크레이트(`pub type Mine = Option<dep::Shared>;`)는 그 의존을 쓴다 —
 /// 별칭 우변을 수확하지 않던 때는 `deps`가 `unused: app -> dep`을 냈다(`cargo check`는 그 의존 없이는
 /// 컴파일되지 않는다). 별칭이 가리키는 의존 크레이트의 타입도 그 별칭에서 닿는다.

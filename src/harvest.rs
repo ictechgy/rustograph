@@ -1214,15 +1214,19 @@ impl<'a> DeclOwner<'a> {
     /// `type Result<T, E = Error> = ..`의 `Error`, `struct D<const N: usize = DEF>`의 `DEF`, `enum E<T> where T:
     /// OnlyWhere`의 `OnlyWhere`. const 매개변수의 타입(`usize`)은 이름 붙이는 아이템이 아니라 보지 않는다. 별칭·
     /// struct·enum·union만 부른다 — 트레이트·fn·impl 제네릭은 아직 수확하지 않는다.
+    ///
+    /// 매개변수마다 자기 `#[cfg]`를 아이템 조건에 더한다 — `struct P<#[cfg(unix)] X: UnixOnly, #[cfg(windows)] X:
+    /// WinOnly>`의 `WinOnly`는 windows 빌드에서만 쓰인다(필드의 `#[cfg]`와 같다). 버리면 `--target` 리눅스가 쓰이지 않는
+    /// `WinOnly`를 내지 못했다. where 절은 아이템 조건이다.
     fn push_generics(
         &self,
         generics: &syn::Generics,
         cfg: &Option<String>,
         out: &mut Vec<DeclRef>,
     ) {
-        let mut paths = DeclTypeVisitor::default();
         for param in &generics.params {
-            match param {
+            let mut paths = DeclTypeVisitor::default();
+            let attrs = match param {
                 syn::GenericParam::Type(t) => {
                     for bound in &t.bounds {
                         paths.visit_type_param_bound(bound);
@@ -1230,19 +1234,23 @@ impl<'a> DeclOwner<'a> {
                     if let Some(default) = &t.default {
                         paths.visit_type(default);
                     }
+                    &t.attrs
                 }
                 syn::GenericParam::Const(c) => {
                     if let Some(default) = &c.default {
                         paths.visit_expr(default);
                     }
+                    &c.attrs
                 }
-                syn::GenericParam::Lifetime(_) => {}
-            }
+                syn::GenericParam::Lifetime(_) => continue,
+            };
+            self.push_paths(paths.paths, &with_attr_cfg(attrs, cfg), out);
         }
         if let Some(clause) = &generics.where_clause {
+            let mut paths = DeclTypeVisitor::default();
             paths.visit_where_clause(clause);
+            self.push_paths(paths.paths, cfg, out);
         }
-        self.push_paths(paths.paths, cfg, out);
     }
 
     /// 모은 (경로, 자리)를 선언 참조로 넣는다 — 이 선언의 제네릭 매개변수는 빼고([`decl_slot`]), `Self`는 이
@@ -1307,7 +1315,12 @@ fn fields_with_cfg<'f>(
 
 /// 필드 하나의 조건 — 필드 자신의 `#[cfg]`가 있으면 아이템 조건과 합친다.
 fn field_cfg(field: &syn::Field, cfg: &Option<String>) -> Option<String> {
-    match cfg_of(&field.attrs) {
+    with_attr_cfg(&field.attrs, cfg)
+}
+
+/// 아이템 안 구성 요소(필드·제네릭 매개변수)의 조건 — 그 속성의 `#[cfg]`가 있으면 아이템 조건 `cfg`와 합친다.
+fn with_attr_cfg(attrs: &[syn::Attribute], cfg: &Option<String>) -> Option<String> {
+    match cfg_of(attrs) {
         Some(condition) => conjoin(cfg, &condition),
         None => cfg.clone(),
     }
