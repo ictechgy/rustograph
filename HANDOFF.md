@@ -3,7 +3,128 @@
 세션을 이어받는 에이전트가 먼저 읽는 문서입니다. 아래 "현재 상태"만 지금의 지시이고, 그 아래 날짜가 붙은 절은
 당시 기록입니다 — 거기 적힌 "릴리스 준비"·"다음 단계"를 지금 할 일로 되살리지 마세요.
 
-## 현재 상태 (2026-11-25, 5차) — 타입 별칭 우변·제네릭 간선, 선언 타입 경로의 자리별 해석
+## 현재 상태 (2026-11-28, 6차) — 선언 표현식 자리의 `Type::ITEM`, struct·enum·union 제네릭 bound
+
+- 발행본은 [v0.7.0](https://github.com/ictechgy/rustograph/releases/tag/v0.7.0)(2026-11-03, 자산 6개)이다.
+  v0.6.0은 2026-10-25, v0.5.0은 2026-10-13에 발행됐다. v0.4.2는 태그 없이 v0.5.0으로 이어졌다.
+- 5차 브랜치(타입 별칭 우변·제네릭 간선, 선언 타입 경로의 자리별 해석)는
+  [PR #60](https://github.com/ictechgy/rustograph/pull/60)으로 `main`에 스쿼시 머지됐다(`0235808`, 아래 그 날짜 절).
+- **브랜치 `ccr-37904670-hxdjsx`**(`origin/main` `0235808` 위에서 다시 시작)에 아래 커밋이 있다(push하지 않음). 둘 다 5차
+  절의 후속 후보이고 사용자 결정이 필요 없는 정확도 결함(rustc가 쓰인다고 보는 아이템을 `dead`가 내던 것)이다. 둘 다
+  간선을 더하기만 하고 공개 Rust API는 바뀌지 않는다(새 함수는 crate 안 비공개). 사용자 변화는 CHANGELOG `[Unreleased]`,
+  README·README.ko 그래프 모델, AGENTS.md 수확 의미론에 있다.
+  - `7509d43` fix(harvest): 선언 타입(필드·별칭·제네릭·시그니처)의 표현식 자리에서 값으로 풀리지 않는 경로의 앞부분이 타입
+    아이템이면 그 타입으로 간선을 단다(`decl_type_relative_prefix`) — 연관 상수 `[u8; OnlyAssoc::K]`, 배리언트 캐스트
+    `[u8; E::B as usize]`, const 연관 함수 `[u8; Sz::len()]`, `<S as Tr>::K`, 별칭의 const 기본값 `{ AlD::D }`. 이전에는
+    `resolve_decl_path`가 아무것도 돌려주지 않아 그렇게만 쓰는 타입이 거짓 dead였다. 앞부분 판정은 본문의 타입 상대
+    경로와 한 함수로 나눴다(`is_prefix_type` — `BodyVisitor::path_prefix_types`·`type_relative_value`도 쓴다, 동작은
+    같다). 모듈 앞부분은 잇지 않는다(본문의 호출이 아닌 경로와 다르다 — 선언의 표현식 자리는 호출과 경로를 가르지
+    않아 보수적으로 뒀다). 앞부분 타입 아래 메서드(`Sz::len`)도 잇지 않는다(선언 간선은 메서드 색인을 보지 않는다).
+  - `e94db0a` fix(harvest): struct·enum·union 제네릭 매개변수의 bound·기본값·`where` 절을 그 타입의 `references` 간선으로
+    수확한다(5차에 별칭에 쓴 `DeclOwner::push_generics` 그대로 — 제네릭 매개변수 가리기·`Self`·자리 규칙·`#[cfg]`·소스
+    인스턴스 ID가 같다). trait(제네릭·supertrait·연관 타입 bound)·fn·impl 제네릭은 하지 않았다 — 아래 후속 후보.
+  - docs: README·README.ko 그래프 모델, AGENTS.md, CHANGELOG, 이 HANDOFF.
+- **재현과 근거**(스크래치 `r6-rustograph/fx/`, 모두 `cargo check` 통과 — 리눅스, cfg 갈림은 `--target
+  x86_64-pc-windows-msvc`도. main(`0235808`) 바이너리와 새 바이너리로 대조):
+  - x1(위 다섯 형태 + 별칭 앞부분 `Front::N`): rustc 경고는 배리언트 `A`와 `Unused`뿐인데 main은 `AlD`·`Behind`·`E`·
+    `Front`·`OnlyAssoc`·`Sz`·`Unused` 7개를 냈다. 새것은 `Unused`만.
+  - x3(`#[cfg(unix)] use crate::u::Lim;`/windows 쪽 + `[u8; Lim::N]`, 모듈을 넘는 `a::T::N`, 별칭 안 `a::Color::Green as
+    usize`): main은 기본·리눅스·windows 모두 `a::T`·`u::Lim`·`w::Lim`. 새것은 기본 0, 리눅스 `w::Lim`, windows `u::Lim` —
+    rustc 두 빌드 경고와 같다.
+  - g1(`struct D<const N: usize = DEF>`, `struct W<T> where T: OnlyWhere`, `enum En<T: OnlyBound>`(blanket impl만),
+    `union Un<T: Copy + OnlyUnion>`, `struct Bind<T: Assoc<Out = Lit>>`): rustc 경고는 `Unused`뿐인데 main은 `Assoc`·`DEF`·
+    `Lit`·`OnlyBound`·`OnlyUnion`·`OnlyWhere`도 냈다. 새것은 `Unused`만. type 레벨에 `g1 -> g1::D`가 새로 생긴다 — 크레이트
+    루트 상수 `DEF`가 모듈로 접히는, 필드 `[u8; LEN]`과 같은 규칙(README에 적힌 형태).
+  - g3(`#[cfg(unix)] struct P<X: UnixOnly>`/`#[cfg(windows)] struct P<X: WinOnly>`, `#[cfg]`로 갈린 `use ..::Plat`을
+    bound로 쓴 struct, `#[cfg(test)]` struct의 bound): main은 리눅스·windows 모두 넷을 냈다. 새것은 리눅스 `WinOnly`·
+    `pw::Plat`, windows `UnixOnly`·`pu::Plat` — rustc 두 빌드 경고와 같다. `--tests`는 main 5건, 새것 0건.
+  - a6(`app`이 `dep`을 `struct S<T: dep::Tr>`에서만 씀): main `deps`가 `unused: app -> dep`, 새것 0 unused(rustc
+    `-W unused-crate-dependencies`는 `dep`을 경고하지 않는다).
+- **적대적 입력**(위 fixture와 x2·x2b·g2·a4·a10, 테스트 fixture 둘, main·새 바이너리로 `dead` 기본·`--tests`·
+  `--exclude-tests`·`--target` 리눅스/windows, `cycles` symbol·type·module 대조 — 스크립트 `r6-rustograph/cmp.sh`):
+  - x2: `use std::f64;` 옆 `fn f64`의 `[u8; f64::DIGITS as usize]`(새것도 `fn f64`를 낸다 — rustc와 같다), `use k::N as KN;`
+    옆 로컬 `struct N`의 `N::V`·`KN::V`(둘 다 살린다), 매크로가 만든 모듈 상수 `m::G`(모듈로 잇지 않는다). 같은 경로를
+    나눠 쓰는 `enum E2`와 `const E2`의 `E2::V as usize`는 새것이 const `E2`도 살린다(rustc는 const를 경고한다) — 경로만으로
+    이름공간을 가르지 못하는 정체 규칙(`harvest::identity`, references 간선은 같은 경로의 선언 모두로 추정 간선)이다.
+    x2b(본문의 `let _ = E2::V;`)에서 main도 같다 — 이 브랜치가 만든 규칙이 아니다(아래 후속 후보).
+  - g2: 제네릭 매개변수 `T`가 모듈 `struct T`를, const 매개변수 `N`이 모듈 `const N`을 가린다(`B<X: Tr<N>, const N>` — rustc
+    경고 `T`·`N`, 새것도 둘만), `where Self: Sized`, 별칭 기본값 `G<X = Al>`, const 기본값 안 연관 상수 `{ Cn::D }`, 앞
+    매개변수를 쓰는 기본값 `Uses<M, Q = M>`. main 6건, 새것 `N`·`T` — rustc와 같다.
+  - a4: `struct Node<V: Visitor>`와 기본 메서드가 `&Node<Self>`를 받는 `Visitor`(다른 모듈) — 새것은 type 레벨
+    `Node ↔ Visitor`·module 레벨 `node ↔ vis` 순환을 새로 낸다(심볼 레벨 0). 기본 메서드가 본문 없는 선언이면 순환이 없다.
+    계층으로 나눌 수 없는 실제 결합이라 README에 적었다.
+  - a10: HRTB·Fn 문법 bound(`F: for<'a> Fn(&'a OnlyArg) -> OnlyRet`), 연관 타입 bound(`T: Out<O: OnlyAssocBound>`),
+    `self::`·`crate::`·`super::` 앞부분, impl 메서드 시그니처의 `[u8; Self::K]`·`[u8; <Fb as HasK>::K]`(`type Fb = u8`):
+    rustc 경고 0, main 4건(`HasK`·`OnlyAssocBound`·`Out`·`inner::T`), 새것 0.
+  - n1(남은 한계 확인): impl 연관 상수(`impl S { const K: u32 = make(); const T: OnlyConstTy = .. }`)와 타입 자리 qself
+    (`x: <u8 as Tr>::Out`) — rustc 경고 0인데 main·새것 모두 `OnlyConstTy`·`Tr`·`make`를 낸다(아래 후속 후보).
+- **반례 말뭉치**(5차와 같은 크레이트 17개, 이 저장소는 `0235808` 사본. main·새 바이너리로 `graph --level symbol --tests`,
+  `dead` 여섯 변형, `cycles` 세 레벨 × `--tests` 유무, `deps` — 스크립트 `r6-rustograph/corpus.sh`·`compare.py`):
+  - 표현식 자리 규칙만 넣은 바이너리의 `graph`는 17개 모두 main과 바이트 단위로 같다(그 형태가 말뭉치에 없다).
+  - 정점 ID·그래프 limitation·`deps` 같음, 잃은 간선 0, 새 간선 142개(모두 struct 제네릭 bound·기본값의 references —
+    hashbrown 113(`A: Allocator = Global`), rowan 9(`L: Language`·`N: AstNode`), ra_ap_hir_ty 8, zerocopy 5, clap_builder 4
+    (`Error<F: ErrorFormatter = DefaultFormatter>` — 별칭 `DefaultFormatter`의 `#[cfg]` 대안마다), ra_ap_hir_def·syn·
+    tokio 각 1).
+  - 새로 낸 dead 0. 사라진 것: `--tests` 3(rowan `api::Language`·`ast::AstNode`, tokio `util::linked_list::Link`),
+    `--retain-public`·`--tests --retain-public`·리눅스·windows 각 1(tokio `Link` — `LinkedList<L: Link>`). 기본 변형은 변화 없음.
+  - 심볼 29·type 97·module 34 순환은 수와 구성원 모두 그대로다. zerocopy module 레벨 note의 추정 간선 수가 267 → 266 —
+    추정 간선뿐이던 `zerocopy::wrappers → zerocopy`가 `MaybeUninit<T: KnownLayout>` bound로 확정이 됐다. clap_builder
+    `--target`의 "cfg-gated edges kept" 셈이 880 → 882(`feature = "error-context"` 조건의 새 간선 둘).
+- **검증**(2026-11-28, 로컬 cargo 1.97, `CARGO_PROFILE_DEV_DEBUG=0`·`-j 2`, `CARGO_TARGET_DIR`는 스크래치): `cargo fmt
+  --check`, `cargo clippy --locked --all-targets -- -D warnings` 0(`7509d43` 상태도 따로 돌림), `cargo test --locked`(26개
+  실행 단위 604개 통과, 실패 0 — 새 통합 테스트 2개), `scripts/coverage.sh` 94.87%(게이트 90%, 그 안의 테스트 실패 0),
+  `scripts/verify-cli-contract.sh <바이너리>` OK, `rules --strict` 0(종료 코드 0), `cycles --level symbol --strict` 0(종료 코드
+  0, type 23·module 2 — 변경 전과 같음), `scripts/verify-self-dead.sh <바이너리>` 0건 일치, MSRV `cargo +1.96.0 check --locked
+  --all-targets` 통과. 새 테스트 2개는 `origin/main`의 `src/harvest.rs`로 돌리면 둘 다 실패하고(나머지 42개는 통과), 변이
+  7개(표현식 자리 폴백 끄기·앞부분 거르기 끄기·모듈 앞부분 잇기·폴백 대상의 임포트 조건 버리기, struct·enum·union 제네릭
+  수확 각각 끄기)를 모두 잡는다. `7509d43` 상태의 `syntax_coverage`(43개)도 통과한다.
+  **실행하지 않음**: `--features semantic` test·clippy와 MSRV의 semantic check(공유 디스크 여유가 3GB 남짓이라 ra_ap 빌드를
+  하지 않았다 — `sem.rs`는 `harvest`를 부르지 않고, semantic 테스트가 읽는 `tests/fixture`의 syn 그래프는 main과 새
+  바이너리에서 바이트 단위로 같다. CI `semantic-lint`·`msrv`·test 잡), GLM 리뷰(`packet-ask` 없음).
+- 자기 분석 기준(`rules --strict` 0, `cycles --level symbol --strict` 0, type 레벨 23·module 레벨 2, `self-dead.expected`
+  0건 — 이 변경 뒤에도 같다), 하지 않기로 한 것(`query` 스키마 맞추기·`edge_evidence` 이름 바꾸기, 토큰·릴리스),
+  persistence `relation-use` 생산자 목록은 아래 2026-11-15 절 그대로 유효하다.
+
+### 다음 할 일
+
+1. 코디네이터가 이 브랜치를 push하고 PR을 연다(템플릿 제목 Change / Verification / Contract and policy — 본문 초안은 이
+   세션의 스크래치 `pr/rustograph-r6.md`). CI(특히 `semantic-lint`·`msrv`·coverage — semantic은 로컬에서 돌리지 않았다)를
+   확인한다.
+2. **0.8.0 릴리스**(사용자 결정): 절차는 아래 3차 절 "다음 할 일" 2번과 같다.
+3. isthmus `compatibility.json`의 rustograph 핀(현재 0.4.1) 갱신을 isthmus 쪽에 알린다.
+
+### 후속 후보 (사용자가 고른다)
+
+- 5차 절의 후보 가운데 이번에 고친 것: "표현식 자리의 연관 상수·배리언트 경로"(전부), "impl 연관 타입·별칭이 아닌 아이템의
+  bound·기본값"의 struct·enum·union 부분. 나머지는 5차 절 설명대로 유효하다 — 별칭 접기(사용자 결정), 별칭을 거친 연관
+  함수 호출, windows 전용 별칭의 `all(unix, windows)` 조건, 매크로로만 쓰는 배열 길이 상수, `deps`의 `#[cfg]`, 4차·3차 절
+  후보.
+- **trait·fn·impl 제네릭과 supertrait, impl 연관 타입**: `trait Tr<T: B>`·`trait Tr: Super`·`trait Tr { type Out: B; }`,
+  `fn f<T>() where T: OnlyWhere`, `impl<T: Tr> S<T>`, `impl Iterator for X { type Item = Y; }`는 아직 수확하지 않는다.
+  trait 쪽을 하지 않은 이유: 트레이트 정점에서 나가는 간선은 지금 속성 경로 참조뿐이라, bound가 struct → 트레이트 간선을
+  더해도 심볼 레벨 순환이 생기지 않는다. 트레이트 → struct 간선(supertrait 인자·트레이트 제네릭)을 더하면 `struct Tree<N: Node>`와
+  `trait Node: AsRef<Tree<Self>>` 같은 선언끼리의 고리가 심볼 레벨 순환이 된다 — 심볼 레벨이 묻는 "어느 코드가
+  재귀하는가"에는 거짓이라, 데이터 타입처럼 빼는 규칙을 함께 정해야 한다. fn·impl 쪽은 `BodyItem`(공개 구조체, 필드가 모두
+  공개)에 그 fn 자신의 제네릭을 따로 넘겨야 해서 라이브러리 호출자를 깨는 필드 추가다(지금 `generic_scopes`는 impl과 메서드
+  제네릭을 섞는다).
+- **선언 표현식 자리의 메서드·모듈 앞부분**: `[u8; Sz::len()]`은 `Sz`만 잇고 `Sz::len`은 잇지 않는다 — 다른 곳에서 부르지
+  않으면 그 메서드가 거짓 dead일 수 있다(main부터, 셈 없음). `decl_edges`에 메서드 색인을 넘기면 본문의
+  `type_relative_call`처럼 이을 수 있다. 매크로가 만든 모듈 상수 `m::G`는 모듈로 잇지 않는다(본문의 호출이 아닌 경로는
+  잇는다).
+- **impl·트레이트 연관 상수**(새로 확인, main부터): `impl S { const K: u32 = make(); const T: OnlyConstTy = .. }`의 초기식과
+  타입은 수확하지 않는다(n1 — rustc 경고 0인데 `make`·`OnlyConstTy`가 dead). 연관 상수는 정점이 없어서다. self 타입이
+  간선을 소유하게 하면 흔한 `const DEFAULT: Self = Self::new();`가 `S → S::new → S` 심볼 레벨 순환이 되니, 연관 상수에
+  정점(`S::K`)을 주는 쪽이 맞다 — 새 정점은 `dead`에 새로 나올 수 있어 rustc의 `associated constant is never used`와 말뭉치
+  대조가 필요하다.
+- **타입 자리 qself의 트레이트**(새로 확인, main부터): `x: <u8 as Tr>::Out`(필드·시그니처·본문 모두)은 `Tr`을 잇지 않는다
+  (n1 — `Tr`이 dead). 표현식 자리 `<S as Tr>::K`는 이번 수정으로, 본문의 값 경로는 전부터 잇는다. 타입 자리 경로
+  `Tr::Out`이 풀리지 않을 때 앞부분 트레이트를 잇거나 qself의 트레이트 부분(`path[..position]`)을 따로 해석하면 된다.
+- **같은 경로를 나눠 쓰는 두 선언**(x2·x2b, main부터): `enum E2`와 `#[allow(non_upper_case_globals)] const E2`처럼 경로가
+  같은 타입·값 선언은 소스 인스턴스 ID로 갈리고, references 간선은 둘 다로 추정 간선이 된다(`identity::Identities::targets`
+  — references는 이름공간을 증명하지 못해 모두 보존). 그래서 `E2::V`가 쓰이지 않는 const도 살린다. 간선이 대상 이름공간을
+  싣거나(타입 앞부분이면 타입 정점만) 정체 규칙이 종류로 거르면 고쳐진다.
+
+## 타입 별칭 우변·제네릭 간선, 선언 타입 경로의 자리별 해석 브랜치 (2026-11-25, 5차) — PR #60으로 머지됨(`0235808`)
 
 - 발행본은 [v0.7.0](https://github.com/ictechgy/rustograph/releases/tag/v0.7.0)(2026-11-03, 자산 6개)이다.
   v0.6.0은 2026-10-25, v0.5.0은 2026-10-13에 발행됐다. v0.4.2는 태그 없이 v0.5.0으로 이어졌다.

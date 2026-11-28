@@ -186,27 +186,40 @@ Vertices: `crate`, `module`, `struct`, `enum`, `trait`, `union`, `typealias`,
   two symbols is. Reachability is unaffected — a recursive function is reached
   through its callers.
 - A struct, enum, or union has a `references` edge to each workspace type its
-  fields name, and a type alias has one to each workspace item named by its
-  right-hand side, its generic bounds and defaults, and its `where` clause:
-  `type A = B;` is another name for `B`, so `A { .. }`, `A::V(..)` or `x: A`
-  use `B`, `type Result<T, E = Error> = ..` uses `Error`, and a crate that
-  names a dependency only in an alias uses that dependency. Paths in field,
-  alias, and signature types resolve by position, as rustc resolves them: a
-  type position looks in the type namespace first, an expression position (an
-  array length `[u8; N]`, a braced argument `Buf<{ N }>`, an alias's const
-  default) in the value namespace first, and a bare generic argument
-  (`Buf<SIZE>`) in the type namespace and then the value namespace. Generic
-  bounds, defaults and `where` clauses are harvested for type aliases only:
-  on a struct, enum, trait or fn they are not read, so `DEF` in
-  `struct D<const N: usize = DEF>` or `OnlyWhere` in `where T: OnlyWhere` on a
-  struct or fn is still reported when nothing else names it. Generic type
-  parameters and `Self` are excluded. A const generic parameter hides
-  same-name module items: `N` in an expression position is the parameter, and
-  a bare `Buf<N>` is the parameter unless a type named `N` is in scope. Whether `cycles` counts that
-  edge between two data types (an alias counts as one) depends on the
-  question each level asks; `dead` and `rules` always use it. `deps` does not
-  evaluate `#[cfg]`: a dependency named only under a condition that no build
-  enables (`#[cfg(any())] type Never = never::X;`, or such a field) still
+  fields name and to each workspace item named by its generic bounds and
+  defaults and its `where` clause, and a type alias has one to each workspace
+  item named by its right-hand side, its generic bounds and defaults, and its
+  `where` clause: `type A = B;` is another name for `B`, so `A { .. }`,
+  `A::V(..)` or `x: A` use `B`, `type Result<T, E = Error> = ..` uses `Error`,
+  `struct D<const N: usize = DEF>` uses `DEF`, and a crate that names a
+  dependency only in an alias or in a struct, enum or union bound uses that
+  dependency. Paths in field,
+  alias, generic, and signature types resolve by position, as rustc resolves
+  them: a type position looks in the type namespace first, an expression
+  position (an array length `[u8; N]`, a braced argument `Buf<{ N }>`, a const
+  parameter's default) in the value namespace first, and a bare generic
+  argument (`Buf<SIZE>`) in the type namespace and then the value namespace.
+  An expression-position path that does not resolve as a value but whose
+  prefix names a type item (an associated const `[u8; S::K]`, a variant cast
+  `[u8; E::B as usize]`, a const associated function `[u8; S::len()]`, or
+  `<S as Tr>::K`) references that type, as a type-relative path in a body
+  does. The associated item itself gets no edge (`S::len` stays unlinked), and
+  neither does a prefix that only resolves through the fallback to another
+  namespace (`fn f64` beside `use std::f64;` in `f64::DIGITS`) or a module
+  prefix (`m::G` for a const a macro generates in `m`), which a non-call path
+  in a body would link. Generic bounds,
+  defaults and `where` clauses are harvested for type aliases, structs, enums
+  and unions only: on a trait (its generics, supertraits and associated
+  types), a fn or an impl they are not read, so `OnlyWhere` in
+  `fn f<T>() where T: OnlyWhere` is still reported when nothing else names
+  it. Generic type parameters and `Self` are excluded. A const generic
+  parameter hides same-name module items: `N` in an expression position is
+  the parameter, and a bare `Buf<N>` is the parameter unless a type named `N`
+  is in scope. Whether `cycles` counts that edge between two data types (an
+  alias counts as one) depends on the question each level asks; `dead` and
+  `rules` always use it. `deps` does not evaluate `#[cfg]`: a dependency named
+  only under a condition that no build enables
+  (`#[cfg(any())] type Never = never::X;`, or such a field or bound) still
   counts as used.
   - Symbol level asks which code recurses — which calls and uses loop back to
     themselves. Mutually recursive data definitions
@@ -228,7 +241,11 @@ Vertices: `crate`, `module`, `struct`, `enum`, `trait`, `union`, `typealias`,
     a macro folds into its module at these levels, so an alias or a struct
     that names a module-level const (`type Arr = [AE; LEN];` at the crate
     root) forms a cycle with that module when the module's own code uses the
-    alias or struct.
+    alias or struct. A bound is such a dependency too: `struct Node<V: Visitor>`
+    and a `Visitor` whose default method takes `&Node<Self>` form a type-level
+    cycle (and a module-level one when they live in different modules). Symbol
+    level sees no cycle there: the edge back leaves the default method, and
+    the trait only `contains` it.
 - `Self` in an impl body or signature resolves to the impl's self type.
   `<T as Tr>::m()` calls `T`'s impl method, `<T>::m()` and an associated
   function passed as a value (`.map(T::new)`) reach `T`'s same-name method.

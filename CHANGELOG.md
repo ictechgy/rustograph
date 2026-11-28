@@ -186,8 +186,8 @@
   type 레벨 순환이고 둘이 다른 모듈이면 module 레벨 순환이며, 모듈 상수를 가리키는 별칭(`type Arr = [AE; LEN];`)은
   상수가 모듈로 접혀 그 모듈과 순환일 수 있다(같은 필드를 가진 struct처럼). 그래서 `cycles --level type`·`--level
   module`의 `--strict`가 새로 실패할 수 있다. `deps`는 `#[cfg]`를 평가하지 않아, 어느 빌드도 켜지 않는 조건 아래
-  별칭(`#[cfg(any())] type Never = never::X;`)에서만 이름 붙인 의존도 쓰인 것으로 센다(필드와 같다). struct·enum·
-  trait·fn 제네릭의 bound·기본값과 impl 연관 타입(`type Item = Y;`)은 수확하지 않는다.
+  별칭(`#[cfg(any())] type Never = never::X;`)에서만 이름 붙인 의존도 쓰인 것으로 센다(필드와 같다). trait·fn·impl
+  제네릭의 bound·기본값과 impl 연관 타입(`type Item = Y;`)은 수확하지 않는다(struct·enum·union의 것은 아래 항목).
 - 선언 타입(필드·별칭 우변과 제네릭·fn과 메서드 시그니처)의 경로를 rustc처럼 자리대로 푼다. 표현식 자리(배열 길이
   `[u8; N]`, 중괄호 인자 `Buf<{ N }>`, 별칭의 const 기본값)는 값 이름공간이 먼저다 — 이전에는 타입 이름공간부터 찾아,
   `use super::k::N;`(상수)과 `struct N`이 함께 있는 모듈의 `[u8; N]`이 그 struct로 갔다(쓰이는 상수가 `dead`에
@@ -204,6 +204,36 @@
   사라진 dead는 기본 23·`--tests` 19·`--retain-public`·`--tests --retain-public`·리눅스·windows 각 2. 심볼·module 레벨
   순환은 그대로이고, type 레벨은 강연결 요소가 커지거나 합쳐져 99개에서 97개가 됐다(ra_ap_hir_ty에는 별칭
   `DeconstructedPat`·`WitnessPat`·`MatchArm`과 그 별칭을 시그니처에 쓰는 `MatchCheckCtx`의 순환 하나가 새로 생겼다).
+- struct·enum·union 제네릭 매개변수의 bound·기본값·`where` 절을 그 타입에서 나가는 `references` 간선으로 수확한다 —
+  별칭에 쓰던 규칙(`push_generics`) 그대로다. `struct D<const N: usize = DEF>`의 `DEF`, `struct W<T> where T: OnlyWhere`의
+  `OnlyWhere`, `enum En<T: OnlyBound>`의 `OnlyBound`, `struct Bind<T: Assoc<Out = Lit>>`의 `Assoc`·`Lit`처럼 그
+  자리에서만 이름 붙는 상수·트레이트·타입이 `dead`에 unreachable로 나왔다(rustc는 경고하지 않는다 — 반례 말뭉치에서는
+  tokio `util::linked_list::Link`(`LinkedList<L: Link>`), rowan `api::Language`·`ast::AstNode`). 의존 크레이트를
+  bound에서만 쓰는 크레이트(`struct S<T: dep::Tr>`)에서 `deps`가 그 의존을 unused로 보고했다. 제네릭 매개변수는 같은
+  이름의 모듈 아이템을 가린다(`struct S<T: Clone>` 옆 `struct T`, const 매개변수 `N` 옆 `const N`은 rustc처럼 dead로
+  남는다). 간선은 아이템의 `#[cfg]`와 거쳐 온 임포트의 조건을 싣고, `#[cfg]`로 두 번 선언한 struct는 선언마다 자기
+  bound를 가리킨다. type·module 레벨에서는 bound도 의존이라, struct가 bound로 이름 붙이는 트레이트의 기본 메서드가 그
+  struct를 쓰면(`struct Node<V: Visitor>`와 `fn visit(&self, n: &Node<Self>) { .. }`) 새 순환이 생길 수 있다 — 심볼
+  레벨은 아니다. `deps`는 `#[cfg]`를 평가하지 않아 `#[cfg(any())]` 아래 bound에서만 이름 붙인 의존도 쓰인 것으로 센다
+  (필드·별칭과 같다). trait의 제네릭·supertrait·연관 타입 bound, fn·impl 제네릭은 아직 수확하지 않는다.
+- 선언 타입(필드·별칭·제네릭·시그니처)의 표현식 자리에서 값으로 풀리지 않는 경로의 앞부분이 타입 아이템이면 그 타입으로
+  간선을 단다 — 연관 상수 `[u8; OnlyAssoc::K]`, 배리언트 캐스트 `fn sig(x: [u8; E::B as usize])`, const 연관 함수
+  `[u8; Sz::len()]`, `<S as Tr>::K`, 별칭의 const 기본값 `{ AlD::D }`. 연관 상수·배리언트는 정점이 없어 이전에는 아무
+  간선도 없었고, 그렇게만 쓰는 타입이 rustc 경고 없이 `dead`에 나왔다. 앞부분 판정은 본문의 타입 상대 경로와 같다
+  (`is_prefix_type` — 다른 이름공간으로 넘어간 해석, 예를 들어 `use std::f64;` 옆 `fn f64`의 `f64::DIGITS`는 잇지
+  않는다). 본문과 달리 모듈 앞부분(매크로가 만든 `m::G`)은 잇지 않고, 앞부분 타입 아래 메서드(`Sz::len`)도 잇지 않는다
+  (선언 간선은 메서드 색인을 보지 않는다 — 그 메서드는 다른 곳에서 부르지 않으면 dead에 남는다). 앞부분이 `#[cfg]`로
+  갈린 임포트를 지나면 대안마다 그 조건을 단 간선이다. 같은 경로를 나눠 쓰는 두 선언(`enum E2`와
+  `#[allow(non_upper_case_globals)] const E2`)은 본문의 `E2::V`처럼 둘 다 추정 간선을 받는다 — 경로만으로 이름공간을
+  가르지 못하는 기존 정체 규칙이다.
+- 위 두 항목의 반례 말뭉치 17개 결과(main `0235808` 대비): 새 간선 142개(모두 struct 제네릭 bound·기본값의
+  references — hashbrown 113(`A: Allocator = Global`)·rowan 9·ra_ap_hir_ty 8·zerocopy 5·clap_builder 4·ra_ap_hir_def·
+  syn·tokio 각 1). 표현식 자리 규칙만으로는 17개 모두 그래프가 바이트 단위로 같다. 잃은 간선 0, 정점 ID·그래프
+  limitation·`deps` 같음. 새로 낸 dead 0, 사라진 dead는 `--tests` 3(rowan 2·tokio 1)·`--retain-public`·`--tests
+  --retain-public`·리눅스·windows 각 1(tokio). 심볼(29)·type(97)·module(34) 레벨 순환은 수와 구성원 모두 그대로다.
+  zerocopy module 레벨 note의 추정 간선 수가 267에서 266이 됐다 — 추정 간선뿐이던 `zerocopy::wrappers → zerocopy`가
+  `MaybeUninit<T: KnownLayout>` bound로 확정 간선이 됐다. clap_builder `--target`의 "cfg-gated edges kept" 셈은 880에서
+  882다(`feature = "error-context"` 조건을 단 새 간선 둘).
 - 문서: README·README.ko 그래프 모델이 두 데이터 타입 사이의 필드 간선을 심볼 레벨 `cycles`는 빼고 type·module
   레벨은 세는 근거를 나란히 적는다 — 심볼 레벨은 어느 코드가 재귀하는지, type·module 레벨은 그 단위를 계층으로
   나눌 수 있는지를 묻는다.
