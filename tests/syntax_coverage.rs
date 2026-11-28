@@ -1078,6 +1078,79 @@ fn main() { let _ = take(None, None); }
     }
 }
 
+/// 하위 모듈의 제네릭 bound·기본값에서 그 모듈에 묶이지 않은 이름은 prelude의 것이다 — 크레이트 루트의 같은 이름
+/// 아이템이 아니다. rustc는 루트의 `trait Iterator`·`trait Default`를 쓰이지 않는다고 경고하고, `retry`의
+/// `Result<u8, std::io::Error>`(인자 둘)는 std의 `Result`다. 크레이트 루트로 넘어가던 때는 두 트레이트가 거짓으로 살아
+/// 있었고, `Retry → Result` 간선이 거짓 module 순환 `crate ↔ retry`를 만들었다. 임포트·`crate::` 경로로 이름 붙인
+/// 루트 아이템은 그대로 잇는다.
+#[test]
+fn generic_bounds_in_submodules_do_not_fall_back_to_crate_root_items() {
+    let ws = Workspace::new(
+        "rootfallback",
+        &[
+            ("Cargo.toml", &manifest("rootfallback")),
+            (
+                "src/main.rs",
+                r#"
+#[derive(Debug)]
+pub struct Error;
+pub type Result<T> = std::result::Result<T, Error>;
+trait Iterator {}
+trait Default {}
+trait Local {}
+impl Local for u8 {}
+mod sub {
+    pub struct S<I: Iterator, D: Default = u8> { pub i: I, pub d: D }
+}
+mod retry {
+    pub struct Retry<F: FnMut() -> Result<u8, std::io::Error>> { pub f: F }
+}
+mod imported {
+    use super::Local;
+    pub struct U<T: Local> { pub t: T }
+    pub struct V<T: crate::Local> { pub t: T }
+}
+fn top() -> Result<u8> {
+    let r = retry::Retry { f: || -> std::result::Result<u8, std::io::Error> { Ok(1) } };
+    let _ = r.f;
+    Ok(1)
+}
+fn main() {
+    let s = sub::S { i: std::iter::empty::<u8>(), d: 0u8 };
+    let u = imported::U { t: 1u8 };
+    let v = imported::V { t: 2u8 };
+    let _ = (s.i, s.d, u.t, v.t, top());
+}
+"#,
+            ),
+        ],
+    );
+    let doc = symbols(ws.path());
+    for (from, to) in [
+        ("rootfallback::sub::S", "rootfallback::Iterator"),
+        ("rootfallback::sub::S", "rootfallback::Default"),
+        ("rootfallback::retry::Retry", "rootfallback::Result"),
+    ] {
+        assert!(
+            !doc.edges.iter().any(|e| e.from == from && e.to == to),
+            "{from} -> {to}"
+        );
+    }
+    for from in ["rootfallback::imported::U", "rootfallback::imported::V"] {
+        assert!(
+            has_edge(&doc, from, "rootfallback::Local", EdgeKind::References),
+            "missing {from} -> rootfallback::Local"
+        );
+    }
+    let report = analysis::dead(&doc).unwrap();
+    assert_eq!(
+        unreachable_ids(&report),
+        ["rootfallback::Default", "rootfallback::Iterator"]
+    );
+    let modules = source::load(ws.path(), &source::Options::default()).unwrap();
+    assert!(analysis::cycles(&modules).cycles.is_empty());
+}
+
 /// 의존 크레이트를 타입 별칭으로만 쓰는 크레이트(`pub type Mine = Option<dep::Shared>;`)는 그 의존을 쓴다 —
 /// 별칭 우변을 수확하지 않던 때는 `deps`가 `unused: app -> dep`을 냈다(`cargo check`는 그 의존 없이는
 /// 컴파일되지 않는다). 별칭이 가리키는 의존 크레이트의 타입도 그 별칭에서 닿는다.
