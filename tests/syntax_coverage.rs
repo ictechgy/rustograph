@@ -839,6 +839,411 @@ fn main() {
     assert!(report.findings.is_empty(), "{:?}", unreachable_ids(&report));
 }
 
+/// 선언 타입의 표현식 자리에서 값으로 풀리지 않는 `Type::ITEM`(연관 상수 `OnlyAssoc::K`, 배리언트 `E::B as usize`,
+/// const 연관 함수 `Sz::len()`, `<S as Tr>::K`, 별칭 앞부분 `Front::N`, 별칭의 const 기본값 `{ AlD::D }`)은 앞부분
+/// 타입을 이름 붙인다. rustc는 `Unused`·`fn f64`(과 배리언트 `A`)만 경고하는데 예전에는 그 타입들이 모두 unreachable이었다.
+/// 앞부분이 다른 이름공간으로 넘어간 해석(`use std::f64;` 옆 `fn f64`)과 모듈(그래프 밖 재노출 `m::MAX`)은 잇지 않는다.
+/// `#[cfg]`로 갈린 임포트를 앞부분으로 쓰면 대안마다 그 조건을 단 간선이다.
+#[test]
+fn expression_position_type_relative_paths_reference_the_prefix_type() {
+    let ws = Workspace::new(
+        "exprassoc",
+        &[
+            ("Cargo.toml", &manifest("exprassoc")),
+            (
+                "src/main.rs",
+                r#"
+#![allow(deprecated)]
+use std::f64;
+fn f64() {}
+struct OnlyAssoc;
+impl OnlyAssoc { const K: usize = 2; }
+enum E { A, B }
+struct H { a: [u8; OnlyAssoc::K], b: [u8; f64::DIGITS as usize], g: [u8; m::MAX as usize] }
+fn sig(x: [u8; E::B as usize]) -> usize { x.len() }
+struct AlD;
+impl AlD { const D: usize = 1; }
+type Al<const N: usize = { AlD::D }> = [u8; N];
+trait Tr { const K: usize; }
+struct S;
+impl Tr for S { const K: usize = 3; }
+struct Q { q: [u8; <S as Tr>::K] }
+struct Behind;
+impl Behind { const N: usize = 1; }
+type Front = Behind;
+struct R { r: [u8; Front::N] }
+struct Sz;
+impl Sz { const fn len() -> usize { 4 } }
+struct L { l: [u8; Sz::len()] }
+mod m { pub use std::u8::MAX; }
+mod u { pub struct Lim; impl Lim { pub const N: usize = 1; } }
+mod w { pub struct Lim; impl Lim { pub const N: usize = 1; } }
+#[cfg(unix)]
+use crate::u::Lim;
+#[cfg(windows)]
+use crate::w::Lim;
+struct F { f: [u8; Lim::N] }
+struct Unused;
+fn main() {
+    let h = H { a: [0; 2], b: [0; 15], g: [0; 255] };
+    let a: Al = [0; 1];
+    let q = Q { q: [0; 3] };
+    let r = R { r: [0; 1] };
+    let l = L { l: [0; 4] };
+    let f = F { f: [0; 1] };
+    let _ = (h.a, h.b, h.g, sig([0; 1]), a, q.q, r.r, l.l, f.f);
+}
+"#,
+            ),
+        ],
+    );
+    let doc = symbols(ws.path());
+    for (from, to, kind) in [
+        ("exprassoc::H", "exprassoc::OnlyAssoc", EdgeKind::References),
+        ("exprassoc::sig", "exprassoc::E", EdgeKind::Signature),
+        ("exprassoc::Al", "exprassoc::AlD", EdgeKind::References),
+        ("exprassoc::Q", "exprassoc::Tr", EdgeKind::References),
+        ("exprassoc::R", "exprassoc::Front", EdgeKind::References),
+        ("exprassoc::L", "exprassoc::Sz", EdgeKind::References),
+    ] {
+        assert!(has_edge(&doc, from, to, kind), "missing {from} -> {to}");
+    }
+    for (to, cfg) in [
+        ("exprassoc::u::Lim", "unix"),
+        ("exprassoc::w::Lim", "windows"),
+    ] {
+        assert!(
+            doc.edges.iter().any(|e| e.from == "exprassoc::F"
+                && e.to == to
+                && e.kind == EdgeKind::References
+                && e.cfg.as_deref() == Some(cfg)),
+            "missing exprassoc::F -> {to} under {cfg}"
+        );
+    }
+    assert!(!doc
+        .edges
+        .iter()
+        .any(|e| e.from == "exprassoc::H" && (e.to == "exprassoc::f64" || e.to == "exprassoc::m")));
+    let report = analysis::dead(&doc).unwrap();
+    assert_eq!(
+        unreachable_ids(&report),
+        ["exprassoc::Unused", "exprassoc::f64"]
+    );
+}
+
+/// struct·enum·union 제네릭 매개변수의 bound·기본값과 where 절도 그 타입이 이름 붙이는 것이다 — 별칭과 같은 규칙이다.
+/// rustc는 아래에서 `Unused`·`struct T`·`const N`만 경고하는데(제네릭 매개변수 `T`·`N`이 같은 이름의 모듈 아이템을
+/// 가린다), 예전에는 그 자리에서만 이름 붙는 `DEF`·`OnlyWhere`·`OnlyBound`·`OnlyUnion`·`Assoc`·`Lit`·`Tr`·`Cn`도
+/// unreachable이었다.
+#[test]
+fn struct_enum_union_generic_bounds_and_defaults_are_references() {
+    let ws = Workspace::new(
+        "typegen",
+        &[
+            ("Cargo.toml", &manifest("typegen")),
+            (
+                "src/main.rs",
+                r#"
+use std::marker::PhantomData;
+struct T;
+const N: usize = 1;
+const DEF: usize = 2;
+struct D<const N: usize = DEF> { a: [u8; N] }
+trait OnlyWhere {}
+impl OnlyWhere for u8 {}
+struct W<T> where T: OnlyWhere { t: T }
+trait OnlyBound {}
+impl<T> OnlyBound for T {}
+enum En<T: OnlyBound> { V(T) }
+trait OnlyUnion {}
+impl OnlyUnion for u32 {}
+union Un<T: Copy + OnlyUnion> { t: T }
+trait Assoc { type Out; }
+struct Lit;
+impl Assoc for u16 { type Out = Lit; }
+struct Bind<T: Assoc<Out = Lit>> { p: PhantomData<T> }
+trait Tr<const M: usize> {}
+impl<const M: usize> Tr<M> for u8 {}
+struct B<X: Tr<N>, const N: usize> { x: X }
+struct Cn;
+impl Cn { const D: usize = 2; }
+struct K<const L: usize = { Cn::D }> { k: [u8; L] }
+struct S<T: Clone> { t: T }
+struct Unused;
+fn main() {
+    let d: D = D { a: [0; 2] };
+    let w = W { t: 1u8 };
+    let e = En::V(1u8);
+    let u = Un { t: 1u32 };
+    let b: Bind<u16> = Bind { p: PhantomData };
+    let bx: B<u8, 1> = B { x: 1 };
+    let k: K = K { k: [0; 2] };
+    let s = S { t: 1u8 };
+    let _ = (d.a, w.t, matches!(e, En::V(_)), unsafe { u.t }, b.p, bx.x, k.k, s.t);
+}
+"#,
+            ),
+        ],
+    );
+    let doc = symbols(ws.path());
+    for (from, to) in [
+        ("typegen::D", "typegen::DEF"),
+        ("typegen::W", "typegen::OnlyWhere"),
+        ("typegen::En", "typegen::OnlyBound"),
+        ("typegen::Un", "typegen::OnlyUnion"),
+        ("typegen::Bind", "typegen::Assoc"),
+        ("typegen::Bind", "typegen::Lit"),
+        ("typegen::B", "typegen::Tr"),
+        ("typegen::K", "typegen::Cn"),
+    ] {
+        assert!(
+            has_edge(&doc, from, to, EdgeKind::References),
+            "missing {from} -> {to}"
+        );
+    }
+    for (from, to) in [("typegen::B", "typegen::N"), ("typegen::S", "typegen::T")] {
+        assert!(
+            !has_edge(&doc, from, to, EdgeKind::References),
+            "{from} -> {to}"
+        );
+    }
+    let report = analysis::dead(&doc).unwrap();
+    assert_eq!(
+        unreachable_ids(&report),
+        ["typegen::N", "typegen::T", "typegen::Unused"]
+    );
+}
+
+/// 제네릭 매개변수의 `#[cfg]`는 그 bound·기본값 간선의 조건이다 — 필드의 `#[cfg]`와 같다. rustc는 리눅스에서
+/// `WinOnly`·`WinA`를, windows에서 `UnixOnly`·`UnixA`를 쓰이지 않는다고 경고하는데, 매개변수 조건을 버리던 때는
+/// `--target`이 어느 쪽도 내지 못했다(struct와 별칭 모두).
+#[test]
+fn generic_parameter_cfg_is_carried_onto_bound_edges() {
+    let ws = Workspace::new(
+        "paramcfg",
+        &[
+            ("Cargo.toml", &manifest("paramcfg")),
+            (
+                "src/main.rs",
+                r#"
+trait UnixOnly {}
+trait WinOnly {}
+trait UnixA {}
+trait WinA {}
+struct P<#[cfg(unix)] X: UnixOnly + ?Sized, #[cfg(windows)] X: WinOnly + ?Sized> { x: Box<X> }
+#[allow(type_alias_bounds)]
+type PA<#[cfg(unix)] X: UnixA + ?Sized, #[cfg(windows)] X: WinA + ?Sized> = Box<X>;
+#[cfg(unix)]
+type PX = dyn UnixOnly;
+#[cfg(windows)]
+type PX = dyn WinOnly;
+#[cfg(unix)]
+type AX = dyn UnixA;
+#[cfg(windows)]
+type AX = dyn WinA;
+fn take(p: Option<&P<PX>>, a: Option<PA<AX>>) -> bool { p.is_none() && a.is_none() }
+fn main() { let _ = take(None, None); }
+"#,
+            ),
+        ],
+    );
+    let doc = symbols(ws.path());
+    for (from, to, cfg) in [
+        ("paramcfg::P", "paramcfg::UnixOnly", "unix"),
+        ("paramcfg::P", "paramcfg::WinOnly", "windows"),
+        ("paramcfg::PA", "paramcfg::UnixA", "unix"),
+        ("paramcfg::PA", "paramcfg::WinA", "windows"),
+    ] {
+        assert!(
+            doc.edges.iter().any(|e| e.from == from
+                && e.to == to
+                && e.kind == EdgeKind::References
+                && e.cfg.as_deref() == Some(cfg)),
+            "missing {from} -> {to} under {cfg}"
+        );
+    }
+    for (triple, unused) in [
+        (
+            "x86_64-unknown-linux-gnu",
+            ["paramcfg::WinA", "paramcfg::WinOnly"],
+        ),
+        (
+            "x86_64-pc-windows-msvc",
+            ["paramcfg::UnixA", "paramcfg::UnixOnly"],
+        ),
+    ] {
+        let target = doc.for_target(triple, &rustograph::cfgeval::Facts::from_triple(triple));
+        let report = analysis::dead(&target).unwrap();
+        assert_eq!(unreachable_ids(&report), unused, "{triple}");
+    }
+}
+
+/// 하위 모듈의 제네릭 bound·기본값에서 그 모듈에 묶이지 않은 이름은 prelude의 것이다 — 크레이트 루트의 같은 이름
+/// 아이템이 아니다. rustc는 루트의 `trait Iterator`·`trait Default`를 쓰이지 않는다고 경고하고, `retry`의
+/// `Result<u8, std::io::Error>`(인자 둘)는 std의 `Result`다. 크레이트 루트로 넘어가던 때는 두 트레이트가 거짓으로 살아
+/// 있었고, `Retry → Result` 간선이 거짓 module 순환 `crate ↔ retry`를 만들었다. 임포트·`crate::` 경로로 이름 붙인
+/// 루트 아이템은 그대로 잇는다.
+#[test]
+fn generic_bounds_in_submodules_do_not_fall_back_to_crate_root_items() {
+    let ws = Workspace::new(
+        "rootfallback",
+        &[
+            ("Cargo.toml", &manifest("rootfallback")),
+            (
+                "src/main.rs",
+                r#"
+#[derive(Debug)]
+pub struct Error;
+pub type Result<T> = std::result::Result<T, Error>;
+trait Iterator {}
+trait Default {}
+trait Local {}
+impl Local for u8 {}
+mod sub {
+    pub struct S<I: Iterator, D: Default = u8> { pub i: I, pub d: D }
+}
+mod retry {
+    pub struct Retry<F: FnMut() -> Result<u8, std::io::Error>> { pub f: F }
+}
+mod imported {
+    use super::Local;
+    pub struct U<T: Local> { pub t: T }
+    pub struct V<T: crate::Local> { pub t: T }
+}
+fn top() -> Result<u8> {
+    let r = retry::Retry { f: || -> std::result::Result<u8, std::io::Error> { Ok(1) } };
+    let _ = r.f;
+    Ok(1)
+}
+fn main() {
+    let s = sub::S { i: std::iter::empty::<u8>(), d: 0u8 };
+    let u = imported::U { t: 1u8 };
+    let v = imported::V { t: 2u8 };
+    let _ = (s.i, s.d, u.t, v.t, top());
+}
+"#,
+            ),
+        ],
+    );
+    let doc = symbols(ws.path());
+    for (from, to) in [
+        ("rootfallback::sub::S", "rootfallback::Iterator"),
+        ("rootfallback::sub::S", "rootfallback::Default"),
+        ("rootfallback::retry::Retry", "rootfallback::Result"),
+    ] {
+        assert!(
+            !doc.edges.iter().any(|e| e.from == from && e.to == to),
+            "{from} -> {to}"
+        );
+    }
+    for from in ["rootfallback::imported::U", "rootfallback::imported::V"] {
+        assert!(
+            has_edge(&doc, from, "rootfallback::Local", EdgeKind::References),
+            "missing {from} -> rootfallback::Local"
+        );
+    }
+    let report = analysis::dead(&doc).unwrap();
+    assert_eq!(
+        unreachable_ids(&report),
+        ["rootfallback::Default", "rootfallback::Iterator"]
+    );
+    let modules = source::load(ws.path(), &source::Options::default()).unwrap();
+    assert!(analysis::cycles(&modules).cycles.is_empty());
+}
+
+/// 2015 판의 앞 `::` 경로(`T: ::Tr`, `T: ::m::MTr`, 별칭 `T: ::ATr`)는 크레이트 루트 경로다 — bound가 크레이트 루트로
+/// 넘어가지 않게 한 뒤에도 그 판에서는 루트에서 찾는다. 경로 세그먼트가 앞 `::`를 버려 그것을 잃던 때는 rustc가 경고하지
+/// 않는 세 트레이트를 `dead`가 냈다. 같은 이름의 `trait Tr`을 둔 하위 모듈의 `::Tr`도 루트의 것이다. 2018 판 이후의
+/// `::dep::DTr`은 외부 크레이트라, 하위 모듈에서든 같은 이름 `mod dep` 옆에서든 그 모듈이 아니다. rustc는 하위 모듈의
+/// `Tr`과 `mod dep`의 `DTr`만 쓰이지 않는다고 경고한다.
+#[test]
+fn edition_2015_leading_colon_bounds_resolve_from_the_crate_root() {
+    let ws = Workspace::new(
+        "leadcolon",
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = ['app15', 'app18', 'dep']\nresolver = '2'\n",
+            ),
+            (
+                "app15/Cargo.toml",
+                "[package]\nname='app15'\nversion='0.1.0'\nedition='2015'\n",
+            ),
+            (
+                "app15/src/main.rs",
+                r#"
+trait Tr {}
+impl Tr for u8 {}
+mod m { pub trait MTr {} impl MTr for u8 {} }
+trait ATr {}
+mod sub {
+    pub struct S<T: ::Tr>(pub T);
+    pub struct S2<T: ::m::MTr>(pub T);
+    #[allow(type_alias_bounds)]
+    pub type A<T: ::ATr> = Option<T>;
+}
+mod shadow {
+    pub trait Tr {}
+    pub struct Sh<T: ::Tr>(pub T);
+}
+fn main() {
+    let _ = (sub::S(1u8), sub::S2(1u8), shadow::Sh(1u8));
+    let _: sub::A<u8> = None;
+}
+"#,
+            ),
+            (
+                "app18/Cargo.toml",
+                "[package]\nname='app18'\nversion='0.1.0'\nedition='2021'\n\
+                 [dependencies]\ndep = { path = '../dep' }\n",
+            ),
+            (
+                "app18/src/main.rs",
+                r#"
+mod dep { pub trait DTr {} }
+mod sub { pub struct S<T: ::dep::DTr>(pub T); }
+struct R<T: ::dep::DTr>(T);
+fn main() { let _ = (sub::S(1u8), R(1u8)); }
+"#,
+            ),
+            (
+                "dep/Cargo.toml",
+                "[package]\nname='dep'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("dep/src/lib.rs", "pub trait DTr {}\nimpl<T> DTr for T {}\n"),
+        ],
+    );
+    let doc = symbols(ws.path());
+    for (from, to) in [
+        ("app15::sub::S", "app15::Tr"),
+        ("app15::sub::S2", "app15::m::MTr"),
+        ("app15::sub::A", "app15::ATr"),
+        ("app15::shadow::Sh", "app15::Tr"),
+        ("app18::sub::S", "dep::DTr"),
+        ("app18::R", "dep::DTr"),
+    ] {
+        assert!(
+            has_edge(&doc, from, to, EdgeKind::References),
+            "missing {from} -> {to}"
+        );
+    }
+    for (from, to) in [
+        ("app15::shadow::Sh", "app15::shadow::Tr"),
+        ("app18::sub::S", "app18::dep::DTr"),
+        ("app18::R", "app18::dep::DTr"),
+    ] {
+        assert!(
+            !doc.edges.iter().any(|e| e.from == from && e.to == to),
+            "{from} -> {to}"
+        );
+    }
+    let report = analysis::dead(&doc).unwrap();
+    assert_eq!(
+        unreachable_ids(&report),
+        ["app15::shadow::Tr", "app18::dep::DTr"]
+    );
+}
+
 /// 의존 크레이트를 타입 별칭으로만 쓰는 크레이트(`pub type Mine = Option<dep::Shared>;`)는 그 의존을 쓴다 —
 /// 별칭 우변을 수확하지 않던 때는 `deps`가 `unused: app -> dep`을 냈다(`cargo check`는 그 의존 없이는
 /// 컴파일되지 않는다). 별칭이 가리키는 의존 크레이트의 타입도 그 별칭에서 닿는다.
@@ -876,6 +1281,68 @@ fn type_alias_is_a_use_of_its_dependency() {
     let report = analysis::dead(&symbols(ws.path())).unwrap();
     assert_not_reported(&report, &["dep::Shared", "dep::Thing"]);
     assert_reported(&report, &["dep::Other"]);
+}
+
+/// `deps`는 어느 빌드도 켜지 않는 조건(`#[cfg(any())]`·`#[cfg(not(all()))]`·`#[cfg(false)]`, 그런 `mod` 안) 아래의
+/// 경로를 사용 증거로 쓰지 않는다 — rustc `-W unused-crate-dependencies`는 `never1`~`never4`를 경고한다. 그런 증거를
+/// 쓰던 때는 그 의존이 limitation 없이 사라졌다. 하위 모듈 struct bound에서만 이름 붙인 `dep::Tr`(blanket impl)은
+/// 쓰임이고(크레이트 루트로 넘어가지 않는 해석도 의존 크레이트는 찾는다), feature 조건은 평가하지 않아 `maybe`는 쓰인
+/// 것으로 남는다.
+#[test]
+fn deps_ignore_uses_under_never_enabled_cfg() {
+    let lib = "pub trait Tr {}\nimpl<T> Tr for T {}\npub struct S;\n";
+    let package =
+        |name: &str| format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n");
+    let members = ["dep", "never1", "never2", "never3", "never4", "maybe"];
+    let manifests: Vec<(String, String)> = members
+        .iter()
+        .flat_map(|m| {
+            [
+                (format!("{m}/Cargo.toml"), package(m)),
+                (format!("{m}/src/lib.rs"), lib.to_string()),
+            ]
+        })
+        .collect();
+    let app_manifest = format!(
+        "{}[features]\nnope = []\n[dependencies]\n{}",
+        package("app"),
+        members
+            .iter()
+            .map(|m| format!("{m} = {{ path = '../{m}' }}\n"))
+            .collect::<String>()
+    );
+    let mut files: Vec<(&str, &str)> = manifests
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    files.push((
+        "Cargo.toml",
+        "[workspace]\nmembers = ['app', 'dep', 'never1', 'never2', 'never3', 'never4', 'maybe']\nresolver = '2'\n",
+    ));
+    files.push(("app/Cargo.toml", &app_manifest));
+    files.push((
+        "app/src/main.rs",
+        r#"
+mod bounds {
+    pub struct B<T: dep::Tr> { pub t: T }
+}
+#[cfg(any())]
+struct F1 { x: never1::S }
+#[cfg(not(all()))]
+type A2 = never2::S;
+#[cfg(any())]
+mod gone { pub fn f() -> never3::S { never3::S } }
+#[cfg(false)]
+struct F4(never4::S);
+#[cfg(feature = "nope")]
+fn h() -> maybe::S { maybe::S }
+fn main() { let b = bounds::B { t: 1u8 }; let _ = b.t; }
+"#,
+    ));
+    let ws = Workspace::new("never-deps", &files);
+    let deps = deps::report(ws.path()).unwrap();
+    let unused: Vec<&str> = deps.unused.iter().map(|u| u.dep.as_str()).collect();
+    assert_eq!(unused, ["never1", "never2", "never3", "never4"]);
 }
 
 /// 링커·런타임이 부르는 진입점 속성 — Rust 2024의 `#[unsafe(no_mangle)]`, `cfg_attr` 안쪽의
