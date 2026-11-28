@@ -62,8 +62,8 @@ pub struct ModuleDecls<'a> {
     /// 범위 — persistence 사실을 감싸는 그래프 정점으로 귀속할 때 쓴다.
     /// 본문 아이템의 범위는 BodyItem이 이미 들고 있다.
     pub owner_spans: Vec<OwnerSpan>,
-    /// 본문 밖 선언이 담은 경로 참조 — 필드 타입, 타입 별칭 우변, `macro_rules!` 정의 본문. 해석은
-    /// 임포트가 채워진 뒤 2패스에서 [`decl_edges`]가 한다.
+    /// 본문 밖 선언이 담은 경로 참조 — 필드 타입, 타입 별칭 우변, struct·enum·union·별칭 제네릭의 bound·기본값·
+    /// where 절, `macro_rules!` 정의 본문. 해석은 임포트가 채워진 뒤 2패스에서 [`decl_edges`]가 한다.
     pub decl_refs: Vec<DeclRef>,
 }
 
@@ -71,12 +71,13 @@ pub struct ModuleDecls<'a> {
 ///
 /// struct·enum·union 필드의 타입은 그 타입이 쓰는 타입이다 — 모으지 않으면 DTO 필드로만 쓰는
 /// 타입이 unreachable로 보이고, 필드가 다른 모듈을 가리키는 의존이 규칙·순환에서 사라진다. 타입 별칭
-/// 우변(`type A = B;`)도 같다 — 별칭을 거친 쓰임은 우변 타입의 쓰임이다.
+/// 우변(`type A = B;`)도 같다 — 별칭을 거친 쓰임은 우변 타입의 쓰임이다. struct·enum·union·별칭 제네릭의
+/// bound·기본값·where 절도 그 선언이 이름 붙이는 것이라 같은 소유자로 모은다.
 /// `macro_rules!` 정의 본문의 경로(`$crate::m::f`)는 매크로를 펼친 곳에서 쓰이는 이름이라 확정
 /// 사용이 아니다 — 추정(tentative) 간선으로 dead·도달성에만 쓰인다.
 #[derive(Debug, Clone)]
 pub struct DeclRef {
-    /// 참조를 소유한 정점 ID — 필드면 그 타입, 별칭 우변이면 그 별칭, 매크로 본문이면 그 매크로.
+    /// 참조를 소유한 정점 ID — 필드·제네릭이면 그 타입, 별칭 우변이면 그 별칭, 매크로 본문이면 그 매크로.
     pub owner: String,
     /// 경로를 해석할 모듈 — 선언이 사는 모듈이다.
     pub module: String,
@@ -309,14 +310,19 @@ pub(crate) fn decls_with_markers<'a>(
                     let id = format!("{module_path}::{}", s.ident);
                     out.vertices
                         .push(v(id.clone(), Kind::Struct, is_pub(&s.vis), false));
+                    // 제네릭 매개변수의 bound·기본값과 where 절(`struct D<const N: usize = DEF>`의 `DEF`,
+                    // `where T: OnlyWhere`)도 그 타입이 이름 붙이는 것이다 — 별칭과 같은 규칙이고 enum·union도 같다.
+                    // 모으지 않으면 그 자리에서만 이름 붙는 상수·트레이트가 rustc 경고 없이 unreachable이었다.
                     let owner = DeclOwner::new(&id, module_path, &s.ident, &s.generics, file, item);
                     owner.push_fields(fields_with_cfg(&s.fields, &cfg), &mut out.decl_refs);
+                    owner.push_generics(&s.generics, &cfg, &mut out.decl_refs);
                 }
                 syn::Item::Enum(e) => {
                     let id = format!("{module_path}::{}", e.ident);
                     out.vertices
                         .push(v(id.clone(), Kind::Enum, is_pub(&e.vis), false));
                     let owner = DeclOwner::new(&id, module_path, &e.ident, &e.generics, file, item);
+                    owner.push_generics(&e.generics, &cfg, &mut out.decl_refs);
                     for variant in &e.variants {
                         let variant_cfg = match cfg_of(&variant.attrs) {
                             Some(condition) => conjoin(&cfg, &condition),
@@ -386,6 +392,7 @@ pub(crate) fn decls_with_markers<'a>(
                     let owner = DeclOwner::new(&id, module_path, &u.ident, &u.generics, file, item);
                     let fields = u.fields.named.iter().map(|f| (&f.ty, field_cfg(f, &cfg)));
                     owner.push_fields(fields.collect(), &mut out.decl_refs);
+                    owner.push_generics(&u.generics, &cfg, &mut out.decl_refs);
                 }
                 syn::Item::Type(t) => {
                     let id = format!("{module_path}::{}", t.ident);
@@ -1204,8 +1211,9 @@ impl<'a> DeclOwner<'a> {
     }
 
     /// 제네릭 매개변수의 bound·기본값과 where 절의 경로를 선언 참조로 넣는다 — `type A<T: Tr> = ..`의 `Tr`,
-    /// `type Result<T, E = Error> = ..`의 `Error`, `type B<const N: usize = DEF> = ..`의 `DEF`. const 매개변수의 타입
-    /// (`usize`)은 이름 붙이는 아이템이 아니라 보지 않는다.
+    /// `type Result<T, E = Error> = ..`의 `Error`, `struct D<const N: usize = DEF>`의 `DEF`, `enum E<T> where T:
+    /// OnlyWhere`의 `OnlyWhere`. const 매개변수의 타입(`usize`)은 이름 붙이는 아이템이 아니라 보지 않는다. 별칭·
+    /// struct·enum·union만 부른다 — 트레이트·fn·impl 제네릭은 아직 수확하지 않는다.
     fn push_generics(
         &self,
         generics: &syn::Generics,

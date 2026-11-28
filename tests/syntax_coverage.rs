@@ -931,6 +931,89 @@ fn main() {
     );
 }
 
+/// struct·enum·union 제네릭 매개변수의 bound·기본값과 where 절도 그 타입이 이름 붙이는 것이다 — 별칭과 같은 규칙이다.
+/// rustc는 아래에서 `Unused`·`struct T`·`const N`만 경고하는데(제네릭 매개변수 `T`·`N`이 같은 이름의 모듈 아이템을
+/// 가린다), 예전에는 그 자리에서만 이름 붙는 `DEF`·`OnlyWhere`·`OnlyBound`·`OnlyUnion`·`Assoc`·`Lit`·`Tr`·`Cn`도
+/// unreachable이었다.
+#[test]
+fn struct_enum_union_generic_bounds_and_defaults_are_references() {
+    let ws = Workspace::new(
+        "typegen",
+        &[
+            ("Cargo.toml", &manifest("typegen")),
+            (
+                "src/main.rs",
+                r#"
+use std::marker::PhantomData;
+struct T;
+const N: usize = 1;
+const DEF: usize = 2;
+struct D<const N: usize = DEF> { a: [u8; N] }
+trait OnlyWhere {}
+impl OnlyWhere for u8 {}
+struct W<T> where T: OnlyWhere { t: T }
+trait OnlyBound {}
+impl<T> OnlyBound for T {}
+enum En<T: OnlyBound> { V(T) }
+trait OnlyUnion {}
+impl OnlyUnion for u32 {}
+union Un<T: Copy + OnlyUnion> { t: T }
+trait Assoc { type Out; }
+struct Lit;
+impl Assoc for u16 { type Out = Lit; }
+struct Bind<T: Assoc<Out = Lit>> { p: PhantomData<T> }
+trait Tr<const M: usize> {}
+impl<const M: usize> Tr<M> for u8 {}
+struct B<X: Tr<N>, const N: usize> { x: X }
+struct Cn;
+impl Cn { const D: usize = 2; }
+struct K<const L: usize = { Cn::D }> { k: [u8; L] }
+struct S<T: Clone> { t: T }
+struct Unused;
+fn main() {
+    let d: D = D { a: [0; 2] };
+    let w = W { t: 1u8 };
+    let e = En::V(1u8);
+    let u = Un { t: 1u32 };
+    let b: Bind<u16> = Bind { p: PhantomData };
+    let bx: B<u8, 1> = B { x: 1 };
+    let k: K = K { k: [0; 2] };
+    let s = S { t: 1u8 };
+    let _ = (d.a, w.t, matches!(e, En::V(_)), unsafe { u.t }, b.p, bx.x, k.k, s.t);
+}
+"#,
+            ),
+        ],
+    );
+    let doc = symbols(ws.path());
+    for (from, to) in [
+        ("typegen::D", "typegen::DEF"),
+        ("typegen::W", "typegen::OnlyWhere"),
+        ("typegen::En", "typegen::OnlyBound"),
+        ("typegen::Un", "typegen::OnlyUnion"),
+        ("typegen::Bind", "typegen::Assoc"),
+        ("typegen::Bind", "typegen::Lit"),
+        ("typegen::B", "typegen::Tr"),
+        ("typegen::K", "typegen::Cn"),
+    ] {
+        assert!(
+            has_edge(&doc, from, to, EdgeKind::References),
+            "missing {from} -> {to}"
+        );
+    }
+    for (from, to) in [("typegen::B", "typegen::N"), ("typegen::S", "typegen::T")] {
+        assert!(
+            !has_edge(&doc, from, to, EdgeKind::References),
+            "{from} -> {to}"
+        );
+    }
+    let report = analysis::dead(&doc).unwrap();
+    assert_eq!(
+        unreachable_ids(&report),
+        ["typegen::N", "typegen::T", "typegen::Unused"]
+    );
+}
+
 /// 의존 크레이트를 타입 별칭으로만 쓰는 크레이트(`pub type Mine = Option<dep::Shared>;`)는 그 의존을 쓴다 —
 /// 별칭 우변을 수확하지 않던 때는 `deps`가 `unused: app -> dep`을 냈다(`cargo check`는 그 의존 없이는
 /// 컴파일되지 않는다). 별칭이 가리키는 의존 크레이트의 타입도 그 별칭에서 닿는다.
