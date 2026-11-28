@@ -219,7 +219,10 @@ Vertices: `crate`, `module`, `struct`, `enum`, `trait`, `union`, `typealias`,
   submodule, `I: Iterator` and `F: FnMut() -> Result<u8, io::Error>` name the
   prelude's `Iterator` and `Result`, not a crate-root `trait Iterator` or
   `type Result<T>` (field, alias right-hand-side and signature paths still
-  take that fallback). A const generic
+  take that fallback). A leading `::` in a bound follows the edition: in an
+  edition-2015 crate `T: ::Tr` is a crate-root path and is looked up from the
+  crate root, and in edition 2018 and later `T: ::dep::Tr` names only an
+  external crate, never a same-name `mod dep` beside it. A const generic
   parameter hides same-name module items: `N` in an expression position is
   the parameter, and a bare `Buf<N>` is the parameter unless a type named `N`
   is in scope. Whether `cycles` counts that edge between two data types (an
@@ -228,8 +231,11 @@ Vertices: `crate`, `module`, `struct`, `enum`, `trait`, `union`, `typealias`,
   in every build whatever the target, features and profile
   (`#[cfg(any())]`, `#[cfg(false)]`, `#[cfg(not(all()))]`, or a module under
   one), since rustc never compiles it. It does not evaluate target or feature
-  conditions: a dependency named only under `#[cfg(windows)]` or
-  `#[cfg(feature = "x")]` still counts as used.
+  conditions: a dependency named only under `#[cfg(windows)]`,
+  `#[cfg(feature = "x")]` or `#[cfg(any(feature = "x", any()))]` still counts
+  as used, and so does one under a `cfg` that `cfg_attr` delivers
+  (`#[cfg_attr(all(), cfg(any()))]`), which is not evaluated either. Both
+  err toward used.
   - Symbol level asks which code recurses — which calls and uses loop back to
     themselves. Mutually recursive data definitions
     (`enum Expr { Block(Box<Stmt>) }` with `struct Stmt { e: Expr }`, or

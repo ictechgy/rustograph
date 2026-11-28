@@ -10,9 +10,11 @@
 - 5차 브랜치(타입 별칭 우변·제네릭 간선, 선언 타입 경로의 자리별 해석)는
   [PR #60](https://github.com/ictechgy/rustograph/pull/60)으로 `main`에 스쿼시 머지됐다(`0235808`, 아래 그 날짜 절).
 - **브랜치 `ccr-37904670-hxdjsx`**(`origin/main` `0235808` 위에서 다시 시작)에 아래 커밋이 있다. `e4d6e9c`까지는 코디네이터가
-  [PR #61](https://github.com/ictechgy/rustograph/pull/61)로 push했고, 독립 리뷰 반영(`ad86317`부터)은 push하지 않았다. 처음 둘은
+  [PR #61](https://github.com/ictechgy/rustograph/pull/61)로 push했다. 독립 리뷰 반영 `ad86317`~`c2a45c8`은 코디네이터가 push했고,
+  재확인 리뷰 반영(`65c8c79`부터)은 push하지 않았다. 처음 둘은
   5차 절의 후속 후보이고 사용자 결정이 필요 없는 정확도 결함(rustc가 쓰인다고 보는 아이템을 `dead`가 내던 것)이다. 공개
-  Rust API 변화는 0.8에서 새로 생긴 `harvest::DeclRef`의 필드 `root_fallback`뿐이다([0.8 migration](docs/MIGRATING-0.8.md)).
+  Rust API 변화는 0.8에서 새로 생긴 `harvest::DeclRef`의 필드 `root_fallback`·`leading_colon`뿐이다
+  ([0.8 migration](docs/MIGRATING-0.8.md)).
   사용자 변화는 CHANGELOG `[Unreleased]`, README·README.ko 그래프 모델, AGENTS.md 수확 의미론에 있다.
   - `7509d43` fix(harvest): 선언 타입(필드·별칭·제네릭·시그니처)의 표현식 자리에서 값으로 풀리지 않는 경로의 앞부분이 타입
     아이템이면 그 타입으로 간선을 단다(`decl_type_relative_prefix`) — 연관 상수 `[u8; OnlyAssoc::K]`, 배리언트 캐스트
@@ -32,7 +34,37 @@
     의존 별칭·다른 워크스페이스 크레이트 루트는 그대로 찾는다).
   - `e626b4d` fix(deps) — 리뷰 4: 어느 빌드에서도 켜지지 않는 조건(`any()`·`false`·`not(all())`, 그런 모듈 안) 아래의 경로를
     사용 증거로 쓰지 않는다(crate 안 `graph::Document::without_never_enabled` — 팩트 없이 평가해 확실히 거짓인 것만).
-  - docs — 리뷰 2·nit와 위 셋: README·README.ko, AGENTS.md, CHANGELOG, 0.8 migration, 이 HANDOFF.
+  - `c2a45c8` docs — 리뷰 2·nit와 위 셋: README·README.ko, AGENTS.md, CHANGELOG, 0.8 migration, HANDOFF.
+  - `65c8c79` fix(harvest) — 재확인 리뷰: bound의 앞 `::`가 판을 따른다(`DeclTypeVisitor`가 `Path::leading_colon`을 싣고 새 공개
+    필드 `DeclRef::leading_colon`, `decl_resolver`가 `ModTree::edition_2015`로 판을 본다). 2015 판의 `T: ::Tr`은 크레이트 루트
+    모듈에서 넘어가는 해석(`resolve_all`)으로, 2018 판 이후의 `T: ::dep::Tr`은 외부 크레이트만 찾는 새 `pub(crate)
+    ModTree::resolve_all_extern`으로 푼다.
+  - docs — 재확인 리뷰: README·README.ko(2015 판 앞 `::`, `deps`가 `cfg_attr`의 `cfg`와 `any(feature = .., any())`를 평가하지
+    않음), AGENTS.md, CHANGELOG, 0.8 migration, 이 HANDOFF.
+- **재확인 리뷰(PR #61, `c2a45c8` 대상 — 1~4 확인, should-fix 하나와 문서 nit 둘) 반영** — 리뷰어 fixture `s1`·`s3`·`d1`(사본
+  `r6-rustograph/fxr/`)과 새 fixture `fx/e15`(2015 판 `app15` + 2021 판 `app18`의 `::dep::DTr` 옆 루트 `mod dep`)를 `cargo
+  check`와 main·`e4d6e9c`·`c2a45c8`·고친 뒤 바이너리(md5 넷 다 다름)로 대조했다.
+  - should-fix: `ae28835`가 bound를 크레이트 루트로 넘어가지 않게 하면서, 경로 세그먼트가 앞 `::`를 버려 2015 판의
+    `::Tr`·`::m::MTr`·별칭 `::ATr`이 간선을 잃었다(셈 없음). e15·s1의 `app15`(rustc dead 경고 0): main `Tr`·`m::MTr`(별칭
+    bound는 main부터 루트로 넘어가 `ATr`은 살아 있었다), `e4d6e9c` 0, `c2a45c8` `ATr`·`Tr`·`m::MTr`, 고친 뒤 0. e15의 `app18`
+    (rustc는 루트 `mod dep`의 `DTr`만 경고): main은 그것과 bound를 수확하지 않아 `dep::DTr`도, `e4d6e9c`는 `::dep::DTr`을 루트
+    `mod dep`으로 잘못 이어 `dep::DTr`만, `c2a45c8`·고친 뒤는 rustc와 같은 `app18::dep::DTr` 하나다. 고치면서 둘을 더 봤다 —
+    같은 이름 `trait Tr`을 둔 2015 판 하위 모듈의 `T: ::Tr`(루트의 것 — rustc는 하위 모듈 `Tr`을 경고)과, 2018 판 크레이트
+    루트에서 `mod dep` 옆의 `R<T: ::dep::DTr>`(외부 크레이트 — 선언 모듈 해석은 로컬 `mod dep`이 이겨 rustc가 경고하는 그
+    `DTr`을 살렸다, `e4d6e9c`·`c2a45c8` 모두). 고친 뒤 e15는 rustc와 같은 `app15::shadow::Tr`·`app18::dep::DTr` 둘이다. 별칭도
+    같다 — fx/e15a(2021, 루트 `mod dep` 옆 `type AD<T: ::dep::DTr>`, rustc는 로컬 `DTr` 경고): main·`e4d6e9c`·`c2a45c8`은 로컬
+    `DTr`로 이어 외부 `dep::DTr`을 냈고(별칭 bound는 main부터), 고친 뒤 rustc처럼 로컬 `app::dep::DTr`을 낸다(main 대비 좁힘). s1의 `app`(2021, rustc 경고
+    0)과 s3은 `e4d6e9c`·`c2a45c8`·고친 뒤가 같다 — 셋 모두 내는 `app::mk`(아이템 위치 한 세그먼트 매크로)와 `dep::DTr`(`extern
+    crate dep as renamed;` 별칭 — 트리가 `extern crate`를 싣지 않는다)는 main부터의 한계다.
+  - nit(`deps`): d1(rustc가 7개를 경고)에서 `c2a45c8`·고친 뒤는 5개(`d_any_edge`·`d_false`·`d_feat`·`d_mod`·`d_ws`)를 낸다.
+    `#[cfg_attr(all(), cfg(any()))]`(`d_attron`)와 `#[cfg(any(feature = "x", any()))]`(`d_mixed`)는 평가하지 않아 쓰인 것으로
+    센다 — README·README.ko·CHANGELOG에 적었다. 거짓으로 낸 것은 없다(`d_attr`의 `cfg_attr(any(), cfg(any()))`는 rustc도 쓰인
+    것으로 본다).
+  - 새 테스트(`edition_2015_leading_colon_bounds_resolve_from_the_crate_root`)는 `c2a45c8`의 src로 돌리면 실패하고(나머지 47개
+    통과), 변이 다섯(앞 `::` 무시·2015 판을 선언 모듈에서 풀기·2018 판을 선언 모듈에서 넘어가지 않게·2018 판을 넘어가게·
+    방문자가 앞 `::`를 싣지 않기)을 모두 잡는다.
+  - 반례 말뭉치 22개: `c2a45c8`과 고친 뒤의 `graph`가 22개 모두 바이트 단위로 같고 dead·cycles·deps도 같다(앞 `::` bound가
+    말뭉치에 없다).
 - **독립 리뷰(PR #61, `e4d6e9c` 대상 — blocker 없음, should-fix 넷) 반영** — 리뷰어 fixture(스크래치
   `r6-review-rustograph/fx/`, 사본 `r6-rustograph/fxr/`)를 `cargo check`(리눅스·windows)로 다시 확인하고 main(`0235808`)·
   `e4d6e9c`·고친 뒤 바이너리로 대조했다(바이너리 md5가 셋 다 다르다 — 대상 디렉터리를 나눴다).
@@ -133,6 +165,12 @@
   리뷰 반영의 새 테스트 3개는 `e4d6e9c`의 src로 돌리면 3개 모두 실패하고(나머지 44개는 통과), 변이 6개(매개변수 조건 버리기·
   제네릭 참조에 루트 폴백 되살리기·`resolve_unbound`가 플래그 무시·폴백 없는 해석이 의존 크레이트까지 놓치기·`deps`
   거르기 끄기·간선만 거르기)를 모두 잡는다.
+  재확인 리뷰 반영 뒤(`65c8c79` 위) 다시 돌렸다: `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings` 0,
+  `cargo test --locked`(26개 실행 단위 608개 통과, 실패 0), `scripts/coverage.sh` 94.91%, `scripts/verify-cli-contract.sh
+  <바이너리>` OK, `rules --strict` 0(종료 코드 0), `cycles --level symbol --strict` 0(종료 코드 0, type 23·module 2), 자기 분석
+  `deps` 0 unused, `scripts/verify-self-dead.sh <바이너리>` 0건 일치, MSRV `cargo +1.96.0 check --locked --all-targets` 통과.
+  fixture 전체(fx·fxr)에서 main 대비 새로 낸 것은 a8의 루트 `trait Clone`·e15a의 로컬 `app::dep::DTr`(`dead`)과 a7의
+  `d1`~`d5`·d1의 `d_false`·`d_feat`·`d_mod`·`d_ws`(`deps`)뿐이고 모두 rustc가 경고한다.
   **실행하지 않음**: `--features semantic` test·clippy와 MSRV의 semantic check(공유 디스크 여유가 3GB 남짓이라 ra_ap 빌드를
   하지 않았다 — `sem.rs`는 `harvest`를 부르지 않고, semantic 테스트가 읽는 `tests/fixture`의 syn 그래프는 main과 새
   바이너리에서 바이트 단위로 같다. CI `semantic-lint`·`msrv`·test 잡), GLM 리뷰(`packet-ask` 없음).
@@ -142,8 +180,8 @@
 
 ### 다음 할 일
 
-1. 코디네이터가 리뷰 반영 커밋(`ad86317`부터)을 [PR #61](https://github.com/ictechgy/rustograph/pull/61)에 push하고 본문을
-   갱신한다(초안은 이 세션의 스크래치 `pr/rustograph-r6.md`). CI(특히 `semantic-lint`·`msrv`·coverage — semantic은 로컬에서
+1. 코디네이터가 재확인 리뷰 반영 커밋(`65c8c79`부터)을 [PR #61](https://github.com/ictechgy/rustograph/pull/61)에 push하고
+   본문을 갱신한다(초안은 이 세션의 스크래치 `pr/rustograph-r6.md`). CI(특히 `semantic-lint`·`msrv`·coverage — semantic은 로컬에서
    돌리지 않았다)를 확인한다.
 2. **0.8.0 릴리스**(사용자 결정): 절차는 아래 3차 절 "다음 할 일" 2번과 같다.
 3. isthmus `compatibility.json`의 rustograph 핀(현재 0.4.1) 갱신을 isthmus 쪽에 알린다.
@@ -183,8 +221,11 @@
   않은 첫 세그먼트를 크레이트 루트의 같은 이름 아이템으로 푸는 것은 2015 판 `use` 의미다. 이번에 bound·기본값·where 절만
   뺐다. 필드 `Option<Result<u8, io::Error>>`(루트에 `type Result<T>`)는 main부터 거짓 간선·module 순환이고(리뷰어 r6의
   필드형), r2의 `Box<dyn Iterator<Item = u8>>`·`fn g<D: Default>`·`<u8 as Default>::default()`도 루트 트레이트를 살린다.
-  다른 자리에서도 빼려면(2015 판 크레이트의 `use` 경로만 남기고) 보존이 좁아지니 반례 말뭉치 대조가 필요하다. 2015 판의
-  앞 `::` 경로(`T: ::Foo` — 크레이트 루트)는 경로 세그먼트가 `::`를 버려 이제 bound에서 잇지 않는다(드물다).
+  다른 자리에서도 빼려면(2015 판 크레이트의 `use` 경로와 앞 `::` 경로만 남기고) 보존이 좁아지니 반례 말뭉치 대조가
+  필요하다. bound의 앞 `::`는 판을 따른다(`DeclRef::leading_colon`). 필드·시그니처·본문의 앞 `::`는 여전히 버려진다 —
+  fx/e15f(2021, `mod dep { pub struct DTrS; }` 옆 필드 `Option<::dep::DTrS>`)에서 그 필드는 외부 `dep::DTrS` 대신 로컬
+  `mod dep`의 `DTrS`로 이어, rustc가 경고하는 로컬 `DTrS`를 살리고 쓰이는 외부 `dep::DTrS`를 낸다(main부터). 필드에도
+  `decl_resolver`를 쓰면 고쳐지지만 필드 해석이 바뀌어 반례 말뭉치 대조가 필요하다.
 - **기본값이 닫는 심볼 레벨 순환**(리뷰 2, 알려진 형태): `struct Holder<const N: usize = DEF>`·`const DEF: usize = make();`·
   `Holder`를 이름 붙이는 `const fn make`는 심볼 레벨 순환이다(사용이 되돌아온다 — README에 적었다). 간선을 빼면 `DEF`가
   거짓 dead다. 같은 고리를 필드 배열 길이로 쓰면 rustc가 E0391로 거부한다.

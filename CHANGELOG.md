@@ -14,7 +14,8 @@
 `use crate::types::Foo`(이름 있는 struct)의 `Foo()`는 이제 fn이다), 임포트 표가 수렴하는 동안 거둬진 앞 바퀴의
 대상(rustc가 쓰이지 않는다고 경고하는 정점으로 가던 거짓 간선)이다. 그 밖에 거짓 간선을 지워 보존이 좁아지는
 곳은 아래 항목마다 적었다(타입 경로의 앞부분, 파일을 찾지 못한 `mod`, 선언 타입의 const 제네릭 매개변수와 표현식 자리,
-제네릭 bound가 크레이트 루트로 넘어가던 해석, 어느 빌드도 켜지 않는 조건 아래의 `deps` 사용 증거). 반례
+별칭 제네릭 bound가 크레이트 루트로 넘어가던 해석과 2018 판 앞 `::` bound가 같은 이름의 로컬 모듈로 가던 해석, 별칭
+제네릭 매개변수의 `#[cfg]`, 어느 빌드도 켜지 않는 조건 아래의 `deps` 사용 증거). 반례
 말뭉치(크레이트 10개와 zerocopy 0.8.50, 대안 임포트·조건 전파는 크레이트 17개)에서 이름공간·대안 임포트 변경으로
 사라진 간선은 어느 빌드에도 없는 tokio 간선 6개(조건이 출발 모듈의 조건과 모순)뿐이다. Rust 라이브러리 호출자를
 깨는 변경은 공개 구조체 필드 추가, `modtree::Module::imports`의 타입 변경(`Binding::Alternatives` 포함), `modtree::Module::unresolved_imports`
@@ -219,9 +220,12 @@
   넘어가지 않는다 — 하위 모듈의 `I: Iterator`·`F: FnMut() -> Result<u8, io::Error>`는 prelude의 것이다. 넘어가면 크레이트
   루트의 `trait Iterator`(rustc가 쓰이지 않는다고 경고한다)를 살리고, 루트의 `type Result<T>`로 가는 간선이 거짓 module
   순환 `crate ↔ retry`를 만들었다. 별칭 제네릭에도 같은 규칙이라, 하위 모듈 별칭의 `T: Clone` 옆 크레이트 루트 `trait
-  Clone`을 이제 `dead`가 낸다(rustc도 경고한다). 필드·별칭 우변·시그니처 경로는 그 넘어가기를 그대로 쓴다(2015 판 `use`
-  의미에서 온 기존 해석). 라이브러리 API: 0.8에서 새로 생긴 `harvest::DeclRef`에 그 구분인 `root_fallback`이 더해졌다
-  ([0.8 migration](docs/MIGRATING-0.8.md)). type·module 레벨에서는 bound도 의존이라, struct가 bound로 이름 붙이는 트레이트의 기본 메서드가
+  Clone`을 이제 `dead`가 낸다(rustc도 경고한다). bound의 앞 `::`는 판을 따른다(경로 세그먼트가 버리는 앞 `::`를 따로
+  싣는다) — 2015 판 크레이트의 `T: ::Tr`·`T: ::m::MTr`은 크레이트 루트 경로라 크레이트 루트에서 찾고(같은 이름의 하위
+  모듈 아이템이 아니다), 2018 판 이후의 `T: ::dep::Tr`은 외부 크레이트만 찾는다(선언 모듈의 같은 이름 `mod dep`이
+  아니다 — 그렇게 이으면 rustc가 경고하는 그 모듈의 트레이트를 살렸다). 필드·별칭 우변·시그니처 경로는 그 넘어가기를
+  그대로 쓴다(2015 판 `use` 의미에서 온 기존 해석). 라이브러리 API: 0.8에서 새로 생긴 `harvest::DeclRef`에 그 구분인
+  `root_fallback`과 `leading_colon`이 더해졌다([0.8 migration](docs/MIGRATING-0.8.md)). type·module 레벨에서는 bound도 의존이라, struct가 bound로 이름 붙이는 트레이트의 기본 메서드가
   그 struct를 쓰면(`struct Node<V: Visitor>`와 `fn visit(&self, n: &Node<Self>) { .. }`) 새 순환이 생길 수 있다 — 이
   경우는 심볼 레벨 순환이 아니다. 기본값은 심볼 레벨 사용이기도 해서, `struct Holder<const N: usize = DEF>`와
   `const DEF: usize = make();`, 본문이 `Holder`를 이름 붙이는 `const fn make`는 심볼 레벨 순환 `DEF -> Holder -> make`가
@@ -238,11 +242,12 @@
   `#[allow(non_upper_case_globals)] const E2`)은 본문의 `E2::V`처럼 둘 다 추정 간선을 받는다 — 경로만으로 이름공간을
   가르지 못하는 기존 정체 규칙이다.
 - `deps`가 어느 빌드에서도 켜지지 않는 조건 — 타깃·feature·프로필과 무관하게 거짓인 `#[cfg(any())]`·`#[cfg(false)]`·
-  `#[cfg(not(all()))]`, 그런 조건의 모듈 안 — 아래의 경로를 사용 증거로 쓰지 않는다(`graph::Document`의 crate 안
-  `without_never_enabled`). rustc는 그 코드를 컴파일하지 않아 그것만으로 쓰인 의존을 `-W unused-crate-dependencies`로
+  `#[cfg(not(all()))]`, `all(feature = "x", any())`, 그런 조건의 모듈 안 — 아래의 경로를 사용 증거로 쓰지 않는다
+  (`graph::Document`의 crate 안 `without_never_enabled`). rustc는 그 코드를 컴파일하지 않아 그것만으로 쓰인 의존을 `-W unused-crate-dependencies`로
   경고하는데, 이전에는 필드·별칭·본문·bound 어디서든 그런 경로가 그 의존을 쓰인 것으로 만들어 미사용 의존이 limitation
   없이 사라졌다 — 이제 `unused`에 나오고 `deps --strict`가 실패할 수 있다. 타깃·feature 조건(`#[cfg(windows)]`,
-  `#[cfg(feature = "x")]`)은 여전히 평가하지 않아 그 아래에서만 이름 붙인 의존은 쓰인 것으로 센다.
+  `#[cfg(feature = "x")]`, `any(feature = "x", any())`)과 `cfg_attr`가 붙이는 `cfg`(`#[cfg_attr(all(), cfg(any()))]`)는
+  여전히 평가하지 않아 그 아래에서만 이름 붙인 의존은 쓰인 것으로 센다(쓰인 쪽으로 기운다).
 - 위 세 항목(struct·enum·union 제네릭, 선언 표현식 자리, `deps`)의 반례 말뭉치 결과(main `0235808` 대비 — 5차와 같은
   크레이트 17개에 petgraph 0.8.3·winnow 1.0.4·indexmap 2.14.2·futures-util 0.3.34·regex-automata 0.4.19를 더한 22개):
   새 간선 308개(모두 struct 제네릭 bound·기본값의 references — hashbrown 113(`A: Allocator = Global`)·petgraph 92·

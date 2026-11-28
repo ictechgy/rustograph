@@ -155,7 +155,9 @@ scripts/verify-self-dead.sh      # dead 자기 분석 — 알려진 목록(scrip
   (`is_prefix_type`)으로 타입 앞부분만 잇습니다(`decl_type_relative_prefix` — 모듈 앞부분은 잇지 않습니다).
   제네릭 bound·기본값·where 절 경로는 첫 세그먼트가 선언 모듈에 묶이지 않아도 크레이트 루트의 같은 이름 아이템으로
   넘어가지 않습니다(`ModTree::resolve_all_scoped`, `DeclRef::root_fallback` — 하위 모듈의 `I: Iterator`는 prelude의
-  것입니다). 2015 판 `use` 의미인 그 넘어가기는 다른 해석 자리에 아직 남아 있습니다.
+  것입니다). bound의 앞 `::`는 판을 따릅니다(`DeclRef::leading_colon`, `decl_resolver`) — 2015 판의 `T: ::Tr`은 크레이트
+  루트에서, 2018 판 이후의 `T: ::dep::Tr`은 외부 크레이트만(`ModTree::resolve_all_extern`) 찾습니다. 2015 판 `use` 의미인
+  그 넘어가기와 앞 `::`를 버리는 해석은 다른 자리(필드·시그니처·본문)에 아직 남아 있습니다.
   매크로 경로의 대상이 자리를 모르는 해석과 다르면 자리를 모르는 해석의 대상에 추정 간선을 남깁니다(대개
   이름공간을 나누기 전의 대상 — 보존을 좁히지 않습니다).
 - **같은 칸에 대상이 다른 임포트 둘은 둘 다 남습니다**(`Binding::Alternatives`).

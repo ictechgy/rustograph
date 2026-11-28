@@ -269,7 +269,11 @@ alike. Add the new fields, or end such patterns with `..`.
   segment that is not bound in the declaring module may fall back to a
   same-name crate-root item: `true` for field types, alias right-hand sides
   and `macro_rules!` bodies, `false` for generic bounds, defaults and `where`
-  clauses, where an unbound name is the prelude's.
+  clauses, where an unbound name is the prelude's. `DeclRef::leading_colon`
+  records a leading `::`, which the path segments drop. A generic path with
+  one resolves from the crate root in an edition-2015 crate
+  (`ModTree::edition_2015`) and only against external crates in edition 2018
+  and later.
 - `harvest::Harvest` adds `foreign_self_impls`, the number of impl blocks whose
   self type is not a workspace vertex. `Harvest::default()` starts it at zero.
 - `harvest::impls` keeps its signature but now also returns the method bodies
