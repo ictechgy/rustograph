@@ -1190,6 +1190,68 @@ fn type_alias_is_a_use_of_its_dependency() {
     assert_reported(&report, &["dep::Other"]);
 }
 
+/// `deps`는 어느 빌드도 켜지 않는 조건(`#[cfg(any())]`·`#[cfg(not(all()))]`·`#[cfg(false)]`, 그런 `mod` 안) 아래의
+/// 경로를 사용 증거로 쓰지 않는다 — rustc `-W unused-crate-dependencies`는 `never1`~`never4`를 경고한다. 그런 증거를
+/// 쓰던 때는 그 의존이 limitation 없이 사라졌다. 하위 모듈 struct bound에서만 이름 붙인 `dep::Tr`(blanket impl)은
+/// 쓰임이고(크레이트 루트로 넘어가지 않는 해석도 의존 크레이트는 찾는다), feature 조건은 평가하지 않아 `maybe`는 쓰인
+/// 것으로 남는다.
+#[test]
+fn deps_ignore_uses_under_never_enabled_cfg() {
+    let lib = "pub trait Tr {}\nimpl<T> Tr for T {}\npub struct S;\n";
+    let package =
+        |name: &str| format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n");
+    let members = ["dep", "never1", "never2", "never3", "never4", "maybe"];
+    let manifests: Vec<(String, String)> = members
+        .iter()
+        .flat_map(|m| {
+            [
+                (format!("{m}/Cargo.toml"), package(m)),
+                (format!("{m}/src/lib.rs"), lib.to_string()),
+            ]
+        })
+        .collect();
+    let app_manifest = format!(
+        "{}[features]\nnope = []\n[dependencies]\n{}",
+        package("app"),
+        members
+            .iter()
+            .map(|m| format!("{m} = {{ path = '../{m}' }}\n"))
+            .collect::<String>()
+    );
+    let mut files: Vec<(&str, &str)> = manifests
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    files.push((
+        "Cargo.toml",
+        "[workspace]\nmembers = ['app', 'dep', 'never1', 'never2', 'never3', 'never4', 'maybe']\nresolver = '2'\n",
+    ));
+    files.push(("app/Cargo.toml", &app_manifest));
+    files.push((
+        "app/src/main.rs",
+        r#"
+mod bounds {
+    pub struct B<T: dep::Tr> { pub t: T }
+}
+#[cfg(any())]
+struct F1 { x: never1::S }
+#[cfg(not(all()))]
+type A2 = never2::S;
+#[cfg(any())]
+mod gone { pub fn f() -> never3::S { never3::S } }
+#[cfg(false)]
+struct F4(never4::S);
+#[cfg(feature = "nope")]
+fn h() -> maybe::S { maybe::S }
+fn main() { let b = bounds::B { t: 1u8 }; let _ = b.t; }
+"#,
+    ));
+    let ws = Workspace::new("never-deps", &files);
+    let deps = deps::report(ws.path()).unwrap();
+    let unused: Vec<&str> = deps.unused.iter().map(|u| u.dep.as_str()).collect();
+    assert_eq!(unused, ["never1", "never2", "never3", "never4"]);
+}
+
 /// 링커·런타임이 부르는 진입점 속성 — Rust 2024의 `#[unsafe(no_mangle)]`, `cfg_attr` 안쪽의
 /// `no_mangle`, `#[used]`·`#[no_mangle]`·`#[global_allocator]` static, impl 메서드의 `#[no_mangle]`.
 /// 예제·통합 테스트·벤치 타깃은 수확하지 않는다는 사실도 limitation으로 센다.

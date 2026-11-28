@@ -719,6 +719,23 @@ impl Document {
         )
     }
 
+    /// 어느 빌드에서도 성립하지 않는 조건 아래의 정점·간선을 지운다 — 타깃·feature·프로필과 무관하게 거짓인
+    /// `#[cfg(any())]`·`#[cfg(false)]`·`not(all())` 같은 것이다. 팩트 없이(모든 술어가 미지) 평가해 확실히 거짓인 것만
+    /// 지우니 `#[cfg(feature = "x")]`·`#[cfg(windows)]`·`#[cfg(test)]`는 남는다. 정점은 자신이나 조상 모듈 사슬이
+    /// 거짓일 때다([`Document::without_tests`]와 같은 규칙). `deps`가 사용 증거를 모을 때 쓴다 — rustc가 어느 빌드에서도
+    /// 컴파일하지 않는 코드의 경로는 그 의존을 쓰지 않는다.
+    pub(crate) fn without_never_enabled(&self) -> Document {
+        let facts = crate::cfgeval::Facts::default();
+        self.filtered(
+            |v, cfg_of| !chain_dropped(v, cfg_of, &facts),
+            |e| {
+                e.cfg
+                    .as_deref()
+                    .is_none_or(|c| crate::cfgeval::eval(c, &facts) != Some(false))
+            },
+        )
+    }
+
     /// `--target` — 타깃의 cfg 팩트로 조건을 평가해 확실히 거짓인
     /// 정점·간선을 지운다. 평가 불가(feature·test 등)는 keep하고
     /// limitation에 그 수를 센다 — 모르는 것을 지우면 거짓 그래프다.

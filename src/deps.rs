@@ -150,7 +150,11 @@ pub fn report_from(meta: &Metadata, doc: &Document) -> DepsReport {
         .iter()
         .filter(|p| !p.workspace_member)
         .any(|p| krate_of.contains_key(p.name.as_str()));
-    let evidence = usage_evidence(doc, &krate_of);
+    // 어느 빌드에서도 켜지지 않는 조건(`#[cfg(any())]`) 아래의 경로는 rustc가 컴파일하지 않는다 — 그것만으로 쓰인
+    // 의존은 `-W unused-crate-dependencies`가 경고한다. 그런 간선을 증거로 쓰면 미사용 의존이 limitation 없이 사라졌다.
+    // 타깃·feature 조건은 평가하지 않는다(어느 빌드에선가 켜질 수 있다).
+    let live = doc.without_never_enabled();
+    let evidence = usage_evidence(&live, &krate_of);
 
     let mut unused = Vec::new();
     let mut build_skipped = 0usize;
