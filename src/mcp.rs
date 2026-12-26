@@ -685,11 +685,26 @@ fn tool_list() -> serde_json::Value {
     ])
 }
 
+/// 인자 하나를 꺼낸다 — 키가 없으면 None이다. 명시한 `null`은 없는 것이 아니다: 도구 스키마의 어느 인자도
+/// null을 받지 않으므로 `{"roots": null}`을 조용히 기본값으로 읽으면 스키마와 실제 동작이 갈린다.
+fn arg<'a>(
+    args: &'a serde_json::Value,
+    key: &str,
+    expected: &str,
+) -> Result<Option<&'a serde_json::Value>, String> {
+    match args.get(key) {
+        Some(serde_json::Value::Null) => Err(format!(
+            "invalid {key} null — expected {expected}; omit the key to use the default"
+        )),
+        other => Ok(other),
+    }
+}
+
 /// 문자열 인자 하나를 꺼낸다 — 없으면 None, 있으면 반드시 문자열이어야 한다. 다른 타입을 없는 것으로
 /// 읽으면 호출자는 준 인자가 적용됐다고 믿는다 — 잘못된 값은 도구 오류다.
 fn arg_str<'a>(args: &'a serde_json::Value, key: &str) -> Result<Option<&'a str>, String> {
-    match args.get(key) {
-        None | Some(serde_json::Value::Null) => Ok(None),
+    match arg(args, key, "a string")? {
+        None => Ok(None),
         Some(serde_json::Value::String(s)) => Ok(Some(s)),
         Some(v) => Err(format!("invalid {key} {v} — expected a string")),
     }
@@ -698,8 +713,8 @@ fn arg_str<'a>(args: &'a serde_json::Value, key: &str) -> Result<Option<&'a str>
 /// 문자열 배열 인자 하나를 꺼낸다 — 없으면 빈 목록, 있으면 반드시 문자열만 든 배열이어야 한다. 배열이 아닌
 /// 값이나 문자열이 아닌 원소를 말없이 버리면 보존 루트가 적용되지 않은 결과를 적용된 것으로 읽게 된다.
 fn arg_strings<'a>(args: &'a serde_json::Value, key: &str) -> Result<Vec<&'a str>, String> {
-    match args.get(key) {
-        None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+    match arg(args, key, "an array of strings")? {
+        None => Ok(Vec::new()),
         Some(serde_json::Value::Array(items)) => items
             .iter()
             .map(|item| {
@@ -715,8 +730,8 @@ fn arg_strings<'a>(args: &'a serde_json::Value, key: &str) -> Result<Vec<&'a str
 /// 정수여야 한다. 문자열이나 음수를 조용히 버리면 호출자가 준 한계가
 /// 무시된다 — 잘못된 값은 도구 오류다.
 fn arg_usize(args: &serde_json::Value, key: &str) -> Result<Option<usize>, String> {
-    match args.get(key) {
-        None | Some(serde_json::Value::Null) => Ok(None),
+    match arg(args, key, "a non-negative integer")? {
+        None => Ok(None),
         Some(v) => {
             let n = v
                 .as_u64()
@@ -733,8 +748,8 @@ fn arg_usize(args: &serde_json::Value, key: &str) -> Result<Option<usize>, Strin
 /// 불리언 인자 하나를 꺼낸다 — 없으면 false, 있으면 반드시 불리언이어야 한다. `"true"` 같은 문자열을
 /// false로 읽으면 켠 옵션이 꺼진 결과를 켜진 것으로 믿게 된다 — 잘못된 값은 도구 오류다.
 fn arg_bool(args: &serde_json::Value, key: &str) -> Result<bool, String> {
-    match args.get(key) {
-        None | Some(serde_json::Value::Null) => Ok(false),
+    match arg(args, key, "a boolean")? {
+        None => Ok(false),
         Some(serde_json::Value::Bool(b)) => Ok(*b),
         Some(v) => Err(format!("invalid {key} {v} — expected a boolean")),
     }
@@ -1027,6 +1042,27 @@ mod tests {
                 "rustograph_summary",
                 r#"["c::a"]"#,
                 "invalid arguments [\"c::a\"] — expected an object",
+            ),
+            // 명시한 null은 키를 뺀 것이 아니다 — 스키마의 어느 인자도 null을 받지 않는다.
+            (
+                "rustograph_dead",
+                r#"{"roots":null,"retainPublic":null}"#,
+                "invalid retainPublic null — expected a boolean; omit the key to use the default",
+            ),
+            (
+                "rustograph_dead",
+                r#"{"roots":null}"#,
+                "invalid roots null — expected an array of strings; omit the key to use the default",
+            ),
+            (
+                "rustograph_query",
+                r#"{"id":"c::a","depth":null}"#,
+                "invalid depth null — expected a non-negative integer; omit the key to use the default",
+            ),
+            (
+                "rustograph_query",
+                r#"{"id":null}"#,
+                "invalid id null — expected a string; omit the key to use the default",
             ),
         ] {
             let result = call(&srv, tool, arguments);

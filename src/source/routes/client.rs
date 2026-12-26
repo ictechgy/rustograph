@@ -206,7 +206,23 @@ pub(crate) fn client_routes_with_inputs(
 }
 
 /// 래퍼 선언의 service가 문서 service와 다르면 isthmus가 문서를 거부한다 — 먼저 막는다.
+///
+/// 이름 자체의 규칙(공백뿐·제어 문자)도 여기서 본다 — CLI와 래퍼 파일 파서를 거치지 않고 옵션을
+/// 직접 만든 라이브러리 호출자도 isthmus가 거부할 문서를 받지 않는다.
 fn check_services(wrappers: &[Wrapper], service: Option<&str>) -> Result<(), String> {
+    if service.is_some_and(|s| !super::validate::is_safe_non_empty(s)) {
+        return Err("service must be a non-blank name without control characters".to_string());
+    }
+    if let Some(w) = wrappers.iter().find(|w| {
+        w.service
+            .as_deref()
+            .is_some_and(|s| !super::validate::is_safe_non_empty(s))
+    }) {
+        return Err(format!(
+            "wrappers[{}] declares a service that is blank or holds control characters",
+            w.position
+        ));
+    }
     let Some(doc) = service else { return Ok(()) };
     for w in wrappers {
         if let Some(s) = &w.service {

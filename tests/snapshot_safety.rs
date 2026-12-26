@@ -627,29 +627,29 @@ fn snapshot_endpoints_outside_the_vertex_set_are_dropped_and_counted() {
     assert!(report.limitations.iter().any(|l| l == note));
 }
 
-/// `--wrappers`도 설정 파일처럼 상한까지만 읽는다 — 장치 경로(`/dev/zero`)를 주면 메모리를 다 쓰지 않고
-/// 종료 코드 2로 끝난다.
+/// `--wrappers`도 `--graph`처럼 정규 파일만 읽는다 — 장치(`/dev/zero`)·FIFO·디렉터리는 열지 않고 종료
+/// 코드 2다. FIFO는 여는 순간 쓰는 쪽을 영원히 기다리므로 읽기 상한만으로는 막지 못한다.
 #[cfg(unix)]
 #[test]
-fn wrapper_files_are_read_up_to_a_limit() {
+fn wrapper_files_must_be_regular_files() {
     let fixture = Fixture::new("wrappers-limit");
-    let output = Command::new(env!("CARGO_BIN_EXE_rustograph"))
-        .args([
-            "routes",
-            "--role",
-            "client",
-            "--wrappers",
-            "/dev/zero",
-            "--dir",
-        ])
-        .arg(&fixture.0)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("cannot read --wrappers /dev/zero") && stderr.contains("larger than"),
-        "{stderr}"
-    );
+    let fifo = fixture.0.join("wrappers.fifo");
+    let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(made.success());
+    for special in [Path::new("/dev/zero"), fifo.as_path(), fixture.0.as_path()] {
+        let output = Command::new(env!("CARGO_BIN_EXE_rustograph"))
+            .args(["routes", "--role", "client", "--wrappers"])
+            .arg(special)
+            .arg("--dir")
+            .arg(&fixture.0)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{}", special.display());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("cannot read --wrappers") && stderr.contains("not a regular file"),
+            "{stderr}"
+        );
+    }
 }

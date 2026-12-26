@@ -97,6 +97,8 @@ pub enum Failure {
     StdoutTooLarge(usize),
     /// 종료 상태를 읽지 못했다.
     Wait(std::io::Error),
+    /// 표준 출력·표준 오류 파이프를 끝까지 읽지 못했다 — 출력이 중간에서 끊겼다.
+    Read(std::io::Error),
 }
 
 impl std::fmt::Display for Failure {
@@ -113,6 +115,7 @@ impl std::fmt::Display for Failure {
                 "printed more than {limit} bytes and was stopped; analyze a smaller project"
             ),
             Failure::Wait(error) => write!(f, "could not read the exit status: {error}"),
+            Failure::Read(error) => write!(f, "could not read its output: {error}"),
         }
     }
 }
@@ -122,6 +125,8 @@ struct Drained {
     stream: Stream,
     bytes: Vec<u8>,
     overflow: bool,
+    /// 파이프 읽기가 EOF가 아니라 오류로 끝났다 — `bytes`는 그 앞까지만이다.
+    error: Option<std::io::Error>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -170,6 +175,11 @@ pub fn run(command: &mut Command, limits: &Limits) -> Result<Output, Failure> {
         match receive(&drained, deadline) {
             Some(part) => {
                 pending -= 1;
+                // 읽다 만 출력을 온전한 출력으로 넘기지 않는다 — 잘린 JSON·diff를 호출자가 결과로 읽는다.
+                if let Some(error) = part.error {
+                    stop(&mut child);
+                    return Err(Failure::Read(error));
+                }
                 match part.stream {
                     Stream::Stdout if part.overflow => {
                         stop(&mut child);
@@ -240,6 +250,7 @@ fn stop(child: &mut std::process::Child) {
 fn drain(mut pipe: impl Read, stream: Stream, cap: usize) -> Drained {
     let mut bytes = Vec::new();
     let mut overflow = false;
+    let mut failed = None;
     let mut chunk = [0u8; 64 * 1024];
     loop {
         match pipe.read(&mut chunk) {
@@ -255,13 +266,18 @@ fn drain(mut pipe: impl Read, stream: Stream, cap: usize) -> Drained {
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            // 읽기 오류는 깨끗한 EOF가 아니다 — 여기까지 읽은 것을 전체인 척하지 않고 오류로 올린다.
+            Err(error) => {
+                failed = Some(error);
+                break;
+            }
         }
     }
     Drained {
         stream,
         bytes,
         overflow,
+        error: failed,
     }
 }
 
@@ -275,6 +291,48 @@ mod tests {
             max_stdout,
             max_stderr,
         }
+    }
+
+    /// 읽기 오류는 EOF가 아니다 — 일부를 읽은 뒤 실패한 파이프는 읽은 만큼과 오류를 함께 돌려주고,
+    /// `Interrupted`만 다시 읽는다. 오류를 EOF로 읽으면 잘린 출력이 온전한 결과로 올라간다.
+    #[test]
+    fn a_pipe_read_error_is_reported_instead_of_ending_the_output() {
+        struct Flaky(Vec<std::io::Result<&'static [u8]>>);
+        impl Read for Flaky {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0.is_empty() {
+                    return Ok(0);
+                }
+                let part = self.0.remove(0)?;
+                buf[..part.len()].copy_from_slice(part);
+                Ok(part.len())
+            }
+        }
+        let interrupted = || std::io::Error::from(std::io::ErrorKind::Interrupted);
+        let broken = Flaky(vec![
+            Ok(b"{\"half\":"),
+            Err(interrupted()),
+            Ok(b"1"),
+            Err(std::io::Error::other("device not configured")),
+            Ok(b"never read"),
+        ]);
+        let part = drain(broken, Stream::Stdout, 1024);
+        assert_eq!(part.bytes, b"{\"half\":1");
+        assert_eq!(
+            part.error.map(|e| e.to_string()).as_deref(),
+            Some("device not configured")
+        );
+        let clean = drain(
+            Flaky(vec![Ok(b"a"), Err(interrupted()), Ok(b"b")]),
+            Stream::Stderr,
+            1024,
+        );
+        assert_eq!(clean.bytes, b"ab");
+        assert!(clean.error.is_none());
+        assert_eq!(
+            Failure::Read(std::io::Error::other("device not configured")).to_string(),
+            "could not read its output: device not configured"
+        );
     }
 
     #[test]

@@ -461,3 +461,58 @@ pub async fn good() { let _ = reqwest::get("http://[::1]:3000/z").await; }
         "{l:#?}"
     );
 }
+
+/// 래퍼 선언의 `service`도 문서 `service`와 같은 규칙이다 — 공백뿐이거나 제어 문자·줄 구분자가 든 값은
+/// 그 래퍼의 호출이 사실이 되는 순간 isthmus가 문서를 통째로 거부한다(`Invalid route field "service"`).
+/// 파일 파서가 거부하고, 옵션을 직접 만든 라이브러리 호출자도 문서를 받지 못한다.
+#[test]
+fn wrapper_services_follow_the_document_service_rule() {
+    let declare = |service: &str| {
+        let service = serde_json::to_string(service).unwrap();
+        format!(
+            r#"{{"format":"http-wrappers","version":1,"wrappers":[
+            {{"language":"rust","kind":"function","owner":"app","name":"send","pathArg":{{"index":0}},"defaultMethod":"POST","pathAnchor":"root","service":{service}}}
+        ]}}"#
+        )
+    };
+    for bad in [
+        "   ",
+        "\u{a0}",
+        "a\u{2028}b",
+        "a\u{2029}b",
+        "a\u{85}b",
+        "a\nb",
+        "\u{feff}",
+    ] {
+        let err = wrappers::parse(&declare(bad)).expect_err(bad);
+        assert!(
+            err.contains("\"service\" must be a non-blank string"),
+            "{bad:?}: {err}"
+        );
+    }
+    let mut ok = wrappers::parse(&declare("billing api")).expect("a plain service parses");
+    assert_eq!(ok[0].service.as_deref(), Some("billing api"));
+
+    let c = Crate::new(
+        "wrapper-service",
+        "pub fn send(_p: &str) {}\npub fn f() { send(\"/x\"); }\n",
+    );
+    let ws = c.dir.join("ws");
+    ok[0].service = Some("a\u{2028}b".to_string());
+    let direct = ClientOptions {
+        wrappers: ok,
+        service: None,
+    };
+    let err = client_routes(&ws, "test", &direct)
+        .err()
+        .expect("an unsafe wrapper service");
+    assert!(err.contains("wrappers[0] declares a service"), "{err}");
+    let document = ClientOptions {
+        wrappers: Vec::new(),
+        service: Some("a\u{2029}b".to_string()),
+    };
+    let err = client_routes(&ws, "test", &document)
+        .err()
+        .expect("an unsafe document service");
+    assert!(err.contains("service must be a non-blank name"), "{err}");
+}

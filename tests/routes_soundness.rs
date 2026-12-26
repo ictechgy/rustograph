@@ -867,11 +867,22 @@ fn limitation_scopes_stay_within_the_exchange_caps() {
     );
 }
 
-/// 공백뿐인 `--service`는 isthmus가 문서째 거부한다 — 내기 전에 사용 오류(2)로 막는다.
+/// 공백뿐이거나 제어 문자·줄 구분자(U+2028·U+2029)가 든 `--service`는 isthmus가 문서째 거부한다
+/// (`isSafeNonEmptyString`) — 내기 전에 사용 오류(2)로 막는다. BOM은 ECMAScript `trim()`이 공백으로 본다.
 #[test]
 fn blank_client_service_is_a_usage_error() {
     let dir = temp_crate("blank-service", &[("reqwest", "0.13.5")], "pub fn f() {}\n");
-    for blank in ["   ", "\u{a0}", ""] {
+    for blank in [
+        "   ",
+        "\u{a0}",
+        "",
+        "a\u{2028}b",
+        "a\u{2029}b",
+        "a\u{85}b",
+        "a\u{7f}",
+        "tab\there",
+        "\u{feff}",
+    ] {
         let argv: Vec<String> = [
             "routes",
             "--role",

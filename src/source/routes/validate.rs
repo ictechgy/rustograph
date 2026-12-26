@@ -72,6 +72,15 @@ fn is_group_string(group: &str) -> bool {
         && !group.chars().any(is_control)
 }
 
+/// isthmus `isSafeNonEmptyString`과 같은 판정이다 — 다듬으면 비지 않고 제어 문자(C0·DEL·C1·U+2028·
+/// U+2029)가 없다. 문서와 사실의 `service`가 이 규칙을 어기면 isthmus는 문서를 통째로 거부한다.
+///
+/// "비었다"는 ECMAScript `trim()` 기준이다: Rust의 공백 판정에 BOM(U+FEFF)을 더한다(Rust만 공백으로
+/// 보는 NEL은 어차피 제어 문자로 걸린다). Rust `str`에는 짝 없는 서러게이트가 없어 그 검사는 필요 없다.
+pub fn is_safe_non_empty(text: &str) -> bool {
+    text.chars().any(|c| !c.is_whitespace() && c != '\u{feff}') && !text.chars().any(is_control)
+}
+
 /// isthmus `controlCharacterPattern`(C0·DEL·C1·U+2028·U+2029)과 같은 판정이다.
 fn is_control(c: char) -> bool {
     matches!(c, '\u{0}'..='\u{1f}' | '\u{7f}'..='\u{9f}' | '\u{2028}' | '\u{2029}')
