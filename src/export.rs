@@ -260,13 +260,51 @@ fn write_file_with(
     Ok(())
 }
 
+/// 저장된 문서(스냅샷) 파일의 크기 상한(바이트). 정점·간선이 수백만인 워크스페이스의 문서도 넉넉히 덮되,
+/// 잘못 준 경로(장치, 거대한 sparse 파일)를 끝없이 메모리에 올리지 않게 한다. 판단값이다(형식이 정한 한도가
+/// 아니다) — 이 저장소의 심볼 레벨 문서가 약 4 MiB다.
+pub const MAX_SNAPSHOT_BYTES: u64 = 512 * 1024 * 1024;
+
+/// 스냅샷을 `max_bytes`까지만 읽는다 — 정규 파일만 연다. `metadata`는 stat이라 FIFO에서도 막히지 않는다.
+/// FIFO는 여는 순간 쓰는 쪽을 영원히 기다리고(MCP 서버는 시작도 못 한다) 장치는 끝없이 읽힌다. 소스·설정은
+/// 같은 검사를 거치는데 스냅샷만 빠져 있었다.
+fn read_snapshot(path: &Path, max_bytes: u64) -> Result<String, String> {
+    use std::io::Read;
+    let fail = |e: &dyn std::fmt::Display| format!("cannot read {}: {e}", path.display());
+    let metadata = std::fs::metadata(path).map_err(|e| fail(&e))?;
+    if !metadata.is_file() {
+        return Err(fail(
+            &"not a regular file (devices, FIFOs and directories are not read); point --graph at a document written by `rustograph graph --out <file>`",
+        ));
+    }
+    let too_large = || {
+        fail(&format!(
+            "larger than {max_bytes} bytes, the limit for graph documents"
+        ))
+    };
+    if metadata.len() > max_bytes {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    // stat 뒤에 파일이 자라더라도 상한 너머는 읽지 않는다.
+    std::fs::File::open(path)
+        .and_then(|f| f.take(max_bytes.saturating_add(1)).read_to_end(&mut bytes))
+        .map_err(|e| fail(&e))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(too_large());
+    }
+    String::from_utf8(bytes).map_err(|_| fail(&"stream did not contain valid UTF-8"))
+}
+
 /// 저장된 문서를 읽는다. 미래 버전은 거부한다 — 모르는 필드보다 버전 불일치가 위험하다.
+/// 정규 파일만 [`MAX_SNAPSHOT_BYTES`]까지 읽는다([`read_snapshot`]). 정점에 없는 ID를 가리키는 간선과 보존
+/// 루트는 버리고 그 수를 limitation으로 싣는다 — rustograph가 쓴 문서에는 없지만, 손으로 고치거나 다른 도구가
+/// 만든 문서의 그런 항목은 dead의 `roots`와 graph 출력에 유령 정점으로 그대로 실렸다.
 /// ID 필드에 제어 문자·U+2028/2029가 있으면 거부한다 — 다른 도구가 만든 문서의 그런 ID는
 /// cycles·dead·rules 텍스트로 터미널을 조작하고 Mermaid 문장을 끊는다. 오류에는 문자 대신
 /// 코드 포인트를 싣는다(오류도 터미널에 나간다).
 pub fn load_file(path: &Path) -> Result<Document, String> {
-    let src = std::fs::read_to_string(path)
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let src = read_snapshot(path, MAX_SNAPSHOT_BYTES)?;
     let mut doc: Document =
         serde_json::from_str(&src).map_err(|e| format!("bad {}: {e}", path.display()))?;
     if doc.version > crate::graph::DOCUMENT_VERSION {
@@ -281,6 +319,12 @@ pub fn load_file(path: &Path) -> Result<Document, String> {
             "bad {}: {field} contains U+{:04X}; ids may not hold control characters or U+2028/U+2029 — regenerate the document with `rustograph graph --level symbol --out <file>`",
             path.display(),
             u32::from(c)
+        ));
+    }
+    let (edges, roots) = doc.drop_dangling();
+    if edges + roots > 0 {
+        doc.limitations.push(format!(
+            "{edges} edges and {roots} retention roots in the loaded document name vertices that are not in it; they were dropped"
         ));
     }
     doc.mark_ambiguous_identities();

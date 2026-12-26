@@ -231,8 +231,14 @@ fn routes_client(a: &Args) -> Result<(String, Option<source::HarvestInputs>), St
     let wrappers = match a.get("wrappers") {
         None => Vec::new(),
         Some(p) => {
-            let text = std::fs::read_to_string(p)
-                .map_err(|e| format!("cannot read --wrappers {p}: {e}"))?;
+            // 실행한 사람이 고른 입력이라 파이프·프로세스 치환도 읽되, 설정 파일처럼 상한까지만 읽는다 —
+            // 잘못 준 장치 경로(`/dev/zero`)가 메모리를 다 쓰지 않는다.
+            let text = config::read_bounded_text(
+                Path::new(p),
+                config::MAX_FILE_BYTES,
+                config::FileKinds::AnyReadable,
+            )
+            .map_err(|e| format!("cannot read --wrappers {p}: {e}"))?;
             source::routes::wrappers::parse(&text).map_err(|e| format!("--wrappers {p}: {e}"))?
         }
     };
