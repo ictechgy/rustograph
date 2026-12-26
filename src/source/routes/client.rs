@@ -168,6 +168,13 @@ pub(crate) fn client_routes_with_inputs(
     }
     let collected = std::mem::take(&mut *sh.out.borrow_mut());
     let mut limitations = coverage(&members, &collected);
+    if parts.unread_files > 0 {
+        limitations.push(format!(
+            "route-call-coverage: {} module file(s) were not parsed (larger than {} MiB, or syntax nested past the analysis limit); requests made in them are not reported",
+            parts.unread_files,
+            crate::source::MAX_SOURCE_BYTES >> 20
+        ));
+    }
     limitations.extend(wrapper_gaps(&sh, &wrappers, &collected));
     let (facts, missing) = facts(&ctx, &collected.calls, &mut limitations)?;
     if missing > 0 {

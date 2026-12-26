@@ -5,6 +5,7 @@
 
 pub mod routes;
 pub mod schema;
+pub(crate) mod syntax_depth;
 
 use crate::cargo_meta::{self, Metadata};
 use crate::fanout;
@@ -273,6 +274,9 @@ struct Sink {
     /// 이 수확이 읽은 입력을 `inputs`로 넘길지 — 문서를 파일로 쓰는 호출자만 true다.
     want_inputs: bool,
     inputs: Option<HarvestInputs>,
+    /// 읽지 않았거나(크기 상한) 파싱하지 않은(구문 깊이 상한) 모듈 파일 수 — 문서의 limitation을
+    /// 받지 않는 호출자(`routes`)가 자기 문서에 그 공백을 적는다.
+    unread_files: usize,
 }
 
 /// `routes`가 쓰는 수확 산출물 — 정점 ID·정점 범위·모듈 트리·AST 아레나.
@@ -284,6 +288,10 @@ pub(crate) struct Parts {
     arena: Arena,
     /// 이 수확이 읽은 입력 — 입력을 원한 수확([`harvest_parts`]의 `want_inputs`)만 채운다.
     pub(crate) inputs: Option<HarvestInputs>,
+    /// 크기 상한을 넘어 읽지 않았거나 구문 깊이 상한을 넘어 파싱하지 않은 모듈 파일 수. 그 파일의
+    /// 라우트 등록·HTTP 호출은 보이지 않는다 — 라우트 문서는 그래프 문서의 limitation을 싣지 않으므로
+    /// 추출기가 이 수로 자기 limitation을 낸다(조용히 빠뜨리지 않는다).
+    pub(crate) unread_files: usize,
 }
 
 impl Parts {
@@ -319,6 +327,7 @@ pub(crate) fn harvest_parts(
         tree,
         arena,
         inputs: sink.inputs,
+        unread_files: sink.unread_files,
     })
 }
 
@@ -410,6 +419,7 @@ pub(crate) fn input_files(dir: &Path) -> Result<ProtectedInputs, String> {
     // 크기 상한을 넘어 읽지 않은 파일도 그 파일이 선언할 하위 모듈·include 입력을 모른다.
     let mut unloaded = found.unloaded.unwrap_or_default();
     unloaded.extend(found.oversized);
+    unloaded.extend(found.too_deep);
     let inputs = HarvestInputs {
         arena: found.arena,
         orphan_files: found.tree.orphan_files,
@@ -478,6 +488,11 @@ fn include_inputs(arena: &Arena, files: &mut BTreeSet<PathBuf>) -> bool {
             continue;
         };
         let mut includes = Includes::default();
+        // 중첩이 상한을 넘는 입력은 파싱하지 않는다(스택 오버플로) — 그 안의 include를 모른다.
+        if syntax_depth::exceeds_limit(&text) {
+            unresolved = true;
+            continue;
+        }
         if let Ok(parsed) = syn::parse_file(&text) {
             includes.visit_file(&parsed);
         } else if let Ok(parsed) = syn::parse_str::<syn::Expr>(&text) {
@@ -1140,6 +1155,7 @@ fn harvest(
         conditional_mods,
         uses_include,
         oversized,
+        too_deep,
         ..
     } = input_tree(meta, false)?;
     for t in source_targets(meta).filter(|t| t.kind == "bin") {
@@ -1179,6 +1195,15 @@ fn harvest(
              declare are missing, so dead can report code used only from them as unreachable",
             oversized.len(),
             MAX_SOURCE_BYTES >> 20
+        ));
+    }
+    if !too_deep.is_empty() {
+        limitations.push(format!(
+            "{} module files nest syntax deeper than the analysis limit (brackets, operator chains \
+             or else-if ladders past a cost of {}) and were not parsed; the items and submodules \
+             they declare are missing, so dead can report code used only from them as unreachable",
+            too_deep.len(),
+            syntax_depth::MAX_SYNTAX_COST
         ));
     }
 
@@ -1559,11 +1584,12 @@ fn harvest(
         Level::Module
     };
     if let Some(k) = sink {
+        k.unread_files = oversized.len() + too_deep.len();
         if k.want_inputs {
             k.inputs = Some(HarvestInputs {
                 arena: arena.clone(),
                 orphan_files: tree.orphan_files.clone(),
-                unloaded: oversized.iter().cloned().collect(),
+                unloaded: oversized.iter().chain(&too_deep).cloned().collect(),
                 workspace_root: meta.workspace_root.clone(),
             });
         }
@@ -1845,6 +1871,10 @@ struct InputTree {
     /// 모듈·include 입력을 모르므로 `--out` 입력 보호는 싣지 못한 모듈 파일처럼 다룬다(기존 출력
     /// 교체 거부).
     oversized: BTreeSet<PathBuf>,
+    /// 구문 중첩이 [`syntax_depth::MAX_SYNTAX_COST`]를 넘어 파싱하지 않은 모듈 파일 — `oversized`와
+    /// 같게 다룬다. 파싱 오류가 아니라 limitation인 이유: 재귀 하강 파서와 방문자가 스택을 넘겨
+    /// 프로세스가 SIGABRT로 죽으면 0/1/2 종료 코드 계약도, 다른 파일의 분석도 남지 않는다.
+    too_deep: BTreeSet<PathBuf>,
 }
 
 impl InputTree {
@@ -2020,7 +2050,10 @@ fn scan_orphans(dir: &Path, known: &BTreeSet<PathBuf>, tree: &mut ModTree) {
 /// 올렸고, 정상인 거대 생성 파일일 수도 있다. 그 파일은 아레나에 없어 아이템·하위 모듈이 그래프에
 /// 없고, 수확이 그 수를 limitation으로 센다.
 fn parse_into(found: &mut InputTree, file: &Path) -> Result<(), String> {
-    if found.arena.contains_key(file) || found.oversized.contains(file) {
+    if found.arena.contains_key(file)
+        || found.oversized.contains(file)
+        || found.too_deep.contains(file)
+    {
         return Ok(());
     }
     #[cfg(test)]
@@ -2041,6 +2074,10 @@ fn parse_into(found: &mut InputTree, file: &Path) -> Result<(), String> {
             || src.contains("include_bytes!"))
     {
         found.uses_include = true;
+    }
+    if syntax_depth::exceeds_limit(&src) {
+        found.too_deep.insert(file.to_path_buf());
+        return Ok(());
     }
     match syn::parse_file(&src) {
         Ok(ast) => {

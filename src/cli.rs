@@ -68,6 +68,40 @@ are not graph vertices are listed without symbol and the command exits 64.
 exit codes: 0 ok · 1 strict violation found · 2 usage/analysis error
   (traversal output: 64 usage error with empty stdout, or root-not-found)";
 
+/// 바이너리가 분석을 돌리는 스레드의 스택 크기다.
+///
+/// 파서와 수확 방문자는 구문 중첩만큼 재귀한다. 수확은 중첩이 상한(`source::syntax_depth`)을 넘는
+/// 파일을 파싱하지 않지만, 상한 안의 가장 깊은 파일(디버그 빌드에서 약 160 MiB로 어림)은 기본 메인
+/// 스택(8 MiB, Windows 1 MiB)을 넘는다 — 그 차이를 이 스택이 메운다. 예약일 뿐 쓰는 만큼만 실제
+/// 메모리가 된다.
+pub const ANALYSIS_STACK_BYTES: usize = 512 * 1024 * 1024;
+
+/// 프로세스의 표준 출력·오류로 [`run`]을 깊은 스택 스레드에서 돌리고 종료 코드를 돌려준다 — 바이너리
+/// 진입점이 쓴다.
+///
+/// 메인 스레드에서 바로 돌리면 깊게 중첩된 소스 하나가 스택 오버플로(SIGABRT, 종료 134)로 프로세스를
+/// 죽여 0/1/2 종료 코드 계약이 깨졌고, MCP 서버는 요청 하나에 통째로 내려갔다. 스레드를 만들지 못하면
+/// (메모리 제한이 걸린 환경) 지금 스레드에서 돌린다 — 구문 깊이 상한은 그대로 지킨다. 분석 스레드의
+/// panic은 그대로 다시 던져 종료 코드(101)를 바꾸지 않는다.
+pub fn run_process(args: Vec<String>) -> i32 {
+    fn on_this_thread(args: &[String]) -> i32 {
+        run(args, &mut std::io::stdout(), &mut std::io::stderr())
+    }
+    let for_thread = args.clone();
+    let spawned = std::thread::Builder::new()
+        // panic 메시지의 스레드 이름을 메인 스레드에서 돌리던 때와 같게 둔다.
+        .name("main".to_string())
+        .stack_size(ANALYSIS_STACK_BYTES)
+        .spawn(move || on_this_thread(&for_thread));
+    match spawned {
+        Ok(handle) => match handle.join() {
+            Ok(code) => code,
+            Err(panic) => std::panic::resume_unwind(panic),
+        },
+        Err(_) => on_this_thread(&args),
+    }
+}
+
 /// 명령을 실행하고 종료 코드를 돌려준다.
 /// os::exit 대신 반환값을 쓰는 것은 종료 코드 계약을 테스트하기 위함이다.
 pub fn run(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {

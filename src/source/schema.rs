@@ -155,6 +155,11 @@ pub(crate) fn facts_with_inputs(
                 scan.latest = Some(modified);
             }
         }
+        // 중첩이 상한을 넘는 파일은 파싱하지 않는다 — 파서가 스택을 넘기면 문서 대신 SIGABRT다.
+        if crate::source::syntax_depth::exceeds_limit(&src) {
+            scan.unparsed += 1;
+            continue;
+        }
         match syn::parse_file(&src) {
             Ok(ast) => files.push((file, src, ast)),
             Err(_) => scan.unparsed += 1,

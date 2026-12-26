@@ -203,6 +203,18 @@ pub(crate) fn routes_with_inputs(
             let mut parts = crate::source::harvest_parts(dir, &meta, want_inputs)?;
             let inputs = parts.inputs.take();
             let ctx = Ctx::new(&parts, root.clone());
+            if parts.unread_files > 0 {
+                out.gap(
+                    "route-coverage:",
+                    format!(
+                        "{} module file(s) were not parsed (larger than {} MiB, or syntax nested \
+                         past the analysis limit); routes registered and handlers declared in them \
+                         are missing",
+                        parts.unread_files,
+                        crate::source::MAX_SOURCE_BYTES >> 20
+                    ),
+                );
+            }
             for u in uses.iter().filter(|u| u.framework == f) {
                 extract_use(&ctx, u, &mut out);
             }
