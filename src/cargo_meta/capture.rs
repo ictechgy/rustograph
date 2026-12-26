@@ -140,14 +140,14 @@ impl CaptureContext {
                 command.env("RUSTC", caller.join(path));
             }
         }
-        let output = command
+        command
             .current_dir(&scratch.0)
             .args(["metadata", "--offline", "--format-version", "1", "--config"])
             .arg(&config)
             .arg("--manifest-path")
-            .arg(self.project.join("Cargo.toml"))
-            .output()
-            .map_err(|_| invalid("cannot start offline Cargo metadata"))?;
+            .arg(self.project.join("Cargo.toml"));
+        let output = crate::subprocess::run(&mut command, &crate::subprocess::Limits::cargo())
+            .map_err(|e| invalid(&format!("offline Cargo metadata {e}")))?;
         if !output.status.success() {
             return Err(metadata_failure(&self.project, &output.stderr, toolchain));
         }
