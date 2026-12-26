@@ -611,6 +611,13 @@ fn reexporting_dependency_counts_as_used() {
     for (tag, main) in [
         ("facadepath", "fn main() { facade::ping() }\n"),
         ("facadeuse", "use facade::ping;\nfn main() { ping() }\n"),
+        // 블록 안의 `use`도 모듈의 `use`와 같은 증거를 남긴다.
+        ("facadeblock", "fn main() { use facade::ping; ping() }\n"),
+        ("facadeglob", "fn main() { use facade::*; ping() }\n"),
+        (
+            "facadecfg",
+            "fn main() { #[cfg(not(test))] use facade::ping; #[cfg(test)] use facade::ping; ping() }\n",
+        ),
         (
             "facadetype",
             "struct Holder { _c: facade::Config }\nfn main() { let _ = Holder { _c: facade::Config }; }\n",
@@ -678,4 +685,126 @@ fn reexporting_dependency_counts_as_used() {
             "{tag}"
         );
     }
+}
+
+/// 조건부 고유 메서드는 그 조건이 켜진 빌드에서만 같은 이름의 트레이트 구현을 가린다. 일반 빌드의
+/// `S::ping()`은 `impl Tr for S`의 `ping`이다 — `#[cfg(test)]` 고유 메서드만 남기면 `--exclude-tests`에서
+/// 실제로 도는 `live`가 unreachable이 된다. 조건 없는 고유 메서드는 여전히 혼자 대상이다.
+#[test]
+fn conditional_inherent_method_shadows_only_under_its_cfg() {
+    let doc = harvest(
+        "condinherent",
+        "struct S;\ntrait Tr { fn ping(); }\n\
+         impl S { #[cfg(test)] fn ping() {} }\n\
+         impl Tr for S { fn ping() { live() } }\n\
+         fn live() {}\nfn main() { S::ping() }\n",
+    );
+    let main = "condinherent::main";
+    assert_eq!(
+        firm(&doc, main, "condinherent::S::ping", EdgeKind::Call),
+        [Some("test".to_string())]
+    );
+    assert_eq!(
+        firm(&doc, main, "condinherent::S::<Tr>::ping", EdgeKind::Call),
+        [Some("not (test)".to_string())]
+    );
+    // 일반 빌드에서 도는 트레이트 구현과 그것이 부르는 `live`는 살아 있다. 선언 메서드 `Tr::ping`은
+    // 고유 메서드가 없는 같은 프로그램에서도 unreachable로 나온다(구문 분석이 디스패치를 보지 못한다는
+    // limitation과 함께) — 조건부 고유 메서드가 있어도 결과가 그 프로그램과 같아야 한다.
+    assert_eq!(dead_ids_without_tests(&doc), ["condinherent::Tr::ping"]);
+
+    // 대조군: 조건 없는 고유 메서드는 트레이트 구현으로 가지 않는다.
+    let plain = harvest(
+        "plaininherent",
+        "struct S;\ntrait Tr { fn ping(); }\n\
+         impl S { fn ping() {} }\n\
+         impl Tr for S { fn ping() { live() } }\n\
+         fn live() {}\nfn main() { S::ping() }\n",
+    );
+    assert!(!any_edge(
+        &plain,
+        "plaininherent::main",
+        "plaininherent::S::<Tr>::ping"
+    ));
+
+    // 조건부 고유 메서드 옆에 트레이트 구현이 둘이면 여집합에서 어느 것인지 모른다 — 추정이다.
+    let two = harvest(
+        "condinherenttwo",
+        "struct S;\ntrait A { fn ping(); }\ntrait B { fn ping(); }\n\
+         impl S { #[cfg(test)] fn ping() {} }\n\
+         impl A for S { fn ping() {} }\nimpl B for S { fn ping() {} }\n\
+         fn main() { S::ping() }\n",
+    );
+    for target in [
+        "condinherenttwo::S::<A>::ping",
+        "condinherenttwo::S::<B>::ping",
+    ] {
+        assert!(any_edge(&two, "condinherenttwo::main", target), "{target}");
+        assert!(
+            firm(&two, "condinherenttwo::main", target, EdgeKind::Call).is_empty(),
+            "{target}"
+        );
+    }
+}
+
+/// 같은 이름을 묶는 블록 `use`가 `#[cfg]`로 갈리면 후보마다 그 조건의 간선을 낸다 — 적힌 순서의
+/// 마지막 것만 남기면 일반 빌드의 `prod::run`과 테스트 빌드의 `mock::run`이 함께 unreachable이 된다.
+/// 선언 순서를 뒤집어도 같다. 후보가 모두 꺼지는 빌드에서만 모듈의 같은 이름이 쓰인다.
+#[test]
+fn cfg_split_block_imports_keep_every_candidate() {
+    let prod = "#[cfg(not(test))] use crate::prod::run;";
+    let mock = "#[cfg(test)] use crate::mock::run;";
+    for (tag, first, second) in [("blockalt", prod, mock), ("blockaltrev", mock, prod)] {
+        let doc = harvest(
+            tag,
+            &format!(
+                "mod prod {{ pub fn run() {{}} }}\nmod mock {{ pub fn run() {{}} }}\n\
+                 fn main() {{ {first} {second} run(); }}\n"
+            ),
+        );
+        let main = format!("{tag}::main");
+        assert_eq!(
+            firm(&doc, &main, &format!("{tag}::prod::run"), EdgeKind::Call),
+            [Some("not (test)".to_string())],
+            "{tag}"
+        );
+        assert_eq!(
+            firm(&doc, &main, &format!("{tag}::mock::run"), EdgeKind::Call),
+            [Some("test".to_string())],
+            "{tag}"
+        );
+        // 테스트를 뺀 빌드에서 `mock::run`은 정말로 쓰이지 않는다(`mock`이 `#[cfg(test)]`가 아니라
+        // rustc도 dead_code로 경고한다). `prod::run`은 어느 쪽에서도 살아 있다.
+        assert_eq!(
+            dead_ids_without_tests(&doc),
+            [format!("{tag}::mock::run")],
+            "{tag}"
+        );
+        assert_eq!(dead_ids(&doc), Vec::<String>::new(), "{tag}");
+    }
+
+    // 조건부 `use` 하나뿐이면 꺼진 빌드에서 모듈의 `run`이 쓰인다 — 그 조건으로만.
+    let doc = harvest(
+        "blockaltouter",
+        "mod mock { pub fn run() {} }\nfn run() {}\n\
+         fn main() { #[cfg(test)] use crate::mock::run; run(); }\n",
+    );
+    assert_eq!(
+        firm(
+            &doc,
+            "blockaltouter::main",
+            "blockaltouter::run",
+            EdgeKind::Call
+        ),
+        [Some("not (test)".to_string())]
+    );
+    assert_eq!(
+        firm(
+            &doc,
+            "blockaltouter::main",
+            "blockaltouter::mock::run",
+            EdgeKind::Call
+        ),
+        [Some("test".to_string())]
+    );
 }

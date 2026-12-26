@@ -45,6 +45,11 @@ pub struct Harvest {
     /// 아이템 위치의 매크로 호출 수(`impl_op!(u8);`, `thread_local! { .. }`) — 펼치지 않으므로 그것이
     /// 만드는 아이템과 그 안에서만 이름 붙는 아이템에는 간선이 없다.
     pub item_macros: usize,
+    /// 입력 — `#[cfg]`가 붙은 메서드 정점의 ID → 그 조건. 본문 수확 전에 호출자가 채운다. 조건부 고유
+    /// 메서드는 그 조건이 켜진 빌드에서만 같은 이름의 트레이트 구현을 가린다(`impl S { #[cfg(test)] fn
+    /// ping() {} }` 옆의 `impl Tr for S`는 일반 빌드에서 `S::ping()`의 대상이다). 비어 있으면 모든
+    /// 고유 메서드를 조건 없는 것으로 본다.
+    pub conditional_methods: BTreeMap<String, String>,
 }
 
 /// 한 모듈의 아이템 목록을 정점으로 만든다(1패스 — 선언만).
@@ -1704,6 +1709,7 @@ fn body_edges_within(
         tree,
         dep_crates,
         method_index,
+        conditional_methods: &harvest.conditional_methods,
         visible,
         edge_cfg: &b.cfg,
         in_unsafe: 0,
@@ -1793,6 +1799,8 @@ struct BodyVisitor<'a> {
     tree: &'a ModTree,
     dep_crates: &'a DepCrates,
     method_index: &'a BTreeMap<String, Vec<String>>,
+    /// `#[cfg]`가 붙은 메서드 정점 → 조건([`Harvest::conditional_methods`]).
+    conditional_methods: &'a BTreeMap<String, String>,
     /// 본문 크레이트의 의존 폐포 — 이름 팬아웃의 고유·트레이트 선언 메서드 후보를 좁힌다(None이면
     /// 좁히지 않는다).
     visible: Option<&'a BTreeSet<String>>,
@@ -1953,7 +1961,11 @@ impl BodyVisitor<'_> {
 
     /// 경로의 첫 이름이 블록 안의 아이템·`use`에 묶였으면 그 해석 — 모듈의 같은 이름보다
     /// 먼저다. `None`이면 블록에 묶이지 않았다. 블록 안 아이템 자체는 정점이 없어 빈 결과다.
-    fn resolve_block_item(&self, segs: &[String], ns: Option<Ns>) -> Option<Vec<Resolved>> {
+    ///
+    /// 같은 이름을 묶는 `use`가 여럿이면(`#[cfg(not(test))] use prod::run; #[cfg(test)] use mock::run;`)
+    /// 후보마다 그 조건으로 해석한다 — 마지막 하나만 남기면 다른 빌드의 대상이 사라진다. 조건 없는
+    /// `use`가 없으면 모든 후보가 꺼지는 조건에서만 모듈의 이름이 쓰인다.
+    fn resolve_block_item(&self, segs: &[String], ns: Option<Ns>) -> Option<BlockHit> {
         let first = segs.first()?;
         for frame in self.block_items.iter().rev() {
             let single = segs.len() == 1;
@@ -1968,27 +1980,52 @@ impl BodyVisitor<'_> {
                 (true, None) => local_value || local_type,
             };
             if hit {
-                return Some(Vec::new());
+                return Some(BlockHit::default());
             }
-            if let Some(import) = frame.uses.get(first) {
-                let mut full = import.path.clone();
-                full.extend(segs[1..].iter().cloned());
-                let mut found = self
-                    .tree
-                    .resolve_all(self.module, &full, self.dep_crates, ns);
-                if let Some(condition) = &import.cfg {
-                    // 조건부 `use` — 조건이 꺼진 빌드에서는 모듈의 이름이 쓰인다.
-                    for r in &mut found {
-                        r.cfg = with_import_cfg(&r.cfg, &Some(condition.clone()));
+            if let Some(imports) = frame.uses.get(first) {
+                let mut hit = BlockHit::default();
+                // 조건부 `use`가 모두 꺼지는 조건 — 조건 없는 `use`가 있으면 그런 빌드는 없다.
+                let mut all_off: Option<String> = None;
+                let mut unconditional = false;
+                for import in imports {
+                    let mut full = import.path.clone();
+                    full.extend(segs[1..].iter().cloned());
+                    let mut found = self
+                        .tree
+                        .resolve_all(self.module, &full, self.dep_crates, ns);
+                    // 대상은 정의 위치로 정규화된다 — 재노출을 제공한 크레이트를 쓴 증거를 따로 남긴다.
+                    let targets = found.iter().map(|to| to.target.as_str());
+                    if let Some(head) =
+                        self.tree
+                            .entry_crate(self.module, &full, self.dep_crates, targets)
+                    {
+                        hit.entries.push(Resolved {
+                            target: head,
+                            cfg: import.cfg.clone(),
+                        });
                     }
-                    found.extend(self.tree.resolve_all_scoped(
-                        self.module,
-                        segs,
-                        self.dep_crates,
-                        ns,
-                    ));
+                    match &import.cfg {
+                        Some(condition) => {
+                            for r in &mut found {
+                                r.cfg = with_import_cfg(&r.cfg, &Some(condition.clone()));
+                            }
+                            all_off =
+                                with_import_cfg(&all_off, &Some(format!("not ({condition})")));
+                        }
+                        None => unconditional = true,
+                    }
+                    hit.found.extend(found);
                 }
-                return Some(found);
+                if !unconditional {
+                    let mut outer =
+                        self.tree
+                            .resolve_all_scoped(self.module, segs, self.dep_crates, ns);
+                    for r in &mut outer {
+                        r.cfg = with_import_cfg(&r.cfg, &all_off);
+                    }
+                    hit.found.extend(outer);
+                }
+                return Some(hit);
             }
             for glob in &frame.globs {
                 let mut full = glob.clone();
@@ -1997,48 +2034,87 @@ impl BodyVisitor<'_> {
                     .tree
                     .resolve_all(self.module, &full, self.dep_crates, ns);
                 if !found.is_empty() {
-                    return Some(found);
+                    let targets = found.iter().map(|to| to.target.as_str());
+                    let entries = self
+                        .tree
+                        .entry_crate(self.module, &full, self.dep_crates, targets)
+                        .map(|head| Resolved {
+                            target: head,
+                            cfg: None,
+                        })
+                        .into_iter()
+                        .collect();
+                    return Some(BlockHit { found, entries });
                 }
             }
         }
         None
     }
 
-    /// 타입 `owner` 범위의 이름 `name` 메서드 후보와, 그 후보가 확정인가.
+    /// 타입 `owner` 범위의 이름 `name` 메서드 후보 — 후보마다 조건과 확정 여부를 싣는다.
     ///
     /// `S::m()`은 고유 메서드가 있으면 고유 메서드다 — 같은 이름의 트레이트 구현으로는
     /// 가지 않는다. 고유 메서드가 없고 트레이트 구현이 하나면 그것이고, 여럿이면 어느
     /// 트레이트인지 모르니 추정이다. 접두사만 맞으면 모두 확정으로 잇던 때는 부르지 않는
     /// 트레이트 구현이 살아 있고 그 구현이 부르는 함수와 거짓 순환이 생겼다.
-    fn associated_methods(&self, owner: &str, name: &str) -> (Vec<String>, bool) {
+    ///
+    /// 고유 메서드에 `#[cfg]`가 붙었으면 그 조건이 켜진 빌드에서만 가린다. 꺼진 빌드에서는 트레이트
+    /// 구현이 대상이다 — 조건부 고유 메서드만 남기면 `--exclude-tests`가 그 간선을 지워 실제로 도는
+    /// 트레이트 구현과 그것이 부르는 함수가 unreachable이 된다.
+    fn associated_methods(&self, owner: &str, name: &str) -> Vec<MethodPick> {
         let Some(ids) = self.method_index.get(name) else {
-            return (Vec::new(), true);
+            return Vec::new();
         };
         // 접두사는 대상 타입마다 한 번 — 후보마다 만들면 같은 이름 정의가 수천 개일 때
         // 할당이 (호출 수 × 정의 수)다.
         let prefix = owner_prefix(owner);
         let inherent = format!("{prefix}{name}");
-        if ids.contains(&inherent) {
-            return (vec![inherent], true);
+        let has_inherent = ids.contains(&inherent);
+        let condition = self
+            .conditional_methods
+            .get(&inherent)
+            .filter(|_| has_inherent);
+        if has_inherent && condition.is_none() {
+            return vec![MethodPick {
+                id: inherent,
+                cfg: None,
+                firm: true,
+            }];
         }
-        let all: Vec<String> = ids
+        let others: Vec<&String> = ids
             .iter()
-            .filter(|mid| mid.starts_with(&prefix))
-            .cloned()
+            .filter(|mid| mid.starts_with(&prefix) && **mid != inherent)
             .collect();
-        let firm = all.len() <= 1;
-        (all, firm)
+        let firm = others.len() <= 1;
+        let off = condition.map(|c| format!("not ({c})"));
+        let mut picks: Vec<MethodPick> = others
+            .into_iter()
+            .map(|mid| MethodPick {
+                id: mid.clone(),
+                cfg: off.clone(),
+                firm,
+            })
+            .collect();
+        if let Some(c) = condition {
+            picks.push(MethodPick {
+                id: inherent,
+                cfg: Some(c.clone()),
+                firm: true,
+            });
+        }
+        picks
     }
 
     /// [`Self::associated_methods`]의 후보로 간선을 단다. 반환: 하나라도 달았는가.
     fn push_associated_methods(&mut self, owner: &Resolved, name: &str, kind: EdgeKind) -> bool {
-        let (candidates, firm) = self.associated_methods(&owner.target, name);
-        let hit = !candidates.is_empty();
-        for mid in candidates {
-            if firm {
-                self.push(mid, &owner.cfg, kind);
+        let picks = self.associated_methods(&owner.target, name);
+        let hit = !picks.is_empty();
+        for pick in picks {
+            let via = with_import_cfg(&owner.cfg, &pick.cfg);
+            if pick.firm {
+                self.push(pick.id, &via, kind);
             } else {
-                self.push_maybe(mid, &owner.cfg, kind);
+                self.push_maybe(pick.id, &via, kind);
             }
         }
         hit
@@ -2114,8 +2190,14 @@ impl BodyVisitor<'_> {
     fn resolve_at(&mut self, segs: &[String], ns: Option<Ns>) -> Vec<Resolved> {
         let substituted = self.self_ty.and_then(|ty| substitute_self(segs, ty));
         let segs = substituted.as_deref().unwrap_or(segs);
-        if let Some(found) = self.resolve_block_item(segs, ns) {
-            return found;
+        if let Some(hit) = self.resolve_block_item(segs, ns) {
+            // 블록 `use`가 다른 크레이트의 재노출을 거쳤으면 그 크레이트를 쓴 것이다 — 모듈 `use`와 같다.
+            if ns.is_some() {
+                for entry in hit.entries {
+                    self.push(entry.target, &entry.cfg, EdgeKind::References);
+                }
+            }
+            return hit.found;
         }
         // 크레이트 루트로 넘어가기는 2015 판과, 자리를 모르는 이름(매크로 본문·인자 —
         // 추정 간선만 낸다)에만 남긴다. 2018 판 이후 `use`가 아닌 경로의 묶이지 않은 첫
@@ -2502,8 +2584,9 @@ fn owner_prefix(owner: &str) -> String {
 /// 블록 하나가 정의한 이름 — `use`와 아이템은 적힌 자리와 무관하게 블록 전체에서 보인다.
 #[derive(Default)]
 struct BlockItems {
-    /// `use`가 묶은 이름 → 임포트.
-    uses: BTreeMap<String, BlockUse>,
+    /// `use`가 묶은 이름 → 임포트들. `#[cfg]`로 갈린 `use`가 같은 이름을 묶을 수 있어 모두 둔다 —
+    /// 하나만 두면 적힌 순서의 마지막 것이 다른 빌드의 대상을 지운다.
+    uses: BTreeMap<String, Vec<BlockUse>>,
     /// 글롭 `use`의 앞부분 경로.
     globs: Vec<Vec<String>>,
     /// 값 이름공간의 지역 아이템(fn·const·static).
@@ -2512,6 +2595,20 @@ struct BlockItems {
     types: BTreeSet<String>,
     /// 지역 `macro_rules!`.
     macros: BTreeSet<String>,
+}
+
+/// 블록에 묶인 이름의 해석 — 대상들과, 재노출을 거쳐 들어선 다른 크레이트(직접 의존을 쓴 증거).
+#[derive(Default)]
+struct BlockHit {
+    found: Vec<Resolved>,
+    entries: Vec<Resolved>,
+}
+
+/// 연관 함수 호출의 후보 하나 — 대상 메서드, 그 후보가 성립하는 조건, 확정인가.
+struct MethodPick {
+    id: String,
+    cfg: Option<String>,
+    firm: bool,
 }
 
 /// 블록 안 `use` 하나가 묶은 이름.
@@ -2588,13 +2685,10 @@ impl BlockItems {
                     path.push(name.clone());
                     name
                 };
-                self.uses.insert(
-                    bound,
-                    BlockUse {
-                        path,
-                        cfg: cfg.clone(),
-                    },
-                );
+                self.uses.entry(bound).or_default().push(BlockUse {
+                    path,
+                    cfg: cfg.clone(),
+                });
             }
             syn::UseTree::Rename(r) => {
                 if r.rename == "_" {
@@ -2604,13 +2698,13 @@ impl BlockItems {
                 if r.ident != "self" {
                     path.push(r.ident.to_string());
                 }
-                self.uses.insert(
-                    r.rename.to_string(),
-                    BlockUse {
+                self.uses
+                    .entry(r.rename.to_string())
+                    .or_default()
+                    .push(BlockUse {
                         path,
                         cfg: cfg.clone(),
-                    },
-                );
+                    });
             }
             syn::UseTree::Glob(_) => self.globs.push(prefix.clone()),
             syn::UseTree::Group(g) => {

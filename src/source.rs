@@ -1393,6 +1393,12 @@ fn harvest(
                         .or_default()
                         .push(v.id.clone());
                 }
+                // 조건부 고유 메서드는 그 조건에서만 트레이트 구현을 가린다.
+                if let Some(cfg) = &v.cfg {
+                    harvest
+                        .conditional_methods
+                        .insert(v.id.clone(), cfg.clone());
+                }
             }
         }
 
