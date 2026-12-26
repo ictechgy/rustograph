@@ -1,0 +1,558 @@
+//! 그래프의 확정 간선이 실제 빌드의 이름 해석과 어긋나던 자리들을 실제 수확으로 검증한다.
+//!
+//! 각 fixture는 rustc로 컴파일되는 코드다. 확정 간선(`tentative: false`)은 `cycles --strict`·`rules
+//! --strict`·`dead`가 그대로 믿으므로, 여기서 보는 것은 "그 빌드에 없는 호출이 확정으로 남지 않는가"와
+//! "실제로 도는 호출이 끊기지 않는가" 두 방향이다.
+
+use rustograph::graph::{Document, EdgeKind, Level};
+use rustograph::{analysis, source};
+
+/// 임시 디렉터리의 단일 패키지 워크스페이스를 심볼 레벨로 수확하고 지운다.
+fn harvest(tag: &str, main: &str) -> Document {
+    let manifest =
+        format!("[package]\nname='{tag}'\nversion='0.1.0'\nedition='2021'\n[workspace]\n");
+    harvest_files(tag, &[("Cargo.toml", &manifest), ("src/main.rs", main)])
+}
+
+/// 임시 디렉터리에 `files`(상대 경로, 내용)를 쓴 워크스페이스를 심볼 레벨로 수확하고 지운다.
+fn harvest_files(tag: &str, files: &[(&str, &str)]) -> Document {
+    let root = std::env::temp_dir().join(format!(
+        "rustograph-graph-soundness-{tag}-{}",
+        std::process::id()
+    ));
+    if root.exists() {
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    for (path, text) in files {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let doc = source::load(
+        &root,
+        &source::Options {
+            symbol_level: true,
+            ..Default::default()
+        },
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+    doc.unwrap()
+}
+
+/// `from → to` `kind` 확정 간선들의 조건 — 간선이 없으면 빈 벡터다.
+fn firm(doc: &Document, from: &str, to: &str, kind: EdgeKind) -> Vec<Option<String>> {
+    doc.edges
+        .iter()
+        .filter(|e| e.from == from && e.to == to && e.kind == kind && !e.tentative)
+        .map(|e| e.cfg.clone())
+        .collect()
+}
+
+/// `from → to` 간선(종류·확정 여부 무관)이 있는가.
+fn any_edge(doc: &Document, from: &str, to: &str) -> bool {
+    doc.edges.iter().any(|e| e.from == from && e.to == to)
+}
+
+/// 문서의 unreachable 정점 ID.
+fn dead_ids(doc: &Document) -> Vec<String> {
+    analysis::dead(doc)
+        .unwrap()
+        .findings
+        .into_iter()
+        .map(|f| f.id)
+        .collect()
+}
+
+/// `#[cfg(test)]`가 켜진 빌드를 뺀 문서의 unreachable 정점 ID — `dead --exclude-tests`와 같다.
+fn dead_ids_without_tests(doc: &Document) -> Vec<String> {
+    dead_ids(&doc.without_tests())
+}
+
+/// 문장에 단 `#[cfg]`는 그 문장의 간선 조건이다. 조건부 `let`은 그 조건이 꺼진 빌드에서 바깥 이름을 가리지
+/// 않는다 — 일반 빌드의 `prod()`는 함수 `prod`이고 `helper()`는 테스트 빌드에만 있다.
+#[test]
+fn statement_cfg_gates_bindings_and_calls() {
+    let doc = harvest(
+        "stmtcfg",
+        r#"
+fn prod() {}
+fn helper() {}
+fn main() {
+    #[cfg(test)]
+    let prod = || {};
+    prod();
+    #[cfg(test)]
+    helper();
+}
+"#,
+    );
+    assert_eq!(
+        firm(&doc, "stmtcfg::main", "stmtcfg::helper", EdgeKind::Call),
+        [Some("test".to_string())],
+        "the call statement's own #[cfg] is the edge condition"
+    );
+    assert_eq!(
+        firm(&doc, "stmtcfg::main", "stmtcfg::prod", EdgeKind::Call),
+        [Some("not (test)".to_string())],
+        "without the conditional closure the name is the outer function"
+    );
+    assert_eq!(dead_ids_without_tests(&doc), ["stmtcfg::helper"]);
+}
+
+/// 함수 본문 안의 `use`는 그 블록 전체에서 모듈의 같은 이름을 가린다 — 선언이 호출보다 뒤에 있어도 같다.
+#[test]
+fn block_use_shadows_module_names() {
+    for (tag, body) in [
+        ("blockuse", "use crate::real::run; run();"),
+        ("blockuselate", "run(); use crate::real::run;"),
+    ] {
+        let doc = harvest(
+            tag,
+            &format!(
+                "mod real {{ pub fn run() {{}} }}\n#[allow(dead_code)]\nfn run() {{ main() }}\nfn main() {{ {body} }}\n"
+            ),
+        );
+        let (main, root, real) = (
+            format!("{tag}::main"),
+            format!("{tag}::run"),
+            format!("{tag}::real::run"),
+        );
+        assert_eq!(firm(&doc, &main, &real, EdgeKind::Call), [None], "{tag}");
+        assert!(!any_edge(&doc, &main, &root), "{tag}: {:?}", doc.edges);
+        assert_eq!(dead_ids(&doc), [root], "{tag}");
+        assert!(analysis::cycles(&doc).cycles.is_empty(), "{tag}");
+    }
+}
+
+/// 블록 안에 선언한 아이템(정점이 없다)도 모듈의 같은 이름을 가린다 — 바깥 함수로 확정 간선을 내지 않는다.
+#[test]
+fn block_items_shadow_module_names() {
+    let doc = harvest(
+        "blockitem",
+        r#"
+#[allow(dead_code)]
+fn run() {
+    main()
+}
+fn main() {
+    run();
+    fn run() {}
+}
+"#,
+    );
+    assert!(
+        !any_edge(&doc, "blockitem::main", "blockitem::run"),
+        "{:?}",
+        doc.edges
+    );
+}
+
+/// `Type::assoc()`는 고유 연관 함수가 있으면 그것이다 — 같은 이름의 트레이트 impl로는 확정 간선을 내지
+/// 않는다. 명시적 UFCS(`<S as Tr>::ping()`)는 그 트레이트의 impl에만 닿는다.
+#[test]
+fn inherent_associated_function_wins_over_trait_impl() {
+    let doc = harvest(
+        "inherent",
+        r#"
+struct S;
+impl S {
+    fn ping() {}
+}
+#[allow(dead_code)]
+trait Tr {
+    fn ping();
+}
+impl Tr for S {
+    fn ping() {
+        start()
+    }
+}
+fn start() {
+    S::ping();
+    let p = S::ping;
+    p();
+}
+fn main() {
+    start()
+}
+"#,
+    );
+    assert!(!firm(&doc, "inherent::start", "inherent::S::ping", EdgeKind::Call).is_empty());
+    assert!(
+        !any_edge(&doc, "inherent::start", "inherent::S::<Tr>::ping"),
+        "{:?}",
+        doc.edges
+    );
+    assert!(analysis::cycles(&doc).cycles.is_empty());
+
+    let ufcs = harvest(
+        "ufcs",
+        r#"
+struct S;
+impl S {
+    #[allow(dead_code)]
+    fn ping() {}
+}
+trait Tr {
+    fn ping();
+}
+impl Tr for S {
+    fn ping() {}
+}
+fn main() {
+    <S as Tr>::ping()
+}
+"#,
+    );
+    assert!(!firm(&ufcs, "ufcs::main", "ufcs::S::<Tr>::ping", EdgeKind::Call).is_empty());
+    assert!(
+        !any_edge(&ufcs, "ufcs::main", "ufcs::S::ping"),
+        "{:?}",
+        ufcs.edges
+    );
+}
+
+/// 고유 함수가 없고 같은 이름을 주는 트레이트 impl이 둘이면 어느 쪽인지 구문만으로는 모른다 — 둘 다 추정이다.
+#[test]
+fn ambiguous_trait_associated_functions_are_tentative() {
+    let doc = harvest(
+        "ambig",
+        r#"
+struct S;
+trait A {
+    fn make() -> u8;
+}
+trait B {
+    fn make() -> u16;
+}
+impl A for S {
+    fn make() -> u8 {
+        1
+    }
+}
+impl B for S {
+    fn make() -> u16 {
+        2
+    }
+}
+fn main() {
+    let _: u8 = <S as A>::make();
+    let _: u16 = <S as B>::make();
+}
+mod other {
+    pub fn pick() -> u8 {
+        use super::A;
+        super::S::make()
+    }
+}
+"#,
+    );
+    for to in ["ambig::S::<A>::make", "ambig::S::<B>::make"] {
+        let edges: Vec<_> = doc
+            .edges
+            .iter()
+            .filter(|e| e.from == "ambig::other::pick" && e.to == to)
+            .collect();
+        assert!(!edges.is_empty(), "{to}");
+        assert!(edges.iter().all(|e| e.tentative), "{to}: {edges:?}");
+    }
+}
+
+/// `self.m()`의 self 타입을 알아도 그 타입 아래에 `m`이 없으면(트레이트 기본 메서드, `Deref` 대상) 이름
+/// 팬아웃으로 돌아간다 — 타입을 찾았다는 것만으로 후보를 끊지 않는다.
+#[test]
+fn self_calls_without_a_direct_method_fall_back_to_fan_out() {
+    let doc = harvest(
+        "selfdef",
+        r#"
+trait Ext {
+    fn def(&self) {
+        leaf()
+    }
+}
+struct S;
+impl Ext for S {}
+impl S {
+    fn run(&self) {
+        self.def()
+    }
+}
+fn leaf() {}
+fn main() {
+    S::run(&S)
+}
+"#,
+    );
+    assert!(
+        any_edge(&doc, "selfdef::S::run", "selfdef::Ext::def"),
+        "{:?}",
+        doc.edges
+    );
+    assert_eq!(dead_ids(&doc), Vec::<String>::new());
+
+    let deref = harvest(
+        "selfderef",
+        r#"
+use std::ops::Deref;
+struct Inner;
+impl Inner {
+    fn ping(&self) {
+        leaf()
+    }
+}
+struct S(Inner);
+impl Deref for S {
+    type Target = Inner;
+    fn deref(&self) -> &Inner {
+        &self.0
+    }
+}
+impl S {
+    fn call(&self) {
+        self.ping()
+    }
+}
+fn leaf() {}
+fn main() {
+    S(Inner).call()
+}
+"#,
+    );
+    assert!(
+        any_edge(&deref, "selfderef::S::call", "selfderef::Inner::ping"),
+        "{:?}",
+        deref.edges
+    );
+    let dead = dead_ids(&deref);
+    assert!(!dead.contains(&"selfderef::Inner::ping".to_string()));
+    assert!(!dead.contains(&"selfderef::leaf".to_string()));
+}
+
+/// 2018 이후 에디션에서 `use`가 아닌 경로의 첫 이름이 현재 모듈에 없으면 그것은 프렐류드나 외부 크레이트다 —
+/// 크레이트 루트의 같은 이름 아이템(`pub type Result<T>`)이 아니다.
+#[test]
+fn prelude_names_do_not_resolve_to_crate_root_items() {
+    let manifest = "[package]\nname='rootfb'\nversion='0.1.0'\nedition='2021'\n[workspace]\n";
+    let doc = harvest_files(
+        "rootfb",
+        &[
+            ("Cargo.toml", manifest),
+            (
+                "src/lib.rs",
+                r#"
+pub mod core;
+pub type Result<T> = std::result::Result<T, core::CoreError>;
+#[allow(dead_code)]
+fn drop(_: u8) {}
+"#,
+            ),
+            (
+                "src/core.rs",
+                r#"
+#[derive(Debug)]
+pub struct CoreError;
+pub struct Holder {
+    pub last: Result<u32, std::io::Error>,
+}
+pub fn parse_header() -> Result<u32, std::io::Error> {
+    let boxed = Box::new(1u32);
+    drop(boxed);
+    Ok(1)
+}
+"#,
+            ),
+        ],
+    );
+    for from in ["rootfb::core::parse_header", "rootfb::core::Holder"] {
+        assert!(
+            !any_edge(&doc, from, "rootfb::Result"),
+            "{from}: {:?}",
+            doc.edges
+        );
+    }
+    assert!(
+        !any_edge(&doc, "rootfb::core::parse_header", "rootfb::drop"),
+        "{:?}",
+        doc.edges
+    );
+    assert!(analysis::cycles(&doc.view(Level::Module).unwrap())
+        .cycles
+        .is_empty());
+}
+
+/// 2015 에디션에서는 `use`가 아닌 경로도 크레이트 루트에서 시작할 수 있다 — 그 폴백은 그대로 남는다.
+#[test]
+fn edition_2015_keeps_crate_root_paths() {
+    let manifest = "[package]\nname='rootold'\nversion='0.1.0'\nedition='2015'\n[workspace]\n";
+    let doc = harvest_files(
+        "rootold",
+        &[
+            ("Cargo.toml", manifest),
+            (
+                "src/lib.rs",
+                "pub mod inner;\npub mod util { pub fn help() {} }\n",
+            ),
+            ("src/inner.rs", "pub fn run() { ::util::help() }\n"),
+        ],
+    );
+    assert!(
+        any_edge(&doc, "rootold::inner::run", "rootold::util::help"),
+        "{:?}",
+        doc.edges
+    );
+}
+
+/// 식별자 패턴으로만 쓰인 const도 쓰인 것이다 — `match x { P_MATCH => .. }`는 바인딩이 아니라 비교다.
+#[test]
+fn constants_used_only_as_patterns_are_referenced() {
+    let doc = harvest(
+        "patconst",
+        r#"
+const P_MATCH: u8 = 1;
+const P_IFLET: u8 = 2;
+const P_OR_A: u8 = 3;
+const P_OR_B: u8 = 4;
+const P_TUPLE: u8 = 5;
+const P_REF: u8 = 6;
+fn main() {
+    let x = 1u8;
+    match x {
+        P_MATCH => {}
+        P_OR_A | P_OR_B => {}
+        _ => {}
+    }
+    if let P_IFLET = x {}
+    if let (P_TUPLE, _) = (x, x) {}
+    if let &P_REF = &x {}
+}
+"#,
+    );
+    assert_eq!(dead_ids(&doc), Vec::<String>::new());
+    assert!(!firm(
+        &doc,
+        "patconst::main",
+        "patconst::P_MATCH",
+        EdgeKind::References
+    )
+    .is_empty());
+}
+
+/// 연관 상수의 초기식과 타입은 그 타입(트레이트 기본값이면 트레이트)이 쓰는 것이다 — 상수 정점이 없다고
+/// 초기식을 버리면 거기서만 부르는 `const fn`이 rustc 경고 없이 unreachable이었다. 자기 타입으로 가는 간선은
+/// 재귀 데이터 정의가 아니니 순환으로 세지 않는다.
+#[test]
+fn associated_const_initializers_are_harvested() {
+    let doc = harvest(
+        "assocconst",
+        r#"
+struct Limits(usize);
+struct Unit;
+impl Limits {
+    const MAX: usize = max_value();
+    const ZERO: Limits = Limits(0);
+    const UNIT: Unit = Unit;
+}
+const fn max_value() -> usize {
+    4
+}
+trait Named {
+    const NAME: &'static str = default_name();
+}
+const fn default_name() -> &'static str {
+    "n"
+}
+impl Named for Limits {}
+impl Named for u8 {
+    const NAME: &'static str = byte_name();
+}
+const fn byte_name() -> &'static str {
+    "u8"
+}
+fn main() {
+    let _ = [0u8; Limits::MAX];
+    let _ = (Limits::ZERO.0, Limits::UNIT, <Limits as Named>::NAME, u8::NAME);
+}
+"#,
+    );
+    assert!(!firm(
+        &doc,
+        "assocconst::Limits",
+        "assocconst::max_value",
+        EdgeKind::Call
+    )
+    .is_empty());
+    assert!(!firm(
+        &doc,
+        "assocconst::Named",
+        "assocconst::default_name",
+        EdgeKind::Call
+    )
+    .is_empty());
+    assert!(any_edge(&doc, "assocconst::Limits", "assocconst::Unit"));
+    assert!(!any_edge(&doc, "assocconst::Limits", "assocconst::Limits"));
+    assert!(any_edge(&doc, "assocconst", "assocconst::byte_name"));
+    let dead = dead_ids(&doc);
+    for id in ["max_value", "default_name", "Unit"] {
+        assert!(
+            !dead.contains(&format!("assocconst::{id}")),
+            "{id}: {dead:?}"
+        );
+    }
+    assert!(analysis::cycles(&doc).cycles.is_empty());
+}
+
+/// impl 헤더의 타입 매개변수는 모듈의 같은 이름 구조체보다 먼저다 — `impl<T> Ext for T`는 `struct T`의 impl이
+/// 아니다. 매개변수 철자를 `U`로 바꾼 것과 같은 그래프여야 한다.
+#[test]
+fn blanket_impl_parameter_is_not_a_same_named_struct() {
+    let source = |param: &str| {
+        format!(
+            "#[allow(dead_code)]\nstruct T;\ntrait Ext {{ fn m(&self); }}\nimpl<{param}> Ext for {param} {{ fn m(&self) {{ leaf() }} }}\nfn leaf() {{}}\nfn main() {{ 1u8.m() }}\n"
+        )
+    };
+    let doc = harvest("blanket", &source("T"));
+    assert!(
+        !doc.vertices.iter().any(|v| v.id == "blanket::T::<Ext>::m"),
+        "the blanket impl has no method vertex under the struct"
+    );
+    assert!(!any_edge(&doc, "blanket::T", "blanket::Ext"));
+    assert_eq!(dead_ids(&doc), ["blanket::T"]);
+    let renamed = harvest("blanket", &source("U"));
+    assert_eq!(dead_ids(&renamed), dead_ids(&doc));
+    assert_eq!(doc.edges.len(), renamed.edges.len());
+}
+
+/// 아이템 위치의 매크로 호출은 펼치지 않는다 — 그 건수를 limitation으로 센다(말없이 빠뜨리지 않는다).
+#[test]
+fn item_position_macro_invocations_are_counted() {
+    let doc = harvest(
+        "itemmac",
+        r#"
+macro_rules! impl_op {
+    ($t:ty) => {
+        impl Op for $t {
+            fn op(&self) {}
+        }
+    };
+}
+trait Op {
+    fn op(&self);
+}
+impl_op!(u8);
+thread_local! {
+    static TL: std::cell::RefCell<u32> = std::cell::RefCell::new(1);
+}
+fn main() {
+    1u8.op();
+    TL.with(|_| ());
+}
+"#,
+    );
+    assert!(
+        doc.limitations
+            .iter()
+            .any(|l| l.starts_with("2 item-position macro invocations")),
+        "{:?}",
+        doc.limitations
+    );
+}

@@ -967,6 +967,8 @@ fn harvest(
 
     // 1패스: 모듈·아이템 선언 — 정점과 contains/uses/implements 간선.
     let mut bodies: Vec<BodyItem<'_>> = Vec::new();
+    // 연관 상수 초기식 — 상수 정점이 없어 소유 타입·트레이트(없으면 모듈)가 대신 소유한다.
+    let mut assoc_bodies: Vec<BodyItem<'_>> = Vec::new();
     let mut impls: Vec<harvest::ImplBlock<'_>> = Vec::new();
     let mut attr_refs: Vec<harvest::AttrRef> = Vec::new();
     let mut decl_refs: Vec<harvest::DeclRef> = Vec::new();
@@ -991,6 +993,7 @@ fn harvest(
         annotated_roots.extend(mh.decls.entry_roots);
         test_roots.extend(mh.decls.test_roots);
         bodies.extend(mh.decls.bodies);
+        assoc_bodies.extend(mh.decls.assoc_bodies);
         attr_refs.extend(mh.decls.attr_refs);
         decl_refs.extend(mh.decls.decl_refs);
         impls.extend(mh.decls.impls);
@@ -1022,6 +1025,7 @@ fn harvest(
         annotated_roots.extend(parts.entry_roots);
         foreign_bodies.extend(parts.foreign_bodies);
         foreign_trait_methods.extend(parts.foreign_trait_methods);
+        assoc_bodies.extend(parts.assoc_bodies);
     }
     let identities = identity_registry.identify(&mut vertices, &meta.workspace_root);
     drop(identity_registry);
@@ -1057,6 +1061,13 @@ fn harvest(
                 .is_some_and(|(trait_id, _)| vertex_ids.contains(trait_id))
         {
             proxy_bodies.push(body);
+        }
+    }
+    // 연관 상수 초기식은 소유 타입·트레이트가 정점으로 남았을 때만 그 소유다. 같은 경로의 선언이 여럿이라
+    // 소스 인스턴스 ID로 갈렸으면 어느 인스턴스의 상수인지 구문으로 모른다 — 선언 모듈이 소유한다(유령 정점 금지).
+    for body in &mut assoc_bodies {
+        if !vertex_ids.contains(body.id.as_str()) {
+            body.id = body.module.clone();
         }
     }
     for span in &mut item_spans {
@@ -1210,6 +1221,20 @@ fn harvest(
             e.tentative = true;
         }
         edges.extend(identities.edges(proxied, false));
+
+        // 연관 상수 초기식 — 상수 정점이 없어 의미 엔진에 맞출 선언 자리가 없으니 모드와 무관하게 syn이
+        // 권위다. 소유 타입 자신으로 가는 간선(`const ZERO: Self = Self(0);`)은 버린다 — 재귀 데이터 정의가
+        // 아닌데 타입의 자기 순환으로 읽힌다.
+        let mut owned = harvest::bodies_within(
+            &assoc_bodies,
+            &tree,
+            &dep_crates,
+            &method_index,
+            &fan_out_scope,
+            &mut harvest,
+        );
+        owned.retain(|e| e.from != e.to);
+        edges.extend(identities.edges(owned, false));
 
         // 속성 경로 참조 — 모드와 무관하게 syn이 권위다. `#[dep::attr]`나
         // `#[derive(dep::X)]`는 의미 해석이 더 잘 아는 것이 없다.
@@ -2113,6 +2138,14 @@ fn push_limitations(h: &Harvest, limitations: &mut Vec<String>) {
             h.external_macros
         ));
     }
+    if h.item_macros > 0 {
+        limitations.push(format!(
+            "{} item-position macro invocations (such as `impl_op!(u8);` or `thread_local! {{ .. }}`) \
+             were not expanded; items they generate, and items named only inside them, have no \
+             edges and may be reported unreachable by dead",
+            h.item_macros
+        ));
+    }
     if h.cfg_items > 0 {
         limitations.push(format!(
             "{} items behind #[cfg] were included without feature evaluation",
@@ -2845,9 +2878,10 @@ mod tests {
 
     /// `Type::assoc()`와 `self.m()`의 타입 범위 후보 접두사 `{타입}::`는 호출마다 한 번
     /// 만든다 — 같은 이름 메서드 후보마다 만들면 `new`·`get`을 정의한 타입이 수천 개인
-    /// 워크스페이스에서 할당이 (호출 수 × 같은 이름 정의 수)였다. 해석은 그대로다: 고유
-    /// 메서드와 트레이트 impl 메서드(`T::<Tr>::m`)를 함께 잡고, 이름이 접두사인 다른
-    /// 타입(`T1`과 `T10`)의 메서드는 잡지 않는다.
+    /// 워크스페이스에서 할당이 (호출 수 × 같은 이름 정의 수)였다. `Type::assoc()`는 고유
+    /// 메서드가 있으면 그것만, `self.m()`은 고유 메서드와 트레이트 impl 메서드
+    /// (`T::<Tr>::m`)를 함께 추정으로 잡고, 이름이 접두사인 다른 타입(`T1`과 `T10`)의
+    /// 메서드는 잡지 않는다.
     #[test]
     fn type_scoped_calls_build_each_owner_prefix_once() {
         let tmp =
@@ -2885,7 +2919,7 @@ mod tests {
             call_targets(&doc, "owner_prefix::make"),
             [
                 ("owner_prefix::T0::new", false),
-                ("owner_prefix::T1::<Tr>::new", false),
+                // `T1::new()`는 고유 메서드다 — 같은 이름의 `impl Tr for T1`으로 가지 않는다.
                 ("owner_prefix::T1::new", false),
                 ("owner_prefix::T2::new", false),
             ]

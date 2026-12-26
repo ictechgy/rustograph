@@ -42,6 +42,9 @@ pub struct Harvest {
     /// self 타입이 워크스페이스 정점이 아닌 impl 블록 수(`impl Tr for String`, blanket
     /// `impl<T> Tr for T`, `impl Tr for &Local`) — 메서드 정점이 없어 본문을 대신 소유시킨다.
     pub foreign_self_impls: usize,
+    /// 아이템 위치의 매크로 호출 수(`impl_op!(u8);`, `thread_local! { .. }`) — 펼치지 않으므로 그것이
+    /// 만드는 아이템과 그 안에서만 이름 붙는 아이템에는 간선이 없다.
+    pub item_macros: usize,
 }
 
 /// 한 모듈의 아이템 목록을 정점으로 만든다(1패스 — 선언만).
@@ -65,6 +68,9 @@ pub struct ModuleDecls<'a> {
     /// 본문 밖 선언이 담은 경로 참조 — 필드 타입, 타입 별칭 우변, struct·enum·union·별칭 제네릭의 bound·기본값·
     /// where 절, `macro_rules!` 정의 본문. 해석은 임포트가 채워진 뒤 2패스에서 [`decl_edges`]가 한다.
     pub decl_refs: Vec<DeclRef>,
+    /// 트레이트 연관 상수의 기본 초기식(`trait T { const N: usize = f(); }`) — 상수 자신의 정점이 없어
+    /// 트레이트가 소유한다. 버리면 초기식에서만 부르는 함수가 rustc 경고 없이 unreachable이었다.
+    pub assoc_bodies: Vec<BodyItem<'a>>,
 }
 
 /// 본문 밖 선언이 담은 경로 참조 하나.
@@ -165,6 +171,8 @@ pub struct ImplBlock<'a> {
     /// impl 안의 메서드 — 파싱한 AST 아레나의 노드를 빌린다. 예전에는 메서드를 통째로 복제해
     /// [`impls`]가 그 본문을 또 복제했다(impl 메서드 본문이 수확 내내 세 벌이었다).
     pub methods: Vec<&'a syn::ImplItemFn>,
+    /// impl 안의 연관 상수 — 정점은 없지만 초기식과 타입은 self 타입이 쓰는 것이다.
+    pub consts: Vec<&'a syn::ImplItemConst>,
     pub items_module: String,
     /// `#[cfg]`가 붙은 impl — 메서드 정점과 그 본문 간선이 조건을 물려받는다.
     pub cfg: Option<String>,
@@ -255,6 +263,7 @@ pub(crate) fn decls_with_markers<'a>(
         test_roots: Vec::new(),
         owner_spans: Vec::new(),
         decl_refs: Vec::new(),
+        assoc_bodies: Vec::new(),
     };
     for (file, items) in groups {
         let generated = is_generated_file(file);
@@ -354,6 +363,28 @@ pub(crate) fn decls_with_markers<'a>(
                     ));
                     // 트레이트 기본 메서드는 트레이트 소유 메서드 정점이다.
                     for ti in &t.items {
+                        if let syn::TraitItem::Const(c) = ti {
+                            let Some((_, init)) = &c.default else {
+                                continue;
+                            };
+                            let own_cfg = cfg_of(&c.attrs);
+                            harvest.cfg_items += usize::from(own_cfg.is_some());
+                            out.assoc_bodies.push(BodyItem {
+                                generic_scopes: generic_scopes([&t.generics]),
+                                id: format!("{module_path}::{}", t.ident),
+                                module: module_path.to_string(),
+                                self_ty: None,
+                                body: Body::Expr(init),
+                                params: Vec::new(),
+                                signature_surface: vec![&c.ty],
+                                cfg: match own_cfg {
+                                    Some(ref condition) => conjoin(&cfg, condition),
+                                    None => cfg.clone(),
+                                },
+                                file: file.to_path_buf(),
+                                range: c.span().byte_range(),
+                            });
+                        }
                         if let syn::TraitItem::Fn(m) = ti {
                             let own_cfg = cfg_of(&m.attrs);
                             harvest.cfg_items += usize::from(own_cfg.is_some());
@@ -483,6 +514,11 @@ pub(crate) fn decls_with_markers<'a>(
                     });
                 }
                 syn::Item::Macro(m) => {
+                    if !m.mac.path.is_ident("macro_rules") {
+                        // 아이템 위치의 매크로 호출은 펼치지 않는다 — 만들어 낸 impl·static과 그 안의 호출에는
+                        // 간선이 없으니 건수를 limitation으로 센다.
+                        harvest.item_macros += 1;
+                    }
                     if let Some(id) = &m.ident {
                         if m.mac.path.is_ident("macro_rules") {
                             let mid = format!("{module_path}::{id}");
@@ -514,6 +550,14 @@ pub(crate) fn decls_with_markers<'a>(
                             .iter()
                             .filter_map(|x| match x {
                                 syn::ImplItem::Fn(f) => Some(f),
+                                _ => None,
+                            })
+                            .collect(),
+                        consts: i
+                            .items
+                            .iter()
+                            .filter_map(|x| match x {
+                                syn::ImplItem::Const(c) => Some(c),
                                 _ => None,
                             })
                             .collect(),
@@ -634,6 +678,10 @@ pub(crate) struct ImplParts<'a> {
     /// 그런 impl이 구현한 워크스페이스 트레이트의 선언 메서드 — 메서드에서 트레이트로 가는 references 간선의
     /// 후보다([`ForeignTraitMethod`]).
     pub foreign_trait_methods: Vec<ForeignTraitMethod>,
+    /// 연관 상수의 초기식(`impl Limits { const MAX: usize = max_value(); }`) — 상수 자신의 정점이 없어 self
+    /// 타입이(워크스페이스 밖 타입이면 impl이 선언된 모듈이) 소유한다. 호출자는 소유 정점이 남았는지 보고,
+    /// 자기 자신으로 가는 간선(`const ZERO: Self = Self(0);`)은 재귀 타입 정의가 아니니 버린다.
+    pub assoc_bodies: Vec<BodyItem<'a>>,
 }
 
 /// self 타입이 워크스페이스 정점이 아닌 impl(`impl Tr for String`)이 구현한 워크스페이스 트레이트의 선언 메서드
@@ -670,21 +718,33 @@ pub(crate) fn impls_with_identities<'a>(
         entry_roots: Vec::new(),
         foreign_bodies: Vec::new(),
         foreign_trait_methods: Vec::new(),
+        assoc_bodies: Vec::new(),
     };
     for b in blocks {
         // self 타입을 해석한다 — 모듈 로컬이면 정점이 있다. `#[cfg]`로 갈린 대안 임포트(`#[cfg(unix)] use
         // unix_impl::Sys;`와 windows 쪽 옆의 `impl Sys {..}`)면 그 impl은 빌드마다 다른 타입의 것이라 대안마다 한 번씩
         // 수확한다 — 메서드 정점은 그 대안 타입 아래이고 조건은 impl의 것과 그 임포트의 것이다. 하나만 수확하면
         // (예전에는 뒤의 `use`) 다른 빌드에서 쓰이는 메서드가 `--target`에서 거짓 unreachable이 됐다.
-        let selves = tree.resolve_all(
-            &b.items_module,
-            &b.self_ty,
-            &DepCrates::new(),
-            Some(Ns::Type),
-        );
+        // impl 헤더의 타입 매개변수(`impl<T> Ext for T`)는 모듈의 같은 이름 타입(`struct T;`)보다 먼저다 —
+        // 그 blanket impl을 구조체의 것으로 읽으면 매개변수 철자 하나로 소유자와 dead 결과가 바뀌었다.
+        let generic_self = matches!(b.self_ty.as_slice(), [only]
+            if b.generics.type_params().any(|param| param.ident == only));
+        let selves = if generic_self {
+            Vec::new()
+        } else {
+            tree.resolve_all(
+                &b.items_module,
+                &b.self_ty,
+                &DepCrates::new(),
+                Some(Ns::Type),
+            )
+        };
         if selves.is_empty() {
-            harvest.unresolved_paths += 1;
+            harvest.unresolved_paths += usize::from(!generic_self);
             harvest.foreign_self_impls += 1;
+            parts
+                .assoc_bodies
+                .extend(b.consts.iter().map(|c| assoc_const_body(b, c, None)));
             parts.foreign_bodies.extend(foreign_impl_bodies(
                 b,
                 tree,
@@ -767,6 +827,12 @@ fn impl_block_parts<'a>(
             e.unsafe_ = b.unsafe_;
             parts.edges.push(e);
         }
+    }
+    for c in &b.consts {
+        if site.first {
+            harvest.cfg_items += usize::from(cfg_of(&c.attrs).is_some());
+        }
+        parts.assoc_bodies.push(assoc_const_body(b, c, Some(site)));
     }
     for &m in &b.methods {
         let own_cfg = cfg_of(&m.attrs);
@@ -853,6 +919,32 @@ fn impl_block_parts<'a>(
             file: b.file.clone(),
             range: m.span().byte_range(),
         });
+    }
+}
+
+/// impl 블록 `b`의 연관 상수 `c`의 초기식을 방문할 항목 — `site`가 있으면 그 self 타입이, 없으면(self 타입이
+/// 워크스페이스 정점이 아니면) impl이 선언된 모듈이 소유한다. 상수 자신의 정점은 없다 — 초기식이 부르는 함수와
+/// 타입 주석은 그 타입을 쓰는 것으로 닿는다.
+fn assoc_const_body<'a>(
+    b: &ImplBlock<'a>,
+    c: &'a syn::ImplItemConst,
+    site: Option<&ImplSite>,
+) -> BodyItem<'a> {
+    let outer = site.map_or(&b.cfg, |s| &s.cfg);
+    BodyItem {
+        generic_scopes: generic_scopes([b.generics, &c.generics]),
+        id: site.map_or_else(|| b.items_module.clone(), |s| s.self_id.clone()),
+        module: b.items_module.clone(),
+        self_ty: site.map(|s| s.self_ty.clone()),
+        body: Body::Expr(&c.expr),
+        params: Vec::new(),
+        signature_surface: vec![&c.ty],
+        cfg: match cfg_of(&c.attrs) {
+            Some(condition) => conjoin(outer, &condition),
+            None => outer.clone(),
+        },
+        file: b.file.clone(),
+        range: c.span().byte_range(),
     }
 }
 
@@ -1109,7 +1201,16 @@ pub fn decl_edges(refs: &[DeclRef], tree: &ModTree, dep_crates: &DepCrates) -> V
 /// cargo가 2015로 준다).
 fn decl_resolver(tree: &ModTree, r: &DeclRef) -> (ResolveFn, String) {
     if r.root_fallback {
-        return (ModTree::resolve_all, r.module.clone());
+        // 크레이트 루트로 넘어가기는 2015 판과 추정 간선(매크로 본문)에만 남긴다. 2018 판
+        // 이후 `use`가 아닌 경로의 묶이지 않은 첫 이름은 외부 크레이트나 prelude다 —
+        // 하위 모듈의 `Result<u32, io::Error>`가 루트의 `type Result<T>`로 확정 간선을
+        // 달면 거짓 순환·거짓 규칙 위반이 된다.
+        let resolve: ResolveFn = if r.tentative || legacy_root_paths(tree, &r.module) {
+            ModTree::resolve_all
+        } else {
+            ModTree::resolve_all_scoped
+        };
+        return (resolve, r.module.clone());
     }
     if !r.leading_colon {
         return (ModTree::resolve_all_scoped, r.module.clone());
@@ -1120,6 +1221,12 @@ fn decl_resolver(tree: &ModTree, r: &DeclRef) -> (ResolveFn, String) {
     } else {
         (ModTree::resolve_all_extern, r.module.clone())
     }
+}
+
+/// 이 모듈의 크레이트가 2015 판인가 — 그 판에서만 `use`가 아닌 경로의 크레이트 루트
+/// 넘어가기를 남긴다(앞 `::` 경로가 크레이트 루트 기준이고 세그먼트가 그 `::`를 버린다).
+fn legacy_root_paths(tree: &ModTree, module: &str) -> bool {
+    tree.edition_2015.contains(&crate_of(module))
 }
 
 /// 경로 하나를 이름공간 자리에서 해석하는 [`ModTree`] 메서드 — [`ModTree::resolve_all`]이나 크레이트 루트로 넘어가지
@@ -1567,6 +1674,9 @@ fn body_edges_within(
         edge_cfg: &b.cfg,
         in_unsafe: 0,
         scopes: locals::Scopes::with_params(&params),
+        block_items: Vec::new(),
+        cond_locals: BTreeMap::new(),
+        stmt_cfg: None,
         edges: Vec::new(),
         unresolved: 0,
         fanned: 0,
@@ -1598,6 +1708,12 @@ pub fn signature_edges(b: &BodyItem, tree: &ModTree, dep_crates: &DepCrates) -> 
         .flat_map(|scope| scope.const_params())
         .map(|param| param.ident.to_string())
         .collect();
+    // 2018 판 이후에는 크레이트 루트로 넘어가지 않는다([`decl_resolver`]와 같은 규칙).
+    let resolve: ResolveFn = if legacy_root_paths(tree, &b.module) {
+        ModTree::resolve_all
+    } else {
+        ModTree::resolve_all_scoped
+    };
     // 소유 아이템이 cfg면 시그니처 자체가 그 조건 아래 있으니 간선도 물려받는다.
     for t in &b.signature_surface {
         let mut sv = DeclTypeVisitor::default();
@@ -1613,8 +1729,7 @@ pub fn signature_edges(b: &BodyItem, tree: &ModTree, dep_crates: &DepCrates) -> 
                 .and_then(|ty| substitute_self(&p, ty))
                 .unwrap_or(p);
             // `#[cfg]`로 갈린 대안 임포트를 지나면 대안마다 간선이고, 간선은 거쳐 온 임포트의 조건을 함께 싣는다.
-            for to in resolve_decl_path(tree, ModTree::resolve_all, &b.module, &p, dep_crates, slot)
-            {
+            for to in resolve_decl_path(tree, resolve, &b.module, &p, dep_crates, slot) {
                 if to.target != b.id {
                     let mut e = Edge::new(b.id.clone(), to.target, EdgeKind::Signature);
                     e.cfg = with_import_cfg(&b.cfg, &to.cfg);
@@ -1645,6 +1760,13 @@ struct BodyVisitor<'a> {
     in_unsafe: usize,
     /// 지역 묶음 스택 — 단일 식별자 경로는 아이템보다 지역을 먼저 본다.
     scopes: locals::Scopes,
+    /// 블록 안의 `use`·아이템 — 안쪽 블록이 뒤다. 블록 전체에서 모듈의 같은 이름을 가린다.
+    block_items: Vec<BlockItems>,
+    /// `#[cfg]`가 붙은 `let`이 묶은 이름 → 그 조건. 조건이 꺼진 빌드에서는 바깥의 같은
+    /// 이름이 그대로 쓰이므로 가리지 않고, 그 이름의 간선에 조건의 부정을 싣는다.
+    cond_locals: BTreeMap<String, String>,
+    /// 지금 방문 중인 문장·식에 붙은 `#[cfg]` — 그 안에서 만든 간선이 물려받는다.
+    stmt_cfg: Option<String>,
     edges: Vec<Edge>,
     unresolved: usize,
     fanned: usize,
@@ -1732,17 +1854,159 @@ impl BodyVisitor<'_> {
         };
         if to != self.owner {
             let mut e = Edge::new(self.owner.to_string(), to, kind);
-            e.cfg = with_import_cfg(self.edge_cfg, via);
+            e.cfg = self.edge_condition(via);
             e.unsafe_ = self.in_unsafe > 0;
             self.edges.push(e);
         }
+    }
+
+    /// 간선의 조건 — 소유 아이템의 조건, 지금 문장의 `#[cfg]`, 거쳐 온 임포트의 조건을 합친다.
+    fn edge_condition(&self, via: &Option<String>) -> Option<String> {
+        let own = with_import_cfg(self.edge_cfg, &self.stmt_cfg);
+        with_import_cfg(&own, via)
+    }
+
+    /// `attrs`의 `#[cfg]` 아래에서 `visit`을 돈다 — 그 안의 간선은 조건을 물려받는다.
+    fn under_cfg(&mut self, attrs: &[syn::Attribute], visit: impl FnOnce(&mut Self)) {
+        let saved = self.stmt_cfg.clone();
+        self.stmt_cfg = with_attr_cfg(attrs, &self.stmt_cfg);
+        visit(self);
+        self.stmt_cfg = saved;
+    }
+
+    /// `let`이 묶는 이름을 등록한다. `#[cfg]`가 붙은 `let`은 그 조건이 꺼진 빌드에 없다 —
+    /// 이름을 가리지 않고 조건만 적어 둔다.
+    fn bind_local(&mut self, l: &syn::Local) {
+        match cfg_of(&l.attrs) {
+            Some(condition) => {
+                let mut names = Vec::new();
+                locals::pat_bindings(&l.pat, &mut names);
+                for name in names {
+                    if !self.scopes.is_local(&name) {
+                        self.cond_locals.insert(name, condition.clone());
+                    }
+                }
+            }
+            None => {
+                let mut names = Vec::new();
+                locals::pat_bindings(&l.pat, &mut names);
+                for name in &names {
+                    self.cond_locals.remove(name);
+                }
+                self.scopes.bind(&l.pat);
+            }
+        }
+    }
+
+    /// 블록의 `use`·아이템을 미리 모아 겹으로 쌓는다(뒤에 적힌 것도 블록 전체에서 보인다).
+    fn push_block_items<'s>(&mut self, stmts: impl IntoIterator<Item = &'s syn::Stmt>) {
+        let mut frame = BlockItems::default();
+        for stmt in stmts {
+            if let syn::Stmt::Item(item) = stmt {
+                frame.add(item);
+            }
+        }
+        self.block_items.push(frame);
+    }
+
+    /// 경로의 첫 이름이 블록 안의 아이템·`use`에 묶였으면 그 해석 — 모듈의 같은 이름보다
+    /// 먼저다. `None`이면 블록에 묶이지 않았다. 블록 안 아이템 자체는 정점이 없어 빈 결과다.
+    fn resolve_block_item(&self, segs: &[String], ns: Option<Ns>) -> Option<Vec<Resolved>> {
+        let first = segs.first()?;
+        for frame in self.block_items.iter().rev() {
+            let single = segs.len() == 1;
+            let local_value = frame.values.contains(first);
+            let local_type = frame.types.contains(first);
+            let hit = match (single, ns) {
+                // 경로 앞부분은 타입 이름공간이다.
+                (false, _) => local_type,
+                (true, Some(Ns::Value)) => local_value,
+                (true, Some(Ns::Type)) => local_type,
+                (true, Some(Ns::Macro)) => frame.macros.contains(first),
+                (true, None) => local_value || local_type,
+            };
+            if hit {
+                return Some(Vec::new());
+            }
+            if let Some(import) = frame.uses.get(first) {
+                let mut full = import.path.clone();
+                full.extend(segs[1..].iter().cloned());
+                let mut found = self
+                    .tree
+                    .resolve_all(self.module, &full, self.dep_crates, ns);
+                if let Some(condition) = &import.cfg {
+                    // 조건부 `use` — 조건이 꺼진 빌드에서는 모듈의 이름이 쓰인다.
+                    for r in &mut found {
+                        r.cfg = with_import_cfg(&r.cfg, &Some(condition.clone()));
+                    }
+                    found.extend(self.tree.resolve_all_scoped(
+                        self.module,
+                        segs,
+                        self.dep_crates,
+                        ns,
+                    ));
+                }
+                return Some(found);
+            }
+            for glob in &frame.globs {
+                let mut full = glob.clone();
+                full.extend(segs.iter().cloned());
+                let found = self
+                    .tree
+                    .resolve_all(self.module, &full, self.dep_crates, ns);
+                if !found.is_empty() {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    /// 타입 `owner` 범위의 이름 `name` 메서드 후보와, 그 후보가 확정인가.
+    ///
+    /// `S::m()`은 고유 메서드가 있으면 고유 메서드다 — 같은 이름의 트레이트 구현으로는
+    /// 가지 않는다. 고유 메서드가 없고 트레이트 구현이 하나면 그것이고, 여럿이면 어느
+    /// 트레이트인지 모르니 추정이다. 접두사만 맞으면 모두 확정으로 잇던 때는 부르지 않는
+    /// 트레이트 구현이 살아 있고 그 구현이 부르는 함수와 거짓 순환이 생겼다.
+    fn associated_methods(&self, owner: &str, name: &str) -> (Vec<String>, bool) {
+        let Some(ids) = self.method_index.get(name) else {
+            return (Vec::new(), true);
+        };
+        // 접두사는 대상 타입마다 한 번 — 후보마다 만들면 같은 이름 정의가 수천 개일 때
+        // 할당이 (호출 수 × 정의 수)다.
+        let prefix = owner_prefix(owner);
+        let inherent = format!("{prefix}{name}");
+        if ids.contains(&inherent) {
+            return (vec![inherent], true);
+        }
+        let all: Vec<String> = ids
+            .iter()
+            .filter(|mid| mid.starts_with(&prefix))
+            .cloned()
+            .collect();
+        let firm = all.len() <= 1;
+        (all, firm)
+    }
+
+    /// [`Self::associated_methods`]의 후보로 간선을 단다. 반환: 하나라도 달았는가.
+    fn push_associated_methods(&mut self, owner: &Resolved, name: &str, kind: EdgeKind) -> bool {
+        let (candidates, firm) = self.associated_methods(&owner.target, name);
+        let hit = !candidates.is_empty();
+        for mid in candidates {
+            if firm {
+                self.push(mid, &owner.cfg, kind);
+            } else {
+                self.push_maybe(mid, &owner.cfg, kind);
+            }
+        }
+        hit
     }
 
     /// 추정 간선 — 팬아웃의 "이 중 하나일 수 있다"는 확정이 아니다. `via`는 [`Self::push`]와 같다.
     fn push_maybe(&mut self, to: String, via: &Option<String>, kind: EdgeKind) {
         if to != self.owner {
             let mut e = Edge::maybe(self.owner.to_string(), to, kind);
-            e.cfg = with_import_cfg(self.edge_cfg, via);
+            e.cfg = self.edge_condition(via);
             e.unsafe_ = self.in_unsafe > 0;
             self.edges.push(e);
         }
@@ -1808,8 +2072,30 @@ impl BodyVisitor<'_> {
     fn resolve_at(&mut self, segs: &[String], ns: Option<Ns>) -> Vec<Resolved> {
         let substituted = self.self_ty.and_then(|ty| substitute_self(segs, ty));
         let segs = substituted.as_deref().unwrap_or(segs);
-        self.tree
-            .resolve_all(self.module, segs, self.dep_crates, ns)
+        if let Some(found) = self.resolve_block_item(segs, ns) {
+            return found;
+        }
+        // 크레이트 루트로 넘어가기는 2015 판과, 자리를 모르는 이름(매크로 본문·인자 —
+        // 추정 간선만 낸다)에만 남긴다. 2018 판 이후 `use`가 아닌 경로의 묶이지 않은 첫
+        // 이름은 외부 크레이트나 prelude다 — 하위 모듈의 `drop(x)`가 루트의 `fn drop`으로
+        // 확정 간선을 달면 안 된다.
+        if ns.is_none() || legacy_root_paths(self.tree, self.module) {
+            self.tree
+                .resolve_all(self.module, segs, self.dep_crates, ns)
+        } else {
+            self.tree
+                .resolve_all_scoped(self.module, segs, self.dep_crates, ns)
+        }
+    }
+
+    /// 한 세그먼트 이름이 블록 안의 아이템인가(정점이 없어 간선도 없다).
+    fn block_local_item(&self, name: &str, ns: Option<Ns>) -> bool {
+        self.block_items.iter().rev().any(|frame| match ns {
+            Some(Ns::Value) => frame.values.contains(name),
+            Some(Ns::Type) => frame.types.contains(name),
+            Some(Ns::Macro) => frame.macros.contains(name),
+            None => frame.values.contains(name) || frame.types.contains(name),
+        })
     }
 
     /// 값 자리(표현식 경로·호출 대상·포맷 캡처)의 경로를 해석한다.
@@ -1842,11 +2128,26 @@ impl BodyVisitor<'_> {
             return ValueRes::Local;
         }
         if let [only] = segs {
-            if only == "self" || self.scopes.is_local(only) {
+            if only == "self" || self.scopes.is_local(only) || self.block_local_item(only, ns) {
                 return ValueRes::Local;
             }
         }
-        let found = self.resolve_at(segs, ns);
+        let mut found = self.resolve_at(segs, ns);
+        // `#[cfg]`가 붙은 `let`이 묶은 이름 — 그 조건이 켜진 빌드에서는 지역이고, 꺼진
+        // 빌드에서만 바깥 아이템이다.
+        let conditional = match segs {
+            [only] => self.cond_locals.get(only).cloned(),
+            _ => None,
+        };
+        if let Some(condition) = conditional {
+            if found.is_empty() {
+                return ValueRes::Local;
+            }
+            let off = Some(format!("not ({condition})"));
+            for r in &mut found {
+                r.cfg = with_import_cfg(&r.cfg, &off);
+            }
+        }
         if found.is_empty() {
             return ValueRes::Unresolved;
         }
@@ -1912,17 +2213,7 @@ impl BodyVisitor<'_> {
     /// 연관 함수를 값으로 넘긴 경로(`Type::new`)다. 같은 이름 메서드가 없으면(배리언트·연관 상수)
     /// 아무것도 하지 않는다. 간선은 타입에 닿으려고 거친 임포트의 조건을 싣는다. 반환: 간선을 달았는가.
     fn push_associated(&mut self, owner: &Resolved, name: &str) -> bool {
-        let index = self.method_index;
-        let Some(ids) = index.get(name) else {
-            return false;
-        };
-        let prefix = owner_prefix(&owner.target);
-        let mut hit = false;
-        for mid in ids.iter().filter(|mid| mid.starts_with(&prefix)) {
-            self.push(mid.clone(), &owner.cfg, EdgeKind::References);
-            hit = true;
-        }
-        hit
+        self.push_associated_methods(owner, name, EdgeKind::References)
     }
 
     /// `<T as Tr>::m(..)`·`<T>::m(..)` — self 타입이 적힌 정적 호출이다. `T`가 워크스페이스 타입이면
@@ -1946,11 +2237,7 @@ impl BodyVisitor<'_> {
         if type_relative {
             let mut hit = false;
             for owner in &owners {
-                let prefix = owner_prefix(&owner.target);
-                for mid in ids.iter().filter(|mid| mid.starts_with(&prefix)) {
-                    self.push(mid.clone(), &owner.cfg, EdgeKind::Call);
-                    hit = true;
-                }
+                hit |= self.push_associated_methods(owner, method, EdgeKind::Call);
             }
             self.unresolved += usize::from(!hit);
             return true;
@@ -1997,17 +2284,7 @@ impl BodyVisitor<'_> {
         let resolved = !types.is_empty();
         let mut hit = false;
         for ty in types {
-            if let Some(ids) = self.method_index.get(name) {
-                // 접두사는 대상 타입마다 한 번 — 후보마다 만들면 같은 이름 정의가
-                // 수천 개일 때 할당이 (호출 수 × 정의 수)다.
-                let prefix = owner_prefix(&ty.target);
-                for mid in ids {
-                    if mid.starts_with(&prefix) {
-                        self.push(mid.clone(), &ty.cfg, EdgeKind::Call);
-                        hit = true;
-                    }
-                }
-            }
+            hit |= self.push_associated_methods(&ty, name, EdgeKind::Call);
             self.push_resolved(ty, EdgeKind::References);
         }
         self.type_relative_resolved(resolved, hit, name)
@@ -2065,35 +2342,39 @@ impl BodyVisitor<'_> {
             Body::Expr(e) => return self.visit_expr(e),
             Body::Stmts(stmts) => stmts,
         };
+        self.push_block_items(stmts.iter());
         for stmt in stmts {
             match stmt {
-                syn::Stmt::Expr(e, _) => self.visit_expr(e),
+                syn::Stmt::Expr(e, _) => self.under_cfg(expr_attrs(e), |v| v.visit_expr(e)),
                 syn::Stmt::Local(l) => self.visit_top_local(l),
                 // `println!(..);`·`name! { .. }` 같은 문장 매크로 — 표현식 매크로와 같은 처리다.
-                syn::Stmt::Macro(m) => {
-                    self.visit_macro_call(&m.mac);
-                    syn::visit::visit_stmt_macro(self, m);
-                }
+                syn::Stmt::Macro(m) => self.under_cfg(&m.attrs, |v| {
+                    v.visit_macro_call(&m.mac);
+                    syn::visit::visit_stmt_macro(v, m);
+                }),
                 // 함수 안 아이템(`fn inner`, 지역 `impl`, 지역 `macro_rules!`)은 바깥 함수가 소유한
                 // 것으로 본다 — 그 아이템에는 정점이 없어, 보지 않으면 그 본문에서만 부르는
                 // 함수가 unreachable로 보였다. 규칙은 중첩 블록의 아이템과 같다([`Visit::visit_item`]).
-                syn::Stmt::Item(i) => self.visit_item(i),
+                syn::Stmt::Item(i) => self.under_cfg(attrs_of(i), |v| v.visit_item(i)),
             }
         }
+        self.block_items.pop();
     }
 
     /// 최상위 `let` — else 블록, 초기식, 패턴 순으로 보고 이름을 매개변수 겹에 묶는다. else
     /// 블록은 새 묶음이 보이지 않는 곳이라 묶기 전에 보고, 초기식도 새 묶음을 못 본다
     /// (`let x = x + 1`의 오른쪽은 바깥 x). 속성은 보지 않는다.
     fn visit_top_local(&mut self, l: &syn::Local) {
-        if let Some(init) = &l.init {
-            if let Some((_, diverge)) = &init.diverge {
-                self.visit_expr(diverge);
+        self.under_cfg(&l.attrs, |v| {
+            if let Some(init) = &l.init {
+                if let Some((_, diverge)) = &init.diverge {
+                    v.visit_expr(diverge);
+                }
+                v.visit_expr(&init.expr);
             }
-            self.visit_expr(&init.expr);
-        }
-        syn::visit::visit_pat(self, &l.pat);
-        self.scopes.bind(&l.pat);
+            v.visit_pat(&l.pat);
+        });
+        self.bind_local(l);
     }
 
     /// 매크로 호출 하나 — 크레이트 안 매크로면 call 간선, std/외부면 실측 생략으로 센다.
@@ -2162,6 +2443,173 @@ fn owner_prefix(owner: &str) -> String {
     #[cfg(test)]
     OWNER_PREFIXES.with(|c| c.set(c.get() + 1));
     format!("{owner}::")
+}
+
+/// 블록 하나가 정의한 이름 — `use`와 아이템은 적힌 자리와 무관하게 블록 전체에서 보인다.
+#[derive(Default)]
+struct BlockItems {
+    /// `use`가 묶은 이름 → 임포트.
+    uses: BTreeMap<String, BlockUse>,
+    /// 글롭 `use`의 앞부분 경로.
+    globs: Vec<Vec<String>>,
+    /// 값 이름공간의 지역 아이템(fn·const·static).
+    values: BTreeSet<String>,
+    /// 타입 이름공간의 지역 아이템(struct·enum·union·trait·type·mod).
+    types: BTreeSet<String>,
+    /// 지역 `macro_rules!`.
+    macros: BTreeSet<String>,
+}
+
+/// 블록 안 `use` 하나가 묶은 이름.
+struct BlockUse {
+    path: Vec<String>,
+    /// `use`에 붙은 `#[cfg]`.
+    cfg: Option<String>,
+}
+
+impl BlockItems {
+    fn add(&mut self, item: &syn::Item) {
+        match item {
+            syn::Item::Use(u) => {
+                let cfg = cfg_of(&u.attrs);
+                self.add_use(&u.tree, &mut Vec::new(), &cfg);
+            }
+            syn::Item::Fn(f) => {
+                self.values.insert(f.sig.ident.to_string());
+            }
+            syn::Item::Const(c) => {
+                self.values.insert(c.ident.to_string());
+            }
+            syn::Item::Static(s) => {
+                self.values.insert(s.ident.to_string());
+            }
+            syn::Item::Struct(s) => {
+                self.types.insert(s.ident.to_string());
+                // 튜플·유닛 구조체는 값 이름공간에도 생성자를 둔다.
+                if !matches!(s.fields, syn::Fields::Named(_)) {
+                    self.values.insert(s.ident.to_string());
+                }
+            }
+            syn::Item::Enum(e) => {
+                self.types.insert(e.ident.to_string());
+            }
+            syn::Item::Union(u) => {
+                self.types.insert(u.ident.to_string());
+            }
+            syn::Item::Trait(t) => {
+                self.types.insert(t.ident.to_string());
+            }
+            syn::Item::Type(t) => {
+                self.types.insert(t.ident.to_string());
+            }
+            syn::Item::Mod(m) => {
+                self.types.insert(m.ident.to_string());
+            }
+            syn::Item::Macro(m) => {
+                if let Some(name) = &m.ident {
+                    self.macros.insert(name.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn add_use(&mut self, tree: &syn::UseTree, prefix: &mut Vec<String>, cfg: &Option<String>) {
+        match tree {
+            syn::UseTree::Path(p) => {
+                prefix.push(p.ident.to_string());
+                self.add_use(&p.tree, prefix, cfg);
+                prefix.pop();
+            }
+            syn::UseTree::Name(n) => {
+                let name = n.ident.to_string();
+                let mut path = prefix.clone();
+                // `use a::b::{self}`는 `b`를 묶는다.
+                let bound = if name == "self" {
+                    match prefix.last() {
+                        Some(last) => last.clone(),
+                        None => return,
+                    }
+                } else {
+                    path.push(name.clone());
+                    name
+                };
+                self.uses.insert(
+                    bound,
+                    BlockUse {
+                        path,
+                        cfg: cfg.clone(),
+                    },
+                );
+            }
+            syn::UseTree::Rename(r) => {
+                if r.rename == "_" {
+                    return;
+                }
+                let mut path = prefix.clone();
+                if r.ident != "self" {
+                    path.push(r.ident.to_string());
+                }
+                self.uses.insert(
+                    r.rename.to_string(),
+                    BlockUse {
+                        path,
+                        cfg: cfg.clone(),
+                    },
+                );
+            }
+            syn::UseTree::Glob(_) => self.globs.push(prefix.clone()),
+            syn::UseTree::Group(g) => {
+                for t in &g.items {
+                    self.add_use(t, prefix, cfg);
+                }
+            }
+        }
+    }
+}
+
+/// 식에 붙은 속성 — 문장 자리의 `#[cfg(..)] f();`·`#[cfg(..)] { .. }`를 읽는다.
+fn expr_attrs(e: &syn::Expr) -> &[syn::Attribute] {
+    match e {
+        syn::Expr::Array(x) => &x.attrs,
+        syn::Expr::Assign(x) => &x.attrs,
+        syn::Expr::Async(x) => &x.attrs,
+        syn::Expr::Await(x) => &x.attrs,
+        syn::Expr::Binary(x) => &x.attrs,
+        syn::Expr::Block(x) => &x.attrs,
+        syn::Expr::Break(x) => &x.attrs,
+        syn::Expr::Call(x) => &x.attrs,
+        syn::Expr::Cast(x) => &x.attrs,
+        syn::Expr::Closure(x) => &x.attrs,
+        syn::Expr::Const(x) => &x.attrs,
+        syn::Expr::Continue(x) => &x.attrs,
+        syn::Expr::Field(x) => &x.attrs,
+        syn::Expr::ForLoop(x) => &x.attrs,
+        syn::Expr::Group(x) => &x.attrs,
+        syn::Expr::If(x) => &x.attrs,
+        syn::Expr::Index(x) => &x.attrs,
+        syn::Expr::Let(x) => &x.attrs,
+        syn::Expr::Lit(x) => &x.attrs,
+        syn::Expr::Loop(x) => &x.attrs,
+        syn::Expr::Macro(x) => &x.attrs,
+        syn::Expr::Match(x) => &x.attrs,
+        syn::Expr::MethodCall(x) => &x.attrs,
+        syn::Expr::Paren(x) => &x.attrs,
+        syn::Expr::Path(x) => &x.attrs,
+        syn::Expr::Range(x) => &x.attrs,
+        syn::Expr::Reference(x) => &x.attrs,
+        syn::Expr::Repeat(x) => &x.attrs,
+        syn::Expr::Return(x) => &x.attrs,
+        syn::Expr::Struct(x) => &x.attrs,
+        syn::Expr::Try(x) => &x.attrs,
+        syn::Expr::TryBlock(x) => &x.attrs,
+        syn::Expr::Tuple(x) => &x.attrs,
+        syn::Expr::Unary(x) => &x.attrs,
+        syn::Expr::Unsafe(x) => &x.attrs,
+        syn::Expr::While(x) => &x.attrs,
+        syn::Expr::Yield(x) => &x.attrs,
+        _ => &[],
+    }
 }
 
 /// 값 자리 경로의 해석 결과다.
@@ -2244,18 +2692,19 @@ impl Visit<'_> for BodyVisitor<'_> {
         if let Some(self_ty) = self.self_ty {
             if matches!(&*e.receiver, syn::Expr::Path(p) if p.path.is_ident("self")) {
                 let owners = self.resolve_in(self_ty, Ns::Type);
-                if !owners.is_empty() {
-                    if let Some(ids) = self.method_index.get(&name) {
-                        for sid in &owners {
-                            let prefix = owner_prefix(&sid.target);
-                            for mid in ids {
-                                if mid.starts_with(&prefix) {
-                                    self.push_maybe(mid.clone(), &sid.cfg, EdgeKind::Call);
-                                }
+                if let Some(ids) = self.method_index.get(&name) {
+                    for sid in &owners {
+                        let prefix = owner_prefix(&sid.target);
+                        for mid in ids {
+                            if mid.starts_with(&prefix) {
+                                self.push_maybe(mid.clone(), &sid.cfg, EdgeKind::Call);
+                                // 타입을 찾은 것과 후보를 이은 것은 다르다 — 그 타입 아래
+                                // 같은 이름 메서드가 없으면(트레이트 기본 메서드, `Deref`
+                                // 대상의 메서드) 이름 팬아웃으로 보존한다.
+                                scoped = true;
                             }
                         }
                     }
-                    scoped = true;
                 }
             }
         }
@@ -2309,28 +2758,51 @@ impl Visit<'_> for BodyVisitor<'_> {
 
     fn visit_block(&mut self, b: &syn::Block) {
         self.scopes.push();
+        self.push_block_items(b.stmts.iter());
+        let saved_cond = self.cond_locals.clone();
         for stmt in &b.stmts {
             match stmt {
                 syn::Stmt::Local(l) => {
-                    if let Some(init) = &l.init {
-                        self.visit_expr(&init.expr);
-                        if let Some((_, diverge)) = &init.diverge {
-                            self.visit_expr(diverge);
+                    self.under_cfg(&l.attrs, |v| {
+                        if let Some(init) = &l.init {
+                            v.visit_expr(&init.expr);
+                            if let Some((_, diverge)) = &init.diverge {
+                                v.visit_expr(diverge);
+                            }
                         }
-                    }
-                    syn::visit::visit_pat(self, &l.pat);
-                    self.scopes.bind(&l.pat);
+                        v.visit_pat(&l.pat);
+                    });
+                    self.bind_local(l);
                 }
-                other => self.visit_stmt(other),
+                syn::Stmt::Expr(e, _) => self.under_cfg(expr_attrs(e), |v| v.visit_expr(e)),
+                syn::Stmt::Macro(m) => self.under_cfg(&m.attrs, |v| v.visit_stmt_macro(m)),
+                syn::Stmt::Item(i) => self.under_cfg(attrs_of(i), |v| v.visit_item(i)),
             }
         }
+        self.cond_locals = saved_cond;
+        self.block_items.pop();
         self.scopes.pop();
+    }
+
+    fn visit_pat_ident(&mut self, p: &syn::PatIdent) {
+        // `match x { MAX => .. }`·`if let LIMIT = x` — 표시(`ref`·`mut`·`@`) 없는 대문자
+        // 식별자 패턴은 상수·유닛 구조체·유닛 배리언트와의 비교다([`locals::pat_bindings`]와
+        // 같은 명명 관례). 묶음으로만 보면 그렇게만 쓰는 상수가 unreachable이었다.
+        let name = p.ident.to_string();
+        let marked = p.by_ref.is_some() || p.mutability.is_some() || p.subpat.is_some();
+        if !marked && name.chars().next().is_some_and(char::is_uppercase) {
+            if let ValueRes::Item(ids) = self.resolve_value(&[name]) {
+                self.push_all(ids, EdgeKind::References);
+            }
+        }
+        syn::visit::visit_pat_ident(self, p);
     }
 
     fn visit_item(&mut self, i: &syn::Item) {
         // 블록 안 아이템은 바깥 지역을 캡처하지 않는다. 블록 안 fn은 자기
         // 매개변수를 첫 겹으로 가진다.
         let saved = self.scopes.take();
+        let saved_cond = std::mem::take(&mut self.cond_locals);
         let saved_types = self.type_params.clone();
         // 안쪽 아이템은 바깥 impl의 `Self`를 쓸 수 없다(rustc E0401) — 안쪽 `impl`의 `Self`는
         // 그 impl의 타입이라, 바깥 self 타입으로 바꾸면 거짓 간선이 된다. 안쪽에서는 바꾸지 않는다.
@@ -2367,6 +2839,7 @@ impl Visit<'_> for BodyVisitor<'_> {
         }
         syn::visit::visit_item(self, i);
         self.scopes.restore(saved);
+        self.cond_locals = saved_cond;
         self.type_params = saved_types;
         self.self_ty = saved_self;
     }
@@ -2401,14 +2874,16 @@ impl Visit<'_> for BodyVisitor<'_> {
     fn visit_expr_match(&mut self, e: &syn::ExprMatch) {
         self.visit_expr(&e.expr);
         for arm in &e.arms {
-            self.scopes.push();
-            syn::visit::visit_pat(self, &arm.pat);
-            self.scopes.bind(&arm.pat);
-            if let Some((_, guard)) = &arm.guard {
-                self.visit_expr(guard);
-            }
-            self.visit_expr(&arm.body);
-            self.scopes.pop();
+            self.under_cfg(&arm.attrs, |v| {
+                v.scopes.push();
+                v.visit_pat(&arm.pat);
+                v.scopes.bind(&arm.pat);
+                if let Some((_, guard)) = &arm.guard {
+                    v.visit_expr(guard);
+                }
+                v.visit_expr(&arm.body);
+                v.scopes.pop();
+            });
         }
     }
 
