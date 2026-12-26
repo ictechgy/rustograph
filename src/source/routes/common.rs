@@ -4,6 +4,7 @@
 //! 조립(템플릿 렌더링·usr·위치·스코프 검증)은 상위 모듈이 한 곳에서 한다 — 두
 //! 프레임워크가 계약 규칙을 따로 구현하면 갈라진다.
 
+use super::scope::{Looked, Scopes, Slot};
 use super::template::{render, Seg};
 use crate::source::schema::{utf8_column, BridgeLocation};
 use crate::source::Parts;
@@ -157,8 +158,20 @@ pub(super) struct Ctx<'a> {
     pub root: PathBuf,
     sources: RefCell<BTreeMap<PathBuf, Option<String>>>,
     owners: BTreeMap<PathBuf, Vec<(std::ops::Range<usize>, String)>>,
-    consts: BTreeMap<String, String>,
+    consts: BTreeMap<String, ConstDef>,
 }
+
+/// 모듈 수준 `const` 하나의 테스트가 아닌 선언들 — `#[cfg]`로 갈린 동명 선언이 모두 남는다.
+///
+/// 마지막 선언만 남기면 `#[cfg(unix)]`·`#[cfg(windows)]`로 갈린 값 중 하나를 확정해
+/// 다른 타깃에서 틀린 사실이 된다. 선언이 여럿이면 값이 모두 같을 때만 확정한다.
+struct ConstDef {
+    module: String,
+    exprs: Vec<&'static syn::Expr>,
+}
+
+/// 크레이트의 모듈 수준 함수 — ID마다 `#[cfg]`로 갈린 동명 정의를 전부 담는다.
+pub(super) type CrateFns = BTreeMap<String, Vec<FnSite>>;
 
 impl<'a> Ctx<'a> {
     /// 수확 산출물로 문맥을 만든다. 정점 범위는 그래프에 실제로 있는 ID만 담는다.
@@ -181,7 +194,7 @@ impl<'a> Ctx<'a> {
             owners,
             consts: BTreeMap::new(),
         };
-        ctx.consts = collect_str_consts(parts);
+        ctx.consts = collect_consts(parts);
         ctx
     }
 
@@ -207,7 +220,7 @@ impl<'a> Ctx<'a> {
                 .modules
                 .get(&m)
                 .and_then(|x| x.cfg.as_deref());
-            if cfg.is_some_and(cfg_mentions_test) {
+            if cfg.is_some_and(cfg_is_test_only) {
                 return true;
             }
             cur = crate::modtree::parent_of(&m);
@@ -216,8 +229,9 @@ impl<'a> Ctx<'a> {
     }
 
     /// 크레이트의 테스트가 아닌 모듈 수준 함수 — ID는 수확과 같은 `모듈::이름`이다.
-    pub fn crate_fns(&self, krate: &str) -> BTreeMap<String, FnSite> {
-        let mut out = BTreeMap::new();
+    /// `#[cfg]`로 갈린 동명 함수는 전부 남긴다 — 하나만 고르면 다른 조건의 등록을 잃는다.
+    pub fn crate_fns(&self, krate: &str) -> CrateFns {
+        let mut out = CrateFns::new();
         for module in self.crate_modules(krate) {
             for (file, items) in self.parts.module_items(&module) {
                 for item in items {
@@ -226,35 +240,78 @@ impl<'a> Ctx<'a> {
                         continue;
                     }
                     let id = format!("{module}::{}", f.sig.ident);
-                    out.insert(
-                        id.clone(),
-                        FnSite {
-                            id,
-                            module: module.clone(),
-                            file: file.clone(),
-                            item: f,
-                        },
-                    );
+                    out.entry(id.clone()).or_default().push(FnSite {
+                        id,
+                        module: module.clone(),
+                        file: file.clone(),
+                        item: f,
+                    });
                 }
             }
         }
         out
     }
 
+    /// 식 자리의 경로를 모듈 기준으로 해석한 후보들 — 크레이트 루트로 넘어가지 않는다.
+    ///
+    /// 식·타입 자리의 경로는 어느 에디션에서도 현재 모듈 기준이다. 루트로 넘어가면
+    /// 모듈에 없는 이름이 루트의 동명 항목으로 바뀌어 틀린 핸들러·상수가 확정된다.
+    /// 테스트에서만 성립하는 임포트는 뺀다. 이름공간이 다른 동명 항목(크레이트 이름과
+    /// 같은 함수 등)이 함께 나올 수 있으니 호출 측이 원하는 종류로 거른다.
+    fn resolve_candidates(&self, module: &str, segs: &[String]) -> Vec<String> {
+        let dep = crate::modtree::DepCrates::new();
+        let mut targets: Vec<String> = self
+            .parts
+            .tree
+            .resolve_all_scoped(module, segs, &dep, None)
+            .into_iter()
+            .filter(|r| !r.cfg.as_deref().is_some_and(cfg_is_test_only))
+            .map(|r| r.target)
+            .collect();
+        targets.sort();
+        targets.dedup();
+        targets
+    }
+
+    /// 후보 중 `keep`을 만족하는 것이 정확히 하나면 그것 — `#[cfg]` 대안이 서로 다른
+    /// 대상을 가리키면 하나를 고르지 않는다(None).
+    fn resolve_unique(
+        &self,
+        module: &str,
+        segs: &[String],
+        keep: impl Fn(&str) -> bool,
+    ) -> Option<String> {
+        let mut hits = self
+            .resolve_candidates(module, segs)
+            .into_iter()
+            .filter(|t| keep(t));
+        match (hits.next(), hits.next()) {
+            (Some(one), None) => Some(one),
+            _ => None,
+        }
+    }
+
+    /// 모듈 기준으로 경로가 가리키는 모듈 수준 항목의 `모듈::이름` — 정점 집합은 보지
+    /// 않는다. `#[cfg]`로 갈린 동명 함수는 정점 ID가 정의마다 따로라 이 이름으로
+    /// [`Ctx::crate_fns`]의 표를 찾는다.
+    pub fn resolve_item(&self, module: &str, segs: &[String]) -> Option<String> {
+        self.resolve_unique(module, segs, |t| !self.parts.tree.modules.contains_key(t))
+    }
+
     /// 모듈 기준으로 경로를 해석해 그래프 정점 ID를 돌려준다. 연관 함수
     /// (`Type::f`, 트레이트 impl의 `Type::<Trait>::f`)도 정점 집합에서 찾는다.
     pub fn resolve_vertex(&self, module: &str, segs: &[String]) -> Option<String> {
-        let dep = crate::modtree::DepCrates::new();
-        if let Some(id) = self.parts.tree.resolve(module, segs, &dep) {
-            if self.ids.contains(id.as_str()) {
-                return Some(id);
-            }
+        // 값 자리의 경로는 모듈이 아니다 — 크레이트와 이름이 같은 함수(`app::app`)를
+        // 크레이트 루트 모듈과 헷갈리지 않는다.
+        let is_item = |t: &str| self.ids.contains(t) && !self.parts.tree.modules.contains_key(t);
+        if let Some(id) = self.resolve_unique(module, segs, is_item) {
+            return Some(id);
         }
         let (name, head) = segs.split_last()?;
         if head.is_empty() {
             return None;
         }
-        let ty = self.parts.tree.resolve(module, head, &dep)?;
+        let ty = self.resolve_unique(module, head, |_| true)?;
         let inherent = format!("{ty}::{name}");
         if self.ids.contains(inherent.as_str()) {
             return Some(inherent);
@@ -278,11 +335,27 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    /// 경로가 가리키는 `&str` 상수의 리터럴 값이다.
+    /// 경로가 가리키는 `&str` 상수의 리터럴 값이다. `#[cfg]`로 갈린 선언의 값이 서로
+    /// 다르거나 하나라도 리터럴이 아니면 None이다 — 한쪽만 확정하면 다른 조건에서 틀린다.
     pub fn const_str(&self, module: &str, segs: &[String]) -> Option<String> {
-        let dep = crate::modtree::DepCrates::new();
-        let id = self.parts.tree.resolve(module, segs, &dep)?;
-        self.consts.get(&id).cloned()
+        let id = self.resolve_unique(module, segs, |t| self.consts.contains_key(t))?;
+        let def = self.consts.get(&id)?;
+        let mut values = def.exprs.iter().map(|e| str_lit(e).map(|(v, _)| v));
+        let first = values.next()??;
+        values
+            .all(|v| v.as_deref() == Some(first.as_str()))
+            .then_some(first)
+    }
+
+    /// 경로가 가리키는 상수의 초기식과 그 상수가 선언된 모듈 — 선언이 정확히 하나일 때만.
+    /// 메서드 필터 상수(`const READ: MethodFilter = MethodFilter::GET;`)를 따라갈 때 쓴다.
+    pub fn const_expr(&self, module: &str, segs: &[String]) -> Option<(&'static syn::Expr, &str)> {
+        let id = self.resolve_unique(module, segs, |t| self.consts.contains_key(t))?;
+        let def = self.consts.get(&id)?;
+        match def.exprs.as_slice() {
+            [one] => Some((*one, def.module.as_str())),
+            _ => None,
+        }
     }
 
     /// 바이트 오프셋을 감싸는 가장 안쪽 정점 — 클로저 핸들러의 usr 근사다.
@@ -344,34 +417,41 @@ impl<'a> Ctx<'a> {
     }
 }
 
-/// cfg 토큰이 `test`를 조건으로 쓰는가(`test`, `all(test, ..)` 등).
-fn cfg_mentions_test(cfg: &str) -> bool {
-    cfg.split(|c: char| !c.is_alphanumeric() && c != '_')
-        .any(|w| w == "test")
+/// `test` 없이는 성립할 수 없는 cfg 조건인가 — `test`·`all(test, unix)`는 그렇고
+/// `not(test)`·`any(test, unix)`는 아니다.
+///
+/// 토큰에 `test`라는 단어가 있는지만 보면 `#[cfg(not(test))]` 운영 코드를 버리고
+/// 문서의 `sourceSets.tests: "excluded"`가 거짓이 된다. 그래프의 `--exclude-tests`와
+/// 같은 판정([`crate::cfgeval::Facts::test_off`])을 쓴다.
+pub(super) fn cfg_is_test_only(cfg: &str) -> bool {
+    crate::cfgeval::eval(cfg, &crate::cfgeval::Facts::test_off()) == Some(false)
 }
 
-/// 테스트 항목(`#[test]`·`#[tokio::test]`·`#[actix_web::test]`·`#[cfg(test)]`)인가.
+/// 테스트 항목(`#[test]`·`#[tokio::test]`·`#[actix_web::test]`·테스트 전용 `#[cfg]`)인가.
 pub(super) fn is_test_item(attrs: &[syn::Attribute]) -> bool {
     if crate::harvest::is_test_entry(attrs) {
         return true;
     }
-    attrs.iter().any(|a| {
-        a.path().is_ident("cfg")
-            && matches!(&a.meta, syn::Meta::List(l) if cfg_mentions_test(&l.tokens.to_string()))
-    })
+    crate::modtree::cfg_of(attrs).is_some_and(|c| cfg_is_test_only(&c))
 }
 
-/// 워크스페이스의 `const X: &str = "..";` 값 — 라우트 경로 상수 해석용.
-fn collect_str_consts(parts: &Parts) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
+/// 워크스페이스의 테스트가 아닌 모듈 수준 `const` 선언 — 라우트 경로·메서드 필터 상수 해석용.
+fn collect_consts(parts: &Parts) -> BTreeMap<String, ConstDef> {
+    let mut out: BTreeMap<String, ConstDef> = BTreeMap::new();
     for module in parts.tree.modules.keys() {
         for (_, items) in parts.module_items(module) {
             for item in items {
-                if let syn::Item::Const(c) = item {
-                    if let Some((value, _)) = str_lit(&c.expr) {
-                        out.insert(format!("{module}::{}", c.ident), value);
-                    }
+                let syn::Item::Const(c) = item else { continue };
+                if is_test_item(&c.attrs) {
+                    continue;
                 }
+                out.entry(format!("{module}::{}", c.ident))
+                    .or_insert_with(|| ConstDef {
+                        module: module.clone(),
+                        exprs: Vec::new(),
+                    })
+                    .exprs
+                    .push(&c.expr);
             }
         }
     }
@@ -407,8 +487,18 @@ impl PathArg {
     }
 }
 
-/// 경로 식을 읽는다 — 리터럴, 크레이트의 `&str` 상수 경로, 그 밖은 dynamic.
-pub(super) fn path_arg(ctx: &Ctx, module: &str, file: &Path, expr: &syn::Expr) -> PathArg {
+/// 경로 식을 읽는다 — 리터럴, 지역·크레이트의 `&str` 상수 경로, 그 밖은 dynamic.
+///
+/// 이름은 호출 지점의 어휘 스코프에서 먼저 찾는다. 함수 안의 `const P`·`let p`·매개변수가
+/// 모듈의 동명 상수를 가리는데 모듈 표만 보면 가려진 값이 `dynamic: false`로 확정된다.
+/// 가려졌는데 값을 모르면 dynamic이다.
+pub(super) fn path_arg<V: Clone>(
+    ctx: &Ctx,
+    scopes: &Scopes<V>,
+    module: &str,
+    file: &Path,
+    expr: &syn::Expr,
+) -> PathArg {
     if let Some((value, span)) = str_lit(expr) {
         return PathArg::Lit(
             value,
@@ -428,7 +518,14 @@ pub(super) fn path_arg(ctx: &Ctx, module: &str, file: &Path, expr: &syn::Expr) -
     };
     if let syn::Expr::Path(p) = inner {
         let segs = crate::harvest::path_segments(&p.path);
-        if let Some(value) = ctx.const_str(module, &segs) {
+        let value = match scopes.lookup(&segs) {
+            Looked::Slot(Slot::Str(v)) => Some(v.clone()),
+            Looked::Slot(Slot::Alias(target)) => ctx.const_str(module, target),
+            Looked::Slot(_) | Looked::Shadowed => None,
+            Looked::Use(full) => ctx.const_str(module, &full),
+            Looked::Free => ctx.const_str(module, &segs),
+        };
+        if let Some(value) = value {
             return PathArg::Lit(value, loc);
         }
     }
@@ -439,11 +536,18 @@ pub(super) fn path_arg(ctx: &Ctx, module: &str, file: &Path, expr: &syn::Expr) -
 ///
 /// 모듈 트리의 import 표는 워크스페이스 안만 해석하므로 외부 크레이트(axum·
 /// actix_web) 경로는 모듈의 `use` 선언을 직접 읽는다. 글롭은 접두사로 남긴다.
-#[derive(Default, Debug)]
+/// 테스트 전용 `use`는 읽지 않고, `#[cfg]`로 갈린 같은 이름이 서로 다른 경로를
+/// 가리키면 그 이름은 어느 쪽으로도 펼치지 않는다(None) — 마지막 선언을 고르면
+/// 다른 조건의 API를 확정한다.
+#[derive(Clone, Default, Debug)]
 pub(super) struct Imports {
-    names: BTreeMap<String, Vec<String>>,
+    names: BTreeMap<String, Option<Vec<String>>>,
     globs: Vec<Vec<String>>,
 }
+
+/// 서로 다른 경로로 갈린 이름을 펼친 자리에 두는 세그먼트 — 식별자가 될 수 없어
+/// 어떤 API·정점과도 맞지 않는다.
+const AMBIGUOUS_IMPORT: &str = "<ambiguous import>";
 
 impl Imports {
     /// 모듈 아이템(여러 파일일 수 있다)의 `use` 선언을 모은다.
@@ -452,11 +556,28 @@ impl Imports {
         for (_, items) in groups {
             for item in *items {
                 if let syn::Item::Use(u) = item {
-                    out.collect(&u.tree, &mut Vec::new());
+                    out.add(u);
                 }
             }
         }
         out
+    }
+
+    /// `use` 선언 하나를 더한다 — 테스트 전용이면 건너뛴다.
+    pub fn add(&mut self, u: &syn::ItemUse) {
+        if !is_test_item(&u.attrs) {
+            self.collect(&u.tree, &mut Vec::new());
+        }
+    }
+
+    fn bind(&mut self, local: String, full: Vec<String>) {
+        match self.names.get_mut(&local) {
+            Some(Some(prev)) if *prev == full => {}
+            Some(slot) => *slot = None,
+            None => {
+                self.names.insert(local, Some(full));
+            }
+        }
     }
 
     fn collect(&mut self, tree: &syn::UseTree, prefix: &mut Vec<String>) {
@@ -477,14 +598,17 @@ impl Imports {
                 } else {
                     name
                 };
-                self.names.insert(local, full);
+                self.bind(local, full);
             }
             syn::UseTree::Rename(r) => {
                 let mut full = prefix.clone();
                 if r.ident != "self" {
                     full.push(r.ident.to_string());
                 }
-                self.names.insert(r.rename.to_string(), full);
+                // `use T as _;`는 이름을 묶지 않는다.
+                if r.rename != "_" {
+                    self.bind(r.rename.to_string(), full);
+                }
             }
             syn::UseTree::Glob(_) => self.globs.push(prefix.clone()),
             syn::UseTree::Group(g) => {
@@ -495,13 +619,21 @@ impl Imports {
         }
     }
 
+    /// 이름이 이 표에 묶였는가 — 바깥 Some은 묶임, 안쪽 None은 갈린 이름이다.
+    pub fn binding(&self, name: &str) -> Option<Option<&[String]>> {
+        self.names.get(name).map(|b| b.as_deref())
+    }
+
     /// 경로의 첫 세그먼트를 `use` 원래 경로로 펼친다. `::a::b` 선행 콜론은 없다고 본다.
     pub fn expand(&self, segs: &[String]) -> Vec<String> {
         let Some((first, rest)) = segs.split_first() else {
             return Vec::new();
         };
         match self.names.get(first) {
-            Some(full) => full.iter().chain(rest.iter()).cloned().collect(),
+            Some(Some(full)) => full.iter().chain(rest.iter()).cloned().collect(),
+            Some(None) => std::iter::once(AMBIGUOUS_IMPORT.to_string())
+                .chain(rest.iter().cloned())
+                .collect(),
             None => segs.to_vec(),
         }
     }
@@ -514,16 +646,20 @@ impl Imports {
     }
 }
 
+/// 펼친 경로가 `tail`로 끝나는가.
+fn ends_with(full: &[String], tail: &[&str]) -> bool {
+    full.len() >= tail.len()
+        && full[full.len() - tail.len()..]
+            .iter()
+            .zip(tail)
+            .all(|(a, b)| a == b)
+}
+
 /// 크레이트 루트 모듈 이름 `krate`의 외부 API 경로인가 — 펼친 경로가 그 크레이트로
 /// 시작하고 `tail`로 끝나거나, 한 세그먼트 이름이 그 크레이트 글롭에서 왔다.
 pub(super) fn is_api(imports: &Imports, segs: &[String], krate: &str, tail: &[&str]) -> bool {
     let full = imports.expand(segs);
-    let ends = full.len() >= tail.len()
-        && full[full.len() - tail.len()..]
-            .iter()
-            .zip(tail)
-            .all(|(a, b)| a == b);
-    if !ends {
+    if !ends_with(&full, tail) {
         return false;
     }
     if full.first().is_some_and(|f| f == krate) {
@@ -531,6 +667,32 @@ pub(super) fn is_api(imports: &Imports, segs: &[String], krate: &str, tail: &[&s
     }
     // 글롭으로 들여온 이름(`use axum::routing::*;` 뒤 `get`)은 펼쳐지지 않는다.
     full.len() == tail.len() && imports.globbed_from(krate)
+}
+
+/// [`is_api`]와 같되 호출 지점의 어휘 스코프를 먼저 본다 — 지역 변수·매개변수·지역
+/// 항목이 가린 이름은 API가 아니고, 블록 안의 `use`는 모듈의 `use`보다 먼저다.
+pub(super) fn is_api_in<V: Clone>(
+    scopes: &Scopes<V>,
+    imports: &Imports,
+    segs: &[String],
+    krate: &str,
+    tail: &[&str],
+) -> bool {
+    match scopes.lookup(segs) {
+        Looked::Slot(_) | Looked::Shadowed => false,
+        // 지역 `use`가 모듈의 별칭(`use axum::routing as r;`)에서 시작할 수 있다.
+        Looked::Use(full) => {
+            let full = imports.expand(&full);
+            ends_with(&full, tail) && full.first().is_some_and(|f| f == krate)
+        }
+        Looked::Free => {
+            is_api(imports, segs, krate, tail)
+                || (segs.len() == tail.len()
+                    && ends_with(segs, tail)
+                    && imports.binding(&segs[0]).is_none()
+                    && scopes.globbed_from(krate))
+        }
+    }
 }
 
 /// 템플릿을 스코프 원소로 쓸 수 있게 렌더링한다(접두사는 끝 `/`를 뗀다).
@@ -582,15 +744,34 @@ impl HandlerRef {
 }
 
 /// 핸들러 식 — 경로, `h.layer(..)`·`h.with_state(..)`의 수신자, 클로저.
-pub(super) fn handler_ref(module: &str, file: &Path, e: &syn::Expr) -> HandlerRef {
+///
+/// 경로의 첫 이름은 호출 지점의 어휘 스코프에서 먼저 찾는다. `let h = actual;`은
+/// 별칭으로 따라가고, 값을 모르는 지역 이름(매개변수·클로저 인자·지역 fn)은
+/// Unknown이다 — 모듈의 동명 함수로 바꾸면 틀린 정점에 SQL·호출이 이어진다.
+pub(super) fn handler_ref<V: Clone>(
+    scopes: &Scopes<V>,
+    module: &str,
+    file: &Path,
+    e: &syn::Expr,
+) -> HandlerRef {
     match e {
-        syn::Expr::Path(p) => HandlerRef::Path {
-            module: module.to_string(),
-            segs: crate::harvest::path_segments(&p.path),
-        },
-        syn::Expr::MethodCall(m) => handler_ref(module, file, &m.receiver),
-        syn::Expr::Paren(p) => handler_ref(module, file, &p.expr),
-        syn::Expr::Reference(r) => handler_ref(module, file, &r.expr),
+        syn::Expr::Path(p) => {
+            let segs = crate::harvest::path_segments(&p.path);
+            let segs = match scopes.lookup(&segs) {
+                Looked::Slot(Slot::Alias(target)) => target.clone(),
+                Looked::Slot(_) | Looked::Shadowed => return HandlerRef::Unknown,
+                Looked::Use(full) => full,
+                Looked::Free => segs,
+            };
+            HandlerRef::Path {
+                module: module.to_string(),
+                segs,
+            }
+        }
+        syn::Expr::MethodCall(m) => handler_ref(scopes, module, file, &m.receiver),
+        syn::Expr::Paren(p) => handler_ref(scopes, module, file, &p.expr),
+        syn::Expr::Group(g) => handler_ref(scopes, module, file, &g.expr),
+        syn::Expr::Reference(r) => handler_ref(scopes, module, file, &r.expr),
         syn::Expr::Closure(c) => HandlerRef::Closure(Loc {
             file: file.to_path_buf(),
             span: c.span(),
