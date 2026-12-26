@@ -306,7 +306,16 @@ impl<'a> QueryIndex<'a> {
     ) -> Result<DeadReport, String> {
         // 레벨이 모자라면 도달 인접을 만들기 전에 거절한다.
         self.doc.require_level(crate::graph::Level::Symbol)?;
-        Ok(dead_with(self.doc, self.reach_index(), roots, opts))
+        let mut report = dead_with(self.doc, self.reach_index(), roots, opts);
+        // 문서 단위 limitation(매크로 생략, 미해석 경로, cfg 미평가, 중복 ID)도 이 판정의 근거 강도다 —
+        // 텍스트 출력에만 싣으면 JSON·MCP만 읽는 소비자가 거짓 unreachable을 완전한 답으로 받는다.
+        // 판정 자신의 문장을 먼저 두고, 이미 옮겨 온 문장(폭 상한·포커스)은 다시 싣지 않는다.
+        for limitation in self.limitations() {
+            if !report.limitations.contains(&limitation) {
+                report.limitations.push(limitation);
+            }
+        }
+        Ok(report)
     }
 
     /// 정점 ID 집합 — 같은 ID의 cfg 변형은 하나다.
@@ -1769,31 +1778,32 @@ mod tests {
     }
 
     /// `--focus`가 보존 루트·들어오는 간선을 지운 문서에서는 dead 판정 자체가 부분이다 — 보고서가 그
-    /// limitation을 싣는다(호출자가 루트를 바꿔 묻는 MCP 경로도 같다). 문서의 다른 limitation은
-    /// 지금처럼 보고서에 옮기지 않는다.
+    /// limitation을 싣는다(호출자가 루트를 바꿔 묻는 MCP 경로도 같다). 문서의 다른 limitation도 판정의 근거
+    /// 강도라 그 뒤에 싣는다 — 텍스트 출력에만 있으면 JSON·MCP 소비자가 못 본다.
     #[test]
-    fn dead_carries_the_focus_boundary_limitation_only() {
+    fn dead_carries_the_focus_boundary_limitation_first() {
         let mut d = doc();
         d.limitations.push("harvest note".into());
-        assert!(dead(&d).unwrap().limitations.is_empty());
+        assert_eq!(dead(&d).unwrap().limitations, ["harvest note"]);
         let focused = d.focus(&["c::b".to_string()]);
         let note: Vec<String> = focused.focus_limitations().cloned().collect();
         assert_eq!(note.len(), 1);
         assert!(note[0].starts_with("--focus dropped 1 retention roots and 2 dependency edges "));
+        let expected = [note[0].clone(), "harvest note".to_string()];
         let rep = dead(&focused).unwrap();
         assert!(rep.roots.is_empty());
         assert_eq!(rep.findings[0].id, "c::b");
-        assert_eq!(rep.limitations, note);
+        assert_eq!(rep.limitations, expected);
         let rooted = QueryIndex::new(&focused)
             .dead(&["c::b".to_string()])
             .unwrap();
         assert!(rooted.findings.is_empty());
-        assert_eq!(rooted.limitations, note);
+        assert_eq!(rooted.limitations, expected);
     }
 
     /// 이름 팬아웃 폭 상한을 넘은 호출은 간선이 없어, 그 호출로만 닿는 메서드가 unreachable로 나온다 —
     /// 보고서가 그 수확 limitation을 판정 한계로 싣는다(호출자가 루트를 바꿔 묻는 MCP 경로도 같다).
-    /// 포커스 문장과 함께면 수확 문장이 먼저다. 팬아웃 계수 같은 다른 수확 limitation은 옮기지 않는다.
+    /// 포커스 문장과 함께면 수확 문장이 먼저다. 팬아웃 계수 같은 다른 문서 limitation은 그 뒤에 한 번씩 온다.
     #[test]
     fn dead_carries_the_fan_out_cap_limitation() {
         let mut d = doc();
@@ -1808,15 +1818,19 @@ mod tests {
                 .into(),
         );
         d.limitations.push(capped.clone());
-        assert_eq!(dead(&d).unwrap().limitations, std::slice::from_ref(&capped));
+        let fanned = d.limitations[0].clone();
+        assert_eq!(
+            dead(&d).unwrap().limitations,
+            [capped.clone(), fanned.clone()]
+        );
         let rooted = QueryIndex::new(&d).dead(&["c::b".to_string()]).unwrap();
-        assert_eq!(rooted.limitations, std::slice::from_ref(&capped));
+        assert_eq!(rooted.limitations, [capped.clone(), fanned.clone()]);
         let focused = d.focus(&["c::b".to_string()]);
         let note: Vec<String> = focused.focus_limitations().cloned().collect();
         assert_eq!(note.len(), 1);
         assert_eq!(
             dead(&focused).unwrap().limitations,
-            [capped, note[0].clone()]
+            [capped, note[0].clone(), fanned]
         );
     }
 

@@ -343,6 +343,9 @@ impl<'d> Server<'d> {
 
     /// 도구별로 분석을 실행하고 JSON 문자열을 돌려준다.
     fn run_tool(&self, name: &str, args: &serde_json::Value) -> Result<String, String> {
+        if !args.is_object() {
+            return Err(format!("invalid arguments {args} — expected an object"));
+        }
         if matches!(
             name,
             "rustograph_query"
@@ -365,7 +368,7 @@ impl<'d> Server<'d> {
                 "limitations": self.doc.limitations,
             }))),
             "rustograph_query" => {
-                let id = arg_str(args, "id").ok_or("query needs an \"id\" argument")?;
+                let id = arg_str(args, "id")?.ok_or("query needs an \"id\" argument")?;
                 let id = self.require_id(id)?;
                 // depth 0은 CLI `--depth 0`과 같은 해석 함수로 "깊이 제한 없음"이다 — 보고에는 요청값을 싣는다.
                 let depth = arg_usize(args, "depth")?.unwrap_or(1);
@@ -381,7 +384,7 @@ impl<'d> Server<'d> {
                         "change impact needs a source session; restart MCP without --graph".into(),
                     );
                 }
-                let base = arg_str(args, "base").ok_or("change impact needs a base revision")?;
+                let base = arg_str(args, "base")?.ok_or("change impact needs a base revision")?;
                 let working_tree = match args.get("working_tree") {
                     None => false,
                     Some(value) => value.as_bool().ok_or("working_tree must be a boolean")?,
@@ -400,7 +403,7 @@ impl<'d> Server<'d> {
                 })
             }
             "rustograph_impact" => {
-                let id = arg_str(args, "id").ok_or("impact needs an \"id\" argument")?;
+                let id = arg_str(args, "id")?.ok_or("impact needs an \"id\" argument")?;
                 let id = self.require_id(id)?;
                 // 기본 깊이는 0(깊이 제한 없음)이다 — query와 같은 해석 함수를 지나고 보고에는 요청값을 싣는다.
                 let depth = arg_usize(args, "depth")?.unwrap_or(0);
@@ -411,8 +414,8 @@ impl<'d> Server<'d> {
                 Ok(export::to_json(&r))
             }
             "rustograph_paths" => {
-                let from = arg_str(args, "from").ok_or("paths needs \"from\" and \"to\"")?;
-                let to = arg_str(args, "to").ok_or("paths needs \"from\" and \"to\"")?;
+                let from = arg_str(args, "from")?.ok_or("paths needs \"from\" and \"to\"")?;
+                let to = arg_str(args, "to")?.ok_or("paths needs \"from\" and \"to\"")?;
                 let from = self.require_id(from)?;
                 let to = self.require_id(to)?;
                 let max = arg_usize(args, "max")?.unwrap_or(10);
@@ -421,7 +424,7 @@ impl<'d> Server<'d> {
                 Ok(export::to_json(&self.index.paths(&from, &to, max, budget)))
             }
             "rustograph_search" => {
-                let q = arg_str(args, "q").ok_or("search needs a \"q\" argument")?;
+                let q = arg_str(args, "q")?.ok_or("search needs a \"q\" argument")?;
                 let max = arg_usize(args, "max")?.unwrap_or(20);
                 cli_args::check_search_limit(cli_args::ArgSpelling::ToolArgument, max)?;
                 Ok(export::to_json(&analysis::search(self.doc, q, max)))
@@ -429,7 +432,7 @@ impl<'d> Server<'d> {
             // 첫 호출에 한 번 만들어 메모한다(오류도 세션 내내 같다).
             "rustograph_deps" => self.deps_report.get_or_init(|| self.deps_json()).clone(),
             "rustograph_cycles" => {
-                let level = match arg_str(args, "level") {
+                let level = match arg_str(args, "level")? {
                     Some(l) => Level::parse(l)
                         .ok_or_else(|| format!("unknown level {l} (crate|module|type|symbol)"))?,
                     None => self.doc.level,
@@ -443,25 +446,27 @@ impl<'d> Server<'d> {
                 let mut roots: std::collections::BTreeSet<String> =
                     self.doc.roots.iter().cloned().collect();
                 let mut unknown_roots = Vec::new();
-                if arg_bool(args, "retainPublic") {
+                // 인자 타입은 판정 전에 모두 확인한다 — 일부만 적용된 결과를 내지 않는다.
+                let retain_public = arg_bool(args, "retainPublic")?;
+                let retain_external_trait_impls = arg_bool(args, "retainExternalTraitImpls")?;
+                let extra_roots = arg_strings(args, "roots")?;
+                if retain_public {
                     for v in &self.doc.vertices {
                         if v.exported {
                             roots.insert(v.id.clone());
                         }
                     }
                 }
-                if let Some(extra) = args.get("roots").and_then(|v| v.as_array()) {
-                    for r in extra.iter().filter_map(|v| v.as_str()) {
-                        if self.index.has_vertex(r) {
-                            roots.insert(r.to_string());
-                        } else {
-                            unknown_roots.push(r.to_string());
-                        }
+                for r in extra_roots {
+                    if self.index.has_vertex(r) {
+                        roots.insert(r.to_string());
+                    } else {
+                        unknown_roots.push(r.to_string());
                     }
                 }
                 let roots: Vec<String> = roots.into_iter().collect();
                 let opts = analysis::DeadOptions {
-                    retain_external_trait_impls: arg_bool(args, "retainExternalTraitImpls"),
+                    retain_external_trait_impls,
                 };
                 let rep = self.index.dead_with_options(&roots, opts)?;
                 let mut out = serde_json::to_value(&rep).expect("report must serialize");
@@ -680,9 +685,30 @@ fn tool_list() -> serde_json::Value {
     ])
 }
 
-/// 문자열 인자 하나를 꺼낸다.
-fn arg_str<'a>(args: &'a serde_json::Value, key: &str) -> Option<&'a str> {
-    args.get(key).and_then(|v| v.as_str())
+/// 문자열 인자 하나를 꺼낸다 — 없으면 None, 있으면 반드시 문자열이어야 한다. 다른 타입을 없는 것으로
+/// 읽으면 호출자는 준 인자가 적용됐다고 믿는다 — 잘못된 값은 도구 오류다.
+fn arg_str<'a>(args: &'a serde_json::Value, key: &str) -> Result<Option<&'a str>, String> {
+    match args.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => Ok(Some(s)),
+        Some(v) => Err(format!("invalid {key} {v} — expected a string")),
+    }
+}
+
+/// 문자열 배열 인자 하나를 꺼낸다 — 없으면 빈 목록, 있으면 반드시 문자열만 든 배열이어야 한다. 배열이 아닌
+/// 값이나 문자열이 아닌 원소를 말없이 버리면 보존 루트가 적용되지 않은 결과를 적용된 것으로 읽게 된다.
+fn arg_strings<'a>(args: &'a serde_json::Value, key: &str) -> Result<Vec<&'a str>, String> {
+    match args.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .ok_or_else(|| format!("invalid {key} element {item} — expected a string"))
+            })
+            .collect(),
+        Some(v) => Err(format!("invalid {key} {v} — expected an array of strings")),
+    }
 }
 
 /// 정수 인자 하나를 꺼낸다 — 없으면 None, 있으면 반드시 부호 없는
@@ -704,9 +730,14 @@ fn arg_usize(args: &serde_json::Value, key: &str) -> Result<Option<usize>, Strin
     }
 }
 
-/// 불리언 인자 하나를 꺼낸다(없으면 false).
-fn arg_bool(args: &serde_json::Value, key: &str) -> bool {
-    args.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
+/// 불리언 인자 하나를 꺼낸다 — 없으면 false, 있으면 반드시 불리언이어야 한다. `"true"` 같은 문자열을
+/// false로 읽으면 켠 옵션이 꺼진 결과를 켜진 것으로 믿게 된다 — 잘못된 값은 도구 오류다.
+fn arg_bool(args: &serde_json::Value, key: &str) -> Result<bool, String> {
+    match args.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(false),
+        Some(serde_json::Value::Bool(b)) => Ok(*b),
+        Some(v) => Err(format!("invalid {key} {v} — expected a boolean")),
+    }
 }
 
 #[cfg(test)]
@@ -951,6 +982,86 @@ mod tests {
     }
 
     /// rules 도구 호출 하나를 보내고 결과 객체를 돌려준다.
+    /// 도구 `name`을 `arguments`(JSON 원문)로 한 번 부른 결과.
+    fn call(srv: &Server<'_>, name: &str, arguments: &str) -> serde_json::Value {
+        let request = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{name}","arguments":{arguments}}}}}"#
+        );
+        session(srv, &[request.as_str()]).remove(0)["result"].take()
+    }
+
+    /// 타입이 틀린 인자는 없는 인자가 아니다 — `"retainPublic": "true"`를 false로, 배열 아닌 `roots`를 빈
+    /// 목록으로 읽으면 호출자는 보존 규칙이 적용됐다고 믿는다. 모두 isError이고, 형식이 맞는 호출과 없는 ID의
+    /// `unknownRoots`는 그대로다.
+    #[test]
+    fn mistyped_tool_arguments_are_errors() {
+        let doc = test_doc();
+        let srv = server_for(&doc);
+        for (tool, arguments, cause) in [
+            (
+                "rustograph_dead",
+                r#"{"retainPublic":"true"}"#,
+                "invalid retainPublic \"true\" — expected a boolean",
+            ),
+            (
+                "rustograph_dead",
+                r#"{"retainExternalTraitImpls":1}"#,
+                "invalid retainExternalTraitImpls 1 — expected a boolean",
+            ),
+            (
+                "rustograph_dead",
+                r#"{"roots":"c::d"}"#,
+                "invalid roots \"c::d\" — expected an array of strings",
+            ),
+            (
+                "rustograph_dead",
+                r#"{"roots":["c::d",7]}"#,
+                "invalid roots element 7 — expected a string",
+            ),
+            (
+                "rustograph_query",
+                r#"{"id":["c::a"]}"#,
+                "invalid id [\"c::a\"] — expected a string",
+            ),
+            (
+                "rustograph_summary",
+                r#"["c::a"]"#,
+                "invalid arguments [\"c::a\"] — expected an object",
+            ),
+        ] {
+            let result = call(&srv, tool, arguments);
+            assert_eq!(result["isError"], true, "{tool} {arguments}: {result}");
+            assert_eq!(result["content"][0]["text"], cause, "{tool} {arguments}");
+        }
+        let ok = call(
+            &srv,
+            "rustograph_dead",
+            r#"{"retainPublic":false,"roots":["c::d","c::ghost"]}"#,
+        );
+        assert_eq!(ok["isError"], serde_json::Value::Null, "{ok}");
+        let report: serde_json::Value =
+            serde_json::from_str(ok["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(report["findings"].as_array().unwrap().len(), 0, "{report}");
+        assert_eq!(report["unknownRoots"], serde_json::json!(["c::ghost"]));
+    }
+
+    /// dead 도구의 보고서는 문서 단위 limitation도 싣는다 — 텍스트 출력과 같은 근거 강도다.
+    #[test]
+    fn dead_tool_reports_document_limitations() {
+        let mut doc = test_doc();
+        doc.limitations
+            .push("3 path references could not be resolved".to_string());
+        let srv = server_for(&doc);
+        let result = call(&srv, "rustograph_dead", "{}");
+        let report: serde_json::Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            report["limitations"],
+            serde_json::json!(["3 path references could not be resolved"]),
+            "{report}"
+        );
+    }
+
     fn call_rules(srv: &Server<'_>) -> serde_json::Value {
         let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"rustograph_rules","arguments":{}}}"#;
         session(srv, &[call]).remove(0)["result"].take()
