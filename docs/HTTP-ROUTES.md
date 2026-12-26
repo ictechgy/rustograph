@@ -117,7 +117,9 @@ dispatch 하나만 선언한다). 둘 다 없으면 사실 0건과 `route-covera
   빈 값 변형은 내지 않는다(그 요청은 트림돼 꼬리 파라미터에 닿지 않는다). Always면 끝 슬래시 있는 템플릿이 `optional`.
   `{**}`로 끝나면 생략.
 - **App 평가**: `App::new()`에서 시작하는 체인마다, 그리고 함수 본문 최상위의 `let app = App::new()…;`와 그 재대입
-  (`app = app.route(..)`)을 따라간다. 함수 인자로 넘긴 App은 그 함수가 더 등록할 수 있어 `route-coverage:`로 센다.
+  (`app = app.route(..)`)을 따라간다. 가지마다 다른 App이 남으면(`if debug { app = App::new(); }`) 후보들의 등록을
+  모은 App 하나로 잇고 `route-coverage:`를 남긴다. 함수 인자로 넘긴 App은 그 함수가 더 등록할 수 있어
+  `route-coverage:`로 센다.
 - **location**: 매크로 속성의 경로 리터럴, `App::route`·`web::resource`의 경로 인자.
 - 어느 App에도 등록되지 않은 매크로 핸들러와 리터럴이 아닌 스코프 아래 선언은 `pathAnchor: "base"`(order 없음)와
   `unresolved-route-prefix:`·`route-dispatch-order-unknown:`(`templateSuffixes` 스코프)이다.

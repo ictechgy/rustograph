@@ -438,7 +438,10 @@ sources and manifests, local `path` dependencies outside the workspace root,
 `CARGO_HOME`, `rust-toolchain(.toml)`, the build environment (`RUSTFLAGS`,
 `CARGO_BUILD_RUSTFLAGS`, `CARGO_BUILD_TARGET`, `CARGO_TARGET_*_RUSTFLAGS`,
 `RUSTC`, wrappers, `RUSTUP_TOOLCHAIN`) and `--target` — a stale or corrupt
-cache silently falls back to a fresh harvest. `--target` also selects the
+cache silently falls back to a fresh harvest. The cache file also lists every
+file the harvest read that the fingerprint does not cover (a non-`.rs`
+`#[path]` module file, even one that produced no vertex, and a `#[path]`
+target that did not exist) and re-checks each before a hit. `--target` also selects the
 target the semantic engine resolves for, so a `#[cfg(unix)]` import is not
 resolved from a Windows host's point of view. The cache is never read or
 written through a symbolic link, is written through a temporary file in the
@@ -809,7 +812,8 @@ recurse once per nesting level, so one file with tens of thousands of nested
 parentheses, unary operators, `a + b + …` terms, method-chain links or
 `else if` rungs used to overflow the stack and kill the process with SIGABRT
 (exit 134) — the CLI and the MCP server alike. The binary now runs the
-analysis on a 512 MiB stack, and a file whose nesting passes the analysis
+analysis on a 512 MiB stack (if that thread cannot be started it exits 2 with
+the reason instead of running on a small stack), and a file whose nesting passes the analysis
 limit (a cost of 16,384, where a bracket level costs 8 and a chained operator
 or keyword costs 1 — about 2,000 bracket levels or 16,000 chained operators)
 is not parsed: `limitations` counts such module files, `schema` counts them
@@ -821,7 +825,7 @@ but not the deep stack — run the harvest on a thread with a comparable stack.
 
 A graph snapshot given with `--graph` must be a regular file of at most
 512 MiB (a FIFO or device is refused instead of being read forever), and
-`--wrappers` is read up to 64 MiB. Edges and retention roots in a snapshot
+`--wrappers` must be a regular file of at most 64 MiB too. Edges and retention roots in a snapshot
 that name vertices the snapshot does not contain are dropped and counted in
 `limitations`.
 

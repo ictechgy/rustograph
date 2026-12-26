@@ -19,7 +19,8 @@ rustograph routes --role client [--dir DIR] [--out FILE] [--wrappers http-wrappe
 - `location`: 호출식이 시작하는 줄(`wrapper.location` — 메서드 체인은 수신자 시작)과 UTF-8 바이트 열 + 1.
 - dynamic 사실은 `channel: null`이다 — 원문 식은 URL의 userinfo·query를 담을 수 있어 싣지 않는다. 증명한 리터럴
   접두사만 마스킹한 `channelPrefix`로 싣는다.
-- `authority`: base가 리터럴이고 root 앵커일 때만 싣는 소문자 `host[:port]`(userinfo 제거, 포트는 적힌 대로).
+- `authority`: base가 리터럴이고 root 앵커일 때만 싣는 소문자 `host[:port]`(userinfo 제거, 포트는 적힌 대로). 괄호
+  안은 IPv6 주소, 포트는 1–65535여야 한다 — `https://[1]/x`와 `http://h:0/x`는 보낼 수 없는 요청으로 센다.
 - `baseRef`: base URL이 구조체 필드(`app::api::ApiClient::base_url`)나 상수·static(`app::HOST`)에서 오면 그 id다.
   필드 id는 그래프 정점이 아니다 — workspace 매니페스트 `match.baseRefs`에 쓰는 안정 이름이다.
 
@@ -98,7 +99,10 @@ WHATWG 결합은 http(s)에서 RFC 3986과 같다. 다른 점은 셋이고 모�
 - 선언된 래퍼 본문의 dynamic 호출은 내지 않는다(래퍼 호출 사실이 대신한다). 선언되지 않은 함수가 매개변수를 URL
   전체·base 뒤 꼬리로 흘려보내거나 동사 매개변수를 넘기면 `http-wrapper-undeclared:`로 센다(세그먼트 일부를 채우는
   매개변수는 래퍼 선언으로 풀리지 않아 세지 않는다).
-- 정점·구조체에 닿지 않는 선언과 호출 0건 선언은 `http-wrapper-unresolved:`다. `--service`와 다른 `service`를 선언한
+- 함수 래퍼는 호출이 해석된 함수로 맞춘다 — 블록 안의 `use crate::other::send;`로 들인 `send`는 루트의 래퍼 `send`가
+  아니다.
+- 정점·구조체에 닿지 않는 선언과 호출 0건 선언은 `http-wrapper-unresolved:`다. `--service`와 래퍼 `service`는 공백뿐이
+  아니고 제어 문자·줄 구분자(U+2028·U+2029)가 없어야 한다(아니면 종료 2). `--service`와 다른 `service`를 선언한
   래퍼가 있으면 isthmus가 문서를 거부하므로 먼저 사용법 오류로 막는다.
 
 ## limitation
