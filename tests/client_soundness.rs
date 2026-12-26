@@ -158,6 +158,90 @@ pub fn only_test() {{ Client::new().get("http://h.test/only-test"); }}
     }
 }
 
+/// 같은 이름의 모듈을 `#[cfg(not(test))]`와 `#[cfg(test)]`로 갈라 선언하면 테스트 선언의 호출은 문서에 없다 —
+/// 인라인이든 `#[path]` 파일이든, 테스트 선언에만 있는 하위 모듈이든 같다. 선언 순서와 무관하다.
+#[test]
+fn cfg_split_modules_drop_the_test_declaration() {
+    let prod = r#"
+#[cfg(not(test))]
+mod api {
+    const BASE: &str = "http://live.test";
+    pub async fn load() { let _ = reqwest::get(format!("{BASE}/items")).await; }
+}
+#[cfg(not(test))]
+#[path = "real.rs"]
+mod backend;
+"#;
+    let test = r#"
+#[cfg(test)]
+mod api {
+    const BASE: &str = "https://mock.test";
+    pub async fn load() { let _ = reqwest::get("https://mock.test/fixtures").await; }
+    pub async fn base() { let _ = reqwest::get(format!("{BASE}/base-fixture")).await; }
+    pub mod deep {
+        pub async fn more() { let _ = reqwest::get("https://mock.test/deep-fixture").await; }
+    }
+    pub mod filed;
+}
+#[cfg(test)]
+#[path = "fake.rs"]
+mod backend;
+"#;
+    for (first, second) in [(prod, test), (test, prod)] {
+        let c = Crate::new("cfg-mod", &format!("{first}{second}"));
+        let src = c.dir.join("ws/app/src");
+        std::fs::write(
+            src.join("real.rs"),
+            "pub async fn call() { let _ = reqwest::get(\"http://live.test/real\").await; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("fake.rs"),
+            "pub async fn call() { let _ = reqwest::get(\"https://mock.test/fake\").await; }\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(src.join("api")).unwrap();
+        std::fs::write(
+            src.join("api/filed.rs"),
+            "pub async fn f() { let _ = reqwest::get(\"https://mock.test/filed-fixture\").await; }\n",
+        )
+        .unwrap();
+        let doc = c.doc(None);
+        let r = rows(&doc);
+        assert!(has(&r, "load", "GET", "/items", "root"), "{r:#?}");
+        assert!(has(&r, "call", "GET", "/real", "root"), "{r:#?}");
+        assert_eq!(r.len(), 2, "only the production declarations: {r:#?}");
+        let text = doc.to_string();
+        assert!(!text.contains("mock.test"), "{text}");
+        assert!(!text.contains("fixture"), "{text}");
+    }
+}
+
+/// 같은 파일을 두 모듈로 실으면(`#[path = "same.rs"] mod a;`와 `mod b;`) 그 파일의 호출은 두 함수의 것이다 —
+/// 자리만으로 소유 정점을 고르면 둘 다 `a::read`가 돼, 실제로 불리는 `b::read`의 사실이 사라졌다.
+#[test]
+fn one_file_mounted_as_two_modules_keeps_both_owners() {
+    let c = Crate::new(
+        "same-file",
+        "#[path = \"same.rs\"]\npub mod a;\n#[path = \"same.rs\"]\npub mod b;\npub async fn run() { b::read().await; }\n",
+    );
+    std::fs::write(
+        c.dir.join("ws/app/src/same.rs"),
+        "pub async fn read() { let _ = reqwest::get(\"http://h.test/shared\").await; }\n",
+    )
+    .unwrap();
+    let doc = c.doc(None);
+    let mut owners: Vec<&str> = doc["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["channel"] == "/shared")
+        .map(|f| f["symbol"]["usr"].as_str().unwrap_or("-"))
+        .collect();
+    owners.sort_unstable();
+    assert_eq!(owners, ["app::a::read", "app::b::read"], "{doc}");
+}
+
 #[test]
 fn conflicting_cfg_constants_and_static_mut_are_not_folded() {
     for (first, second) in [("unix", "windows"), ("windows", "unix")] {
@@ -191,6 +275,86 @@ pub fn mutable_direct() {{ Client::new().get(unsafe {{ ENDPOINT }}); }}
             l.iter()
                 .any(|x| x.starts_with("route-call-coverage:") && x.contains("cfg-dependent")),
             "{l:#?}"
+        );
+    }
+}
+
+/// 함수 안의 `#[cfg]` 상수는 조건이 증명될 때만 값이 된다. unix·windows로 갈린 같은 이름의 마지막 선언을
+/// 고르면 unix에서 `u.test`로 가는 요청이 `w.test`로 확정됐다. 하나뿐인 `#[cfg(unix)]` 선언도 unix가 아닌
+/// 빌드에서는 모듈의 같은 이름에 자리를 내준다. `#[cfg(not(test))]`는 테스트 밖에서 늘 참이라 확정한다.
+#[test]
+fn local_cfg_constants_are_not_folded_without_proof() {
+    for (first, second) in [("unix", "windows"), ("windows", "unix")] {
+        let src = format!(
+            r#"
+const URL: &str = "https://outer.test/outer";
+static HOST: &str = "https://outer.test";
+
+pub async fn split() {{
+    #[cfg({first})]
+    const URL: &str = "https://{first}.test/{first}";
+    #[cfg({second})]
+    const URL: &str = "https://{second}.test/{second}";
+    let _ = reqwest::get(URL).await;
+}}
+pub async fn single() {{
+    #[cfg(unix)]
+    const URL: &str = "https://u.test/unix";
+    let _ = reqwest::get(URL).await;
+}}
+pub async fn single_static() {{
+    #[cfg(unix)]
+    static HOST: &str = "https://u.test";
+    let _ = reqwest::get(format!("{{HOST}}/s")).await;
+}}
+pub async fn proven() {{
+    #[cfg(not(test))]
+    const URL: &str = "https://prod.test/proven";
+    #[cfg(test)]
+    const URL: &str = "https://mock.test/proven";
+    let _ = reqwest::get(URL).await;
+}}
+pub async fn rebound() {{
+    #[cfg(unix)]
+    const URL: &str = "https://u.test/unix";
+    let URL = "https://let.test/rebound";
+    let _ = reqwest::get(URL).await;
+}}
+"#
+        );
+        let c = Crate::new("local-cfg", &src);
+        let doc = c.doc(None);
+        let r = rows(&doc);
+        let text = doc["facts"].to_string();
+        for host in [
+            "unix.test",
+            "windows.test",
+            "u.test",
+            "outer.test",
+            "mock.test",
+        ] {
+            assert!(!text.contains(host), "{host} is not proven: {r:#?}");
+        }
+        for name in ["split", "single", "single_static"] {
+            assert!(!of(&r, name).is_empty(), "{name} is still reported: {r:#?}");
+            assert!(
+                of(&r, name)
+                    .iter()
+                    .all(|row| row.3 == "base" || row.2.starts_with("DYN:")),
+                "{name}: {r:#?}"
+            );
+        }
+        assert!(has(&r, "single_static", "GET", "/s", "base"), "{r:#?}");
+        assert!(has(&r, "proven", "GET", "/proven", "root"), "{r:#?}");
+        assert!(has(&r, "rebound", "GET", "/rebound", "root"), "{r:#?}");
+        let l = limitations(&doc);
+        let note = l
+            .iter()
+            .find(|x| x.starts_with("route-call-coverage:") && x.contains("cfg-dependent"))
+            .unwrap_or_else(|| panic!("{l:#?}"));
+        assert!(
+            note.starts_with("route-call-coverage: 2 constant(s)"),
+            "{note}"
         );
     }
 }

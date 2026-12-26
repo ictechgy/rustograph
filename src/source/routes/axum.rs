@@ -417,8 +417,9 @@ struct Eval<'a> {
     returns: Vec<Option<Val>>,
     /// 서빙 지점에서 기록한 라우터.
     roots: Vec<RouterVal>,
-    /// 기록한 서빙 식의 (파일, 바이트 위치) — 같은 식을 두 번 세지 않는다.
-    root_keys: BTreeSet<(PathBuf, usize)>,
+    /// 기록한 서빙 식의 (읽은 모듈, 파일, 바이트 위치) — 같은 식을 두 번 세지 않는다. 같은 파일을 두 모듈로
+    /// 실으면 그 식은 모듈마다의 서빙이다.
+    root_keys: BTreeSet<(String, PathBuf, usize)>,
     /// 따라가지 못하는 호출에 넘어간 라우터 — 어디에 붙는지 모른다.
     escaped: Vec<RouterVal>,
     /// 서빙 지점을 가졌거나 라우터를 다른 호출에 넘긴 함수.
@@ -750,7 +751,11 @@ impl<'a> Eval<'a> {
             let Some(Val::Router(r)) = flow::eval(self, a) else {
                 continue;
             };
-            let key = (self.cur.file.clone(), a.span().byte_range().start);
+            let key = (
+                self.cur.module.clone(),
+                self.cur.file.clone(),
+                a.span().byte_range().start,
+            );
             if !self.root_keys.insert(key) {
                 continue;
             }
@@ -768,7 +773,11 @@ impl<'a> Eval<'a> {
         let value = flow::eval(self, service);
         match value {
             Some(Val::Router(r)) => {
-                let key = (self.cur.file.clone(), service.span().byte_range().start);
+                let key = (
+                    self.cur.module.clone(),
+                    self.cur.file.clone(),
+                    service.span().byte_range().start,
+                );
                 if self.root_keys.insert(key) {
                     if r.params {
                         self.param_serves
@@ -838,7 +847,11 @@ impl<'a> Eval<'a> {
                     self.instantiated.insert(id.clone());
                     for (n, template) in templates.iter().enumerate() {
                         let root = template.substitute(&args, &call, &mut BTreeMap::new());
-                        let key = (self.cur.file.clone(), c.span().byte_range().start + n);
+                        let key = (
+                            self.cur.module.clone(),
+                            self.cur.file.clone(),
+                            c.span().byte_range().start + n,
+                        );
                         if !self.root_keys.insert(key) {
                             continue;
                         }

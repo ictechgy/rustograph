@@ -601,6 +601,100 @@ fn cfg_split_duplicate_modules_keep_every_declaration() {
     );
 }
 
+/// 같은 이름을 한쪽은 인라인으로, 다른 쪽은 `#[path]` 파일로 선언해도 그 모듈은 두 선언의 합집합이다 — 예전에는
+/// 뒤의 선언을 limitation만 남기고 버려, 일반 빌드에서 실제로 도는 `prod.rs`의 `run → live`가 사라지고 `live`가
+/// unreachable로 나왔다. 선언 순서와 무관하다.
+#[test]
+fn inline_and_file_declarations_of_one_module_are_both_kept() {
+    let inline = "#[cfg(test)]\nmod api { pub fn run() {} }\n";
+    let file = "#[cfg(not(test))]\n#[path = \"prod.rs\"]\nmod api;\n";
+    let rest = "fn live() {}\nfn main() { api::run() }\n";
+    for (tag, first, second) in [("mixmod", inline, file), ("mixmodrev", file, inline)] {
+        let manifest =
+            format!("[package]\nname='{tag}'\nversion='0.1.0'\nedition='2021'\n[workspace]\n");
+        let doc = harvest_files(
+            tag,
+            &[
+                ("Cargo.toml", &manifest),
+                ("src/main.rs", &format!("{first}{second}{rest}")),
+                ("src/prod.rs", "pub fn run() { super::live(); }\n"),
+            ],
+        );
+        assert_eq!(dead_ids_without_tests(&doc), Vec::<String>::new(), "{tag}");
+        assert_eq!(dead_ids(&doc), Vec::<String>::new(), "{tag}");
+        let mut runs: Vec<_> = doc
+            .vertices
+            .iter()
+            .filter(|v| v.id.starts_with(&format!("{tag}::api::")) && v.id.ends_with("::run"))
+            .map(|v| v.cfg.clone())
+            .collect();
+        runs.sort();
+        assert_eq!(
+            runs,
+            [Some("not (test)".to_string()), Some("test".to_string())],
+            "{tag}: each declaration's items inherit its #[cfg]"
+        );
+        assert!(
+            !doc.limitations
+                .iter()
+                .any(|l| l.contains("orphan") || l.contains("other form")),
+            "{tag}: {:?}",
+            doc.limitations
+        );
+    }
+}
+
+/// 섞인 선언의 자식 모듈은 제 묶음의 기준 디렉터리와 조건을 따른다 — 인라인 본문의 `mod helper;`는
+/// `src/api/helper.rs`이고(`#[path]`로 실린 파일의 `mod helper;`라면 `src/helper.rs`다), 테스트 선언에만 있는
+/// 자식은 테스트 전용이다.
+#[test]
+fn children_of_a_mixed_module_follow_their_own_declaration() {
+    let manifest = "[package]\nname='mixchild'\nversion='0.1.0'\nedition='2021'\n[workspace]\n";
+    let doc = harvest_files(
+        "mixchild",
+        &[
+            ("Cargo.toml", manifest),
+            (
+                "src/main.rs",
+                "#[cfg(not(test))]\n#[path = \"prod.rs\"]\nmod api;\n#[cfg(test)]\nmod api { pub mod helper; pub fn run() { helper::fake() } }\nfn main() { api::run() }\n",
+            ),
+            ("src/prod.rs", "pub fn run() {}\n"),
+            ("src/api/helper.rs", "pub fn fake() {}\n"),
+        ],
+    );
+    let helper = doc
+        .vertices
+        .iter()
+        .find(|v| v.id == "mixchild::api::helper")
+        .unwrap_or_else(|| {
+            panic!(
+                "the inline body's child module is loaded: {:?}",
+                doc.limitations
+            )
+        });
+    assert_eq!(helper.cfg.as_deref(), Some("test"));
+    assert!(doc
+        .vertices
+        .iter()
+        .any(|v| v.id == "mixchild::api::helper::fake"));
+    assert!(
+        !doc.limitations
+            .iter()
+            .any(|l| l.contains("orphan") || l.contains("no file")),
+        "{:?}",
+        doc.limitations
+    );
+    // 일반 빌드에는 테스트 선언의 하위 트리가 없다.
+    let prod = doc.without_tests();
+    assert!(
+        !prod
+            .vertices
+            .iter()
+            .any(|v| v.id.starts_with("mixchild::api::helper")),
+        "the test-only declaration's child is not part of the non-test build"
+    );
+}
+
 /// 재노출을 제공한 직접 의존은 쓰인 것이다 — 대상이 정의 위치(`corelib::ping`)로 정규화돼도 경로가 들어선
 /// 크레이트 `facade`의 사용 증거가 남는다. 경로로 쓰든 `use`로 들이든 타입 자리에 쓰든 같다.
 #[test]

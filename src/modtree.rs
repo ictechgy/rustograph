@@ -361,6 +361,11 @@ pub struct Module {
     /// 쪽) 선언마다의 파일 → 그 선언의 `#[cfg]`. 그 모듈은 모든 선언의 합집합이고 아이템은 자기 선언의 조건을
     /// 물려받는다. 선언이 하나면 비어 있다.
     pub file_cfgs: BTreeMap<PathBuf, Option<String>>,
+    /// 같은 부모가 이 이름을 파일 선언과 인라인 선언으로 함께 냈을 때(`#[cfg(test)] mod api { .. }` 옆
+    /// `#[cfg(not(test))] #[path = "prod.rs"] mod api;`) 인라인 본문의 실효 디렉터리 — 그 본문에 선언된 자식의
+    /// 기준이다. 그런 모듈은 파일 모듈로 서고(`file_module`), 인라인 본문은 부모의 AST에서 찾는다. 예전에는
+    /// 뒤의 선언을 limitation만 남기고 버려, 그 선언만 부르는 코드가 미도달로 나왔다.
+    pub inline_dir: Option<PathBuf>,
     /// 파일 루트 모듈인가 — false면 부모 AST 안의 인라인 `mod x {}`다.
     pub file_module: bool,
     /// `pub mod`로 선언됐는가 — 크레이트 루트는 항상 true다.
@@ -420,6 +425,7 @@ impl Module {
             file,
             extra_files: Vec::new(),
             file_cfgs: BTreeMap::new(),
+            inline_dir: None,
             file_module,
             public,
             cfg: None,
@@ -451,9 +457,9 @@ pub struct ModTree {
     /// 그 이름은 부모의 아이템 표(타입 이름공간)에 있지만 정점이 없다 — 경로 해석이 그 이름에 닿아도 간선의 대상으로
     /// 쓰면 유령 정점이다.
     pub unloaded_mods: BTreeSet<String>,
-    /// 같은 이름의 `mod`를 한쪽은 인라인으로, 다른 쪽은 파일로 선언한 자리 수 — 두 형태를 한 모듈로 합치지
-    /// 못해 먼저 선언한 쪽만 싣는다. limitation으로 올린다.
-    pub mixed_duplicate_mods: usize,
+    /// `#[path = ".."]`가 가리켰지만 싣지 못한 자리(없는 파일, 정규 파일이 아닌 것) — 정점도 위치도 남지 않는
+    /// 수확 입력이다. 그 자리에 파일이 생기면 결과가 달라지므로 캐시가 함께 지켜본다.
+    pub unread_path_targets: BTreeSet<PathBuf>,
     /// 2015 판 타깃의 루트 모듈(크레이트) 경로 — 호출자가 채운다. 이 해석기는 2018 판 이후의 경로 규칙이라, 2015 판의
     /// 크레이트 기준 `use` 경로(`use foo::bar`가 `crate::foo::bar`)를 모른다. 그런 크레이트의 모듈에서는
     /// [`fill_imports_settled`]가 앞 바퀴의 대상을 거둬 지우지 않는다(거둔 쪽이 2015 판의 제 대상일 수 있다).
@@ -1188,7 +1194,83 @@ pub fn collect_submodules(
     tree: &mut ModTree,
     conditional_count: &mut usize,
 ) -> Vec<String> {
-    collect_target_submodules(None, items, parent_path, tree, conditional_count)
+    let (file, inline) = {
+        let parent = &tree.modules[parent_path];
+        (parent.file.clone(), !parent.file_module)
+    };
+    let decls: Vec<ModDecl<'_>> = items
+        .iter()
+        .map(|item| ModDecl {
+            item,
+            file: &file,
+            cfg: None,
+            inline,
+        })
+        .collect();
+    collect_target_submodules(None, &decls, parent_path, tree, conditional_count)
+}
+
+/// [`collect_target_submodules`]가 훑는 아이템 하나와 그 아이템이 놓인 소스 묶음이다. 한 모듈이 `#[cfg]`로 갈린
+/// 여러 선언의 합집합이면 묶음마다 파일·조건·기준 디렉터리가 달라, 아이템만 펼쳐 넘기면 자식이 그것을 잃는다.
+pub(crate) struct ModDecl<'a> {
+    pub item: &'a syn::Item,
+    /// 아이템이 실제로 놓인 파일 — 인라인 자식의 파일이고 `#[path]` 자식의 기준이다.
+    pub file: &'a Path,
+    /// 묶음을 감싼 선언(과 그런 조상)의 `#[cfg]` — 그 묶음에 선언된 자식 모듈이 물려받는다.
+    pub cfg: Option<&'a str>,
+    /// 인라인 `mod` 본문의 아이템인가 — 파일 선언과 인라인 선언이 섞인 부모에서 기준 디렉터리를 고른다.
+    pub inline: bool,
+}
+
+/// 부모 모듈이 자식 선언에 주는 기준 — (`#[path]` 자식의 기준 디렉터리, 일반 자식의 기준 디렉터리, 선언 파일).
+struct ChildBases {
+    /// 크레이트 루트를 이 타깃의 루트 파일로 읽을 때 그 파일.
+    root: Option<PathBuf>,
+    file_module: bool,
+    dir: PathBuf,
+    inline_dir: Option<PathBuf>,
+}
+
+impl ChildBases {
+    fn of(tree: &ModTree, parent_path: &str, target_root: Option<&Path>) -> ChildBases {
+        let parent = &tree.modules[parent_path];
+        ChildBases {
+            root: target_root
+                .filter(|_| !parent_path.contains("::") && parent.file_module)
+                .map(Path::to_path_buf),
+            file_module: parent.file_module,
+            dir: parent.dir.clone(),
+            inline_dir: parent.inline_dir.clone(),
+        }
+    }
+
+    /// `#[path]` 자식의 기준 디렉터리 — 파일에 직접 선언되면 파일이
+    /// 놓인 디렉터리(`outer.rs`면 `src/` — module_dir과 다르다),
+    /// 인라인 모듈 안이면 그 모듈의 실효 디렉터리다(rustc 실증).
+    /// 일반 자식의 기준은 부모의 실효 디렉터리 `dir`이다 — 인라인
+    /// 조상의 세그먼트(이름 또는 `#[path]` 오버라이드)가 이미 누적돼
+    /// 있다.
+    fn for_decl(&self, decl: &ModDecl<'_>) -> (PathBuf, PathBuf, PathBuf) {
+        if let Some(root) = &self.root {
+            // 병합 루트의 대표 파일은 lib일 수 있다. 현재 타깃의 mod 선언은
+            // 실제 루트 파일의 디렉터리를 기준으로 읽어야 하며 파일명은 임의여도 된다.
+            let base = root.parent().unwrap_or(Path::new(".")).to_path_buf();
+            return (base.clone(), base, root.clone());
+        }
+        let inline_dir = if self.file_module {
+            self.inline_dir.as_ref().filter(|_| decl.inline)
+        } else {
+            Some(&self.dir)
+        };
+        match inline_dir {
+            Some(dir) => (dir.clone(), dir.clone(), decl.file.to_path_buf()),
+            None => (
+                decl.file.parent().unwrap_or(Path::new(".")).to_path_buf(),
+                self.dir.clone(),
+                decl.file.to_path_buf(),
+            ),
+        }
+    }
 }
 
 /// [`collect_submodules`]와 같되, 선언이 루트 파일 `target_root`인 타깃 하나의 모듈 트리에
@@ -1199,43 +1281,22 @@ pub fn collect_submodules(
 /// 루트의 파일을 모두 조상으로 본다.
 pub(crate) fn collect_target_submodules(
     target_root: Option<&Path>,
-    items: &[&syn::Item],
+    decls: &[ModDecl<'_>],
     parent_path: &str,
     tree: &mut ModTree,
     conditional_count: &mut usize,
 ) -> Vec<String> {
-    // `#[path]` 자식의 기준 디렉터리 — 파일에 직접 선언되면 파일이
-    // 놓인 디렉터리(`outer.rs`면 `src/` — module_dir과 다르다),
-    // 인라인 모듈 안이면 그 모듈의 실효 디렉터리다(rustc 실증).
-    // 일반 자식의 기준은 부모의 실효 디렉터리 `dir`이다 — 인라인
-    // 조상의 세그먼트(이름 또는 `#[path]` 오버라이드)가 이미 누적돼
-    // 있다.
-    let (path_base, child_base, parent_file) = {
-        let parent = &tree.modules[parent_path];
-        if let Some(root) =
-            target_root.filter(|_| !parent_path.contains("::") && parent.file_module)
-        {
-            // 병합 루트의 대표 파일은 lib일 수 있다. 현재 타깃의 mod 선언은
-            // 실제 루트 파일의 디렉터리를 기준으로 읽어야 하며 파일명은 임의여도 된다.
-            let base = root.parent().unwrap_or(Path::new(".")).to_path_buf();
-            (base.clone(), base, root.to_path_buf())
-        } else {
-            let path_base = if parent.file_module {
-                parent.file.parent().unwrap_or(Path::new(".")).to_path_buf()
-            } else {
-                parent.dir.clone()
-            };
-            (path_base, parent.dir.clone(), parent.file.clone())
-        }
-    };
+    let bases = ChildBases::of(tree, parent_path, target_root);
     // 자식 경로의 세그먼트 수 — 상한을 넘는 선언은 싣지 않고 센다.
     let child_depth = parent_path.split("::").count() + 1;
     let mut queued = Vec::new();
     // 이 부모가 이번에 선언한 이름 — 다시 나오면 `#[cfg]`로 갈린 같은 이름의 모듈이다. 예전에는 뒤의 선언이
     // 앞의 것을 덮어써 다른 빌드의 하위 트리가 통째로 사라졌다.
     let mut declared: BTreeSet<String> = BTreeSet::new();
-    for item in items {
-        let syn::Item::Mod(m) = item else { continue };
+    for decl in decls {
+        let syn::Item::Mod(m) = decl.item else {
+            continue;
+        };
         let name = m.ident.to_string();
         let path = format!("{parent_path}::{name}");
         let again = !declared.insert(name.clone()) && tree.modules.contains_key(&path);
@@ -1243,7 +1304,10 @@ pub(crate) fn collect_target_submodules(
             tree.skipped_mods.insert(path, SkippedMod::TooDeep);
             continue;
         }
-        let cfg = cfg_of(&m.attrs);
+        let (path_base, child_base, parent_file) = bases.for_decl(decl);
+        // 갈린 선언의 묶음에 놓인 자식은 그 선언의 조건을 물려받는다 — 부모 정점의 조건은 비어 있어(선언마다
+        // 다르다) 자식이 잃으면 테스트 선언에만 있는 하위 트리가 조건 없는 코드로 읽힌다.
+        let cfg = with_import_cfg(&cfg_of(&m.attrs), &decl.cfg.map(str::to_string));
         // `#[path = "..."]`는 NameValue 메타다 — `parse_args`는
         // `#[path("...")]` 문법만 받으므로 값은 nv.value에서 읽는다.
         // 인라인 모듈에도 달 수 있고, 그 값은 자식의 기준 디렉터리를
@@ -1279,6 +1343,9 @@ pub(crate) fn collect_target_submodules(
             match mod_file(base, &name, path_attr.as_deref()) {
                 Some(f) => {
                     if let Some(reason) = file_module_skip(tree, parent_path, &f, target_root) {
+                        if path_attr.is_some() && reason == SkippedMod::NotRegularFile {
+                            tree.unread_path_targets.insert(f);
+                        }
                         // 앞의 선언이 이미 정점을 만들었으면 그 경로는 건너뛴 모듈이 아니다.
                         if !again {
                             tree.skipped_mods.insert(path, reason);
@@ -1295,7 +1362,12 @@ pub(crate) fn collect_target_submodules(
                     };
                     Some((f, true, dir))
                 }
-                None => None,
+                None => {
+                    if let Some(p) = &path_attr {
+                        tree.unread_path_targets.insert(base.join(p));
+                    }
+                    None
+                }
             }
         };
         // 파일 없는 mod(조건부·생성·`#[cfg_attr(.., path = ..)]`) — 정점 없이 limitation만(`unloaded_mods`를 source가
@@ -1309,7 +1381,7 @@ pub(crate) fn collect_target_submodules(
         // 다른 타깃이 파일을 못 찾아 적어 둔 경로라도 이 타깃이 실으면 정점이 있다.
         tree.unloaded_mods.remove(&path);
         if again {
-            merge_duplicate_mod(tree, &path, file, is_file_module, cfg, m);
+            merge_duplicate_mod(tree, &path, (file, is_file_module, dir), cfg, m);
             queued.push(path);
             continue;
         }
@@ -1341,40 +1413,52 @@ pub(crate) fn collect_target_submodules(
 
 /// 같은 부모가 다시 선언한 모듈 `path`를 앞의 선언에 합친다 — 모듈은 모든 선언의 합집합이다. 파일 모듈끼리면
 /// 파일을 더하고 선언마다의 조건을 적어 두며([`Module::file_cfgs`]), 인라인끼리면 본문은 호출자가 AST에서 모두
-/// 찾는다. 조건이 다르면 모듈 정점의 조건은 비운다 — 한쪽 조건만 남기면 다른 쪽 아이템의 간선이 모순으로 지워진다.
+/// 찾는다. 파일 선언과 인라인 선언이 섞이면 파일 쪽이 대표가 되고 인라인 본문의 기준 디렉터리를 남긴다
+/// ([`Module::inline_dir`]) — 어느 쪽이 먼저 오든 같다. 조건이 다르면 모듈 정점의 조건은 비운다 — 한쪽 조건만
+/// 남기면 다른 쪽 아이템의 간선이 모순으로 지워진다. `source`는 (파일, 파일 모듈인가, 실효 디렉터리)다.
 fn merge_duplicate_mod(
     tree: &mut ModTree,
     path: &str,
-    file: PathBuf,
-    is_file_module: bool,
+    source: (PathBuf, bool, PathBuf),
     cfg: Option<String>,
     decl: &syn::ItemMod,
 ) {
-    let mut mixed = false;
-    if let Some(existing) = tree.modules.get_mut(path) {
-        match (existing.file_module, is_file_module) {
-            (true, true) => {
-                if existing.file != file && !existing.extra_files.contains(&file) {
-                    if existing.file_cfgs.is_empty() {
-                        existing
-                            .file_cfgs
-                            .insert(existing.file.clone(), existing.cfg.clone());
-                    }
-                    existing.file_cfgs.insert(file.clone(), cfg.clone());
-                    existing.extra_files.push(file);
+    let (file, is_file_module, dir) = source;
+    let Some(existing) = tree.modules.get_mut(path) else {
+        return;
+    };
+    match (existing.file_module, is_file_module) {
+        (true, true) => {
+            if existing.file != file && !existing.extra_files.contains(&file) {
+                if existing.file_cfgs.is_empty() {
+                    existing
+                        .file_cfgs
+                        .insert(existing.file.clone(), existing.cfg.clone());
                 }
+                existing.file_cfgs.insert(file.clone(), cfg.clone());
+                existing.extra_files.push(file);
             }
-            (false, false) => {}
-            _ => mixed = true,
         }
-        if !mixed {
-            if existing.cfg != cfg {
-                existing.cfg = None;
+        (false, false) => {}
+        (false, true) => {
+            existing.inline_dir = Some(std::mem::replace(&mut existing.dir, dir));
+            existing.file_module = true;
+            existing.file = file.clone();
+            existing.file_cfgs.insert(file, cfg.clone());
+        }
+        (true, false) => {
+            if existing.file_cfgs.is_empty() {
+                existing
+                    .file_cfgs
+                    .insert(existing.file.clone(), existing.cfg.clone());
             }
-            existing.public |= matches!(decl.vis, syn::Visibility::Public(_));
+            existing.inline_dir.get_or_insert(dir);
         }
     }
-    tree.mixed_duplicate_mods += usize::from(mixed);
+    if existing.cfg != cfg {
+        existing.cfg = None;
+    }
+    existing.public |= matches!(decl.vis, syn::Visibility::Public(_));
 }
 
 /// 파일 모듈 대상 `file`을 정점으로 싣지 못하는 사유다 — 실을 수 있으면 None.

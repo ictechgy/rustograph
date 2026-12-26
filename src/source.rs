@@ -184,7 +184,8 @@ fn load_inner(
         // include!/OUT_DIR 생성 파일과 루트 밖 #[path] 파일, 지문이
         // 건너뛰는 숨김 디렉터리 아래 정점은 stale을 만든다.
         if !uses_include && !has_uncovered_input(&doc, &meta.workspace_root) {
-            write_cache(path, *key, &doc);
+            let unwalked = unwalked_read_files(&sink.read_files, &meta.workspace_root);
+            write_cache(path, *key, &doc, &unwalked);
         }
     }
     Ok((doc, sink.inputs))
@@ -274,6 +275,10 @@ struct Sink {
     /// 이 수확이 읽은 입력을 `inputs`로 넘길지 — 문서를 파일로 쓰는 호출자만 true다.
     want_inputs: bool,
     inputs: Option<HarvestInputs>,
+    /// 이 수확이 모듈 트리를 키우며 읽은(또는 읽으려 한) 파일 — 파싱한 파일, 상한을 넘어 읽지 않은 파일,
+    /// `#[path]`가 가리켰지만 없던 자리. 정점을 하나도 내지 않은 파일(빈 파일, `#[cfg]`로 갈린 선언의 다른 쪽)도
+    /// 있다 — 캐시가 정점 위치만 보면 그런 파일의 변경을 놓친다.
+    read_files: BTreeSet<PathBuf>,
     /// 읽지 않았거나(크기 상한) 파싱하지 않은(구문 깊이 상한) 모듈 파일 수 — 문서의 limitation을
     /// 받지 않는 호출자(`routes`)가 자기 문서에 그 공백을 적는다.
     unread_files: usize,
@@ -297,8 +302,22 @@ pub(crate) struct Parts {
 impl Parts {
     /// 모듈 하나의 (선언 파일, 아이템 목록) 묶음 — 인라인 모듈과 lib/bin 합본
     /// 루트를 수확과 같은 규칙으로 푼다.
+    ///
+    /// 테스트 전용 조건의 묶음은 뺀다 — 같은 이름의 `#[cfg(test)] mod api`와 `#[cfg(not(test))] mod api`는 한
+    /// 모듈로 합쳐지고 모듈 정점의 조건이 비므로, 묶음의 조건을 보지 않으면 테스트 선언의 라우트·HTTP 호출·상수·
+    /// 임포트가 `sourceSets.tests: "excluded"`인 문서에 실린다.
     pub(crate) fn module_items(&self, module: &str) -> Vec<(PathBuf, &'static [syn::Item])> {
-        module_items(&self.tree, &self.arena, module).unwrap_or_default()
+        let test_off = crate::cfgeval::Facts::test_off();
+        module_groups(&self.tree, &self.arena, module)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|g| {
+                g.cfg
+                    .as_deref()
+                    .is_none_or(|cfg| crate::cfgeval::eval(cfg, &test_off) != Some(false))
+            })
+            .map(|g| (g.file, g.items))
+            .collect()
     }
 }
 
@@ -586,7 +605,7 @@ fn fingerprint(dir: &Path, meta: &Metadata, opts: &Options) -> Option<u64> {
         dir,
         meta,
         opts,
-        b"rustograph-cache-v4-content-hash",
+        b"rustograph-cache-v5-read-inputs",
         Some(producer_fingerprint()),
     )
 }
@@ -644,6 +663,8 @@ fn fingerprint_with_producer(
     // v2: 커버리지 규칙 강화(루트 밖·target/·숨김 디렉터리·include!) —
     // v1 아래 쓰인 엔트리는 새 규칙에서 불법일 수 있어 키가 다르다.
     // v3: 서로 다른 소스 선언의 ID를 분리한다. v2 문서는 충돌한 ID·간선을 품을 수 있다.
+    // v5: 캐시 파일이 수확이 읽은 파일 가운데 걷기가 못 보는 것을 모두 적는다(정점이 없는 파일도). v4 파일은
+    // 정점 위치에서만 그 목록을 만들어, 정점 없는 입력이 바뀌어도 적중했다.
     feed(namespace);
     if let Some(producer) = producer {
         feed(&producer.to_le_bytes());
@@ -894,11 +915,36 @@ fn unwalked_inputs(doc: &Document) -> BTreeSet<PathBuf> {
         .collect()
 }
 
-/// [`unwalked_inputs`]의 지금 내용 지문 — 하나라도 재지 못하면 None이다.
-fn unwalked_fingerprints(doc: &Document) -> Option<BTreeMap<String, String>> {
+/// 수확이 읽은 파일 가운데 지문 걷기가 내용을 접지 않는 것 — 확장자가 `.rs`가 아니거나, 걷기가 들어가지 않는
+/// 자리(루트 밖, `target/`, 숨김 디렉터리)에 있는 파일이다. 정점이 없어도 수확 입력이다:
+/// `#[cfg(not(test))] #[path = "real.inc"] mod backend;`의 빈 `real.inc`에 함수를 더하면 그래프가 달라진다.
+fn unwalked_read_files(read: &BTreeSet<PathBuf>, root: &Path) -> BTreeSet<PathBuf> {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    read.iter()
+        .filter(|f| !(fingerprint_walks(f) && fingerprint_covers(f, &root)))
+        .cloned()
+        .collect()
+}
+
+/// 캐시 파일에 적는 입력 하나의 지금 상태 — 내용 지문, 자리에 아무것도 없으면 [`ABSENT_INPUT`]. 있지만 재지
+/// 못하면(정규 파일이 아니다, 읽기 실패) None이다.
+fn input_state(file: &Path) -> Option<String> {
+    match std::fs::symlink_metadata(file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(ABSENT_INPUT.to_string()),
+        _ => content_fingerprint(file),
+    }
+}
+
+/// 수확 때 없던 입력 자리(`#[path]`가 가리킨 없는 파일)의 상태 값 — 16진 지문과 겹치지 않는다.
+const ABSENT_INPUT: &str = "absent";
+
+/// 걷기가 접지 않는 입력의 지금 상태 — 문서의 정점 위치가 가리키는 것([`unwalked_inputs`])과 수확이 읽은 것
+/// `read`의 합집합이다. 하나라도 재지 못하면 None이다.
+fn unwalked_states(doc: &Document, read: &BTreeSet<PathBuf>) -> Option<BTreeMap<String, String>> {
     unwalked_inputs(doc)
-        .into_iter()
-        .map(|file| Some((file.display().to_string(), content_fingerprint(&file)?)))
+        .iter()
+        .chain(read)
+        .map(|file| Some((file.display().to_string(), input_state(file)?)))
         .collect()
 }
 
@@ -933,7 +979,7 @@ fn read_cache(path: &Path, key: u64, root: &Path) -> Option<Document> {
     #[derive(serde::Deserialize)]
     struct CacheFile {
         key: String,
-        /// 지문 걷기가 접지 않는 입력의 내용 지문([`unwalked_fingerprints`]).
+        /// 지문 걷기가 접지 않는 입력의 상태([`unwalked_states`]).
         #[serde(default)]
         inputs: BTreeMap<String, String>,
         document: Document,
@@ -949,8 +995,13 @@ fn read_cache(path: &Path, key: u64, root: &Path) -> Option<Document> {
     if has_uncovered_input(&cf.document, root) {
         return None;
     }
-    // 걷기가 못 보는 모듈 파일은 적어 둔 내용 지문과 지금 내용이 같아야 한다.
-    if unwalked_fingerprints(&cf.document)? != cf.inputs {
+    // 걷기가 못 보는 입력은 적어 둔 상태와 지금 상태가 같아야 한다 — 적힌 목록 전체를 다시 잰다(정점 위치만
+    // 다시 재면 정점 없는 입력의 변경을 놓친다). 문서의 정점이 가리키는 그런 파일은 모두 목록에 있어야 한다.
+    let recorded: BTreeSet<PathBuf> = cf.inputs.keys().map(PathBuf::from).collect();
+    if !unwalked_inputs(&cf.document).is_subset(&recorded) {
+        return None;
+    }
+    if unwalked_states(&cf.document, &recorded)? != cf.inputs {
         return None;
     }
     Some(cf.document)
@@ -962,7 +1013,9 @@ fn read_cache(path: &Path, key: u64, root: &Path) -> Option<Document> {
 /// 따라가 분석 대상 저장소가 고른 임의의 파일을 덮어썼다. 같은 디렉터리의 임시 파일에 다 쓴 뒤 이름을 바꿔,
 /// 중단돼도 잘린 JSON이 남지 않는다. 디렉터리를 새로 만들면 `.gitignore`(`*`)를 함께 둔다 — 추적되지 않은
 /// 캐시가 작업 트리를 dirty로 만들어 `graph --out`의 revision이 빠지지 않게 한다.
-fn write_cache(path: &Path, key: u64, doc: &Document) {
+///
+/// `read`는 수확이 읽은 파일 가운데 걷기가 못 보는 것([`unwalked_read_files`])이다 — 지금 상태를 함께 적는다.
+fn write_cache(path: &Path, key: u64, doc: &Document, read: &BTreeSet<PathBuf>) {
     #[derive(serde::Serialize)]
     struct CacheFile<'a> {
         key: &'a str,
@@ -972,7 +1025,7 @@ fn write_cache(path: &Path, key: u64, doc: &Document) {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return;
     };
-    let Some(inputs) = unwalked_fingerprints(doc) else {
+    let Some(inputs) = unwalked_states(doc, read) else {
         return;
     };
     match std::fs::symlink_metadata(parent) {
@@ -1183,12 +1236,6 @@ fn harvest(
     }
     push_skipped_mods(&tree.skipped_mods, &mut limitations);
     push_unloaded_mods(&tree, &mut limitations);
-    if tree.mixed_duplicate_mods > 0 {
-        limitations.push(format!(
-            "{} mod declarations repeat a module name in the other form (inline next to a file module); only the first declaration of each was analyzed",
-            tree.mixed_duplicate_mods
-        ));
-    }
     if !oversized.is_empty() {
         limitations.push(format!(
             "{} module files larger than {} MiB were not read; the items and submodules they \
@@ -1591,6 +1638,18 @@ fn harvest(
     };
     if let Some(k) = sink {
         k.unread_files = oversized.len() + too_deep.len();
+        k.read_files = arena
+            .keys()
+            .chain(&oversized)
+            .chain(&too_deep)
+            .chain(&tree.unread_path_targets)
+            .chain(
+                tree.modules
+                    .values()
+                    .flat_map(|m| std::iter::once(&m.file).chain(&m.extra_files)),
+            )
+            .cloned()
+            .collect();
         if k.want_inputs {
             k.inputs = Some(HarvestInputs {
                 arena: arena.clone(),
@@ -1985,7 +2044,7 @@ fn grow_tree(found: &mut InputTree, root_path: &str, root_file: &Path) -> Result
         if !visited.insert(mp.clone()) {
             continue;
         }
-        let Some(mut groups) = module_items(&found.tree, &found.arena, &mp) else {
+        let Some(mut groups) = module_groups(&found.tree, &found.arena, &mp) else {
             continue;
         };
         // 루트에서는 이 타깃의 루트 파일에 든 선언만 훑는다. lib과 같은 이름의 bin이 함께 쓰는
@@ -1993,11 +2052,23 @@ fn grow_tree(found: &mut InputTree, root_path: &str, root_file: &Path) -> Result
         // 훑으면 그 선언과 하위 트리를 이 타깃의 루트 파일을 조상으로 둔 사슬로 잘못 판정한다
         // (거짓 순환).
         if mp == root_path {
-            groups.retain(|(file, _)| *file == root_file);
+            groups.retain(|g| g.file == root_file);
         }
+        // 묶음마다의 파일·조건·형태를 아이템과 함께 넘긴다 — 갈린 선언 아래의 자식이 제 묶음의 것을 물려받는다.
+        let decls: Vec<modtree::ModDecl<'_>> = groups
+            .iter()
+            .flat_map(|g| {
+                g.items.iter().map(move |item| modtree::ModDecl {
+                    item,
+                    file: &g.file,
+                    cfg: g.cfg.as_deref(),
+                    inline: g.inline,
+                })
+            })
+            .collect();
         for sub in modtree::collect_target_submodules(
             Some(&root_file),
-            &flatten_items(&groups),
+            &decls,
             &mp,
             &mut found.tree,
             &mut found.conditional_mods,
@@ -2119,6 +2190,31 @@ struct ItemGroup {
     /// 이 묶음을 감싼 `mod` 선언이 같은 이름의 다른 선언과 갈려 있을 때 그 선언(과 그런 조상)의 `#[cfg]` —
     /// 아이템이 그 조건을 물려받는다. 선언이 하나뿐이면 None이다(조건은 모듈 정점에 있다).
     cfg: Option<String>,
+    /// 인라인 `mod` 본문인가 — 파일 선언과 인라인 선언이 섞인 모듈에서 자식의 기준 디렉터리를 가른다.
+    inline: bool,
+}
+
+/// 파일 선언과 인라인 선언이 섞인 모듈 `path`(이름 `name`)의 인라인 본문들 — 부모의 묶음마다 찾는다. 그 모듈은
+/// 갈린 선언이니 본문은 늘 제 선언의 조건을 물려받는다.
+fn inline_bodies(parent_groups: &[ItemGroup], name: &str) -> Vec<ItemGroup> {
+    let mut out = Vec::new();
+    for group in parent_groups {
+        for it in group.items {
+            let syn::Item::Mod(m) = it else { continue };
+            let Some((_, content)) = &m.content else {
+                continue;
+            };
+            if m.ident == name {
+                out.push(ItemGroup {
+                    file: group.file.clone(),
+                    items: content,
+                    cfg: modtree::with_import_cfg(&modtree::cfg_of(&m.attrs), &group.cfg),
+                    inline: true,
+                });
+            }
+        }
+    }
+    out
 }
 
 /// [`module_items`]에 묶음마다의 선언 조건을 더한 것. 같은 부모가 같은 이름의 모듈을 두 번 선언하면
@@ -2128,17 +2224,23 @@ fn module_groups(tree: &ModTree, arena: &Arena, path: &str) -> Option<Vec<ItemGr
     let module = tree.modules.get(path)?;
     if module.file_module {
         let files = std::iter::once(&module.file).chain(&module.extra_files);
-        return Some(
-            files
-                .filter_map(|f| {
-                    Some(ItemGroup {
-                        file: f.clone(),
-                        items: arena.get(f).copied()?,
-                        cfg: module.file_cfgs.get(f).cloned().flatten(),
-                    })
+        let mut groups: Vec<ItemGroup> = files
+            .filter_map(|f| {
+                Some(ItemGroup {
+                    file: f.clone(),
+                    items: arena.get(f).copied()?,
+                    cfg: module.file_cfgs.get(f).cloned().flatten(),
+                    inline: false,
                 })
-                .collect(),
-        );
+            })
+            .collect();
+        // 같은 이름의 인라인 선언도 있으면 그 본문도 이 모듈의 묶음이다.
+        if module.inline_dir.is_some() {
+            let (parent, name) = path.rsplit_once("::")?;
+            let parent_groups = module_groups(tree, arena, parent).unwrap_or_default();
+            groups.extend(inline_bodies(&parent_groups, name));
+        }
+        return Some(groups);
     }
     // 인라인 모듈: 같은 파일을 쓰는 파일-모듈 조상까지 올라간다.
     let mut top = path.to_string();
@@ -2157,6 +2259,7 @@ fn module_groups(tree: &ModTree, arena: &Arena, path: &str) -> Option<Vec<ItemGr
             file: module.file.clone(),
             items: arena.get(&module.file).copied()?,
             cfg: None,
+            inline: !top_module.file_module,
         }]
     } else {
         module_groups(tree, arena, &top)?
@@ -2176,6 +2279,7 @@ fn module_groups(tree: &ModTree, arena: &Arena, path: &str) -> Option<Vec<ItemGr
                         file: group.file.clone(),
                         items: content,
                         cfg: group.cfg.clone(),
+                        inline: true,
                     };
                     next.push((inner, modtree::cfg_of(&m.attrs)));
                 }
@@ -2662,7 +2766,7 @@ mod tests {
             b"rustograph-cache-v3-source-identities".as_slice(),
         ] {
             let previous = fingerprint_with_producer(&tmp, &meta, &opts, namespace, None).unwrap();
-            write_cache(&path, previous, &stale);
+            write_cache(&path, previous, &stale, &BTreeSet::new());
             eprintln!(
                 "previous={} key={previous:016x}, current={current:016x}",
                 String::from_utf8_lossy(namespace)
@@ -2671,7 +2775,7 @@ mod tests {
         }
         // 실제 syn 수확을 다시 실행해 교체한다. semantic 엔진의 캐시 통합 검증은 별도다.
         let rebuilt = load_with(&tmp, &meta, &syn_opts).unwrap();
-        write_cache(&path, current, &rebuilt);
+        write_cache(&path, current, &rebuilt, &BTreeSet::new());
         let hit = read_cache(&path, current, &tmp).expect("same producer/input should hit");
         assert_eq!(
             serde_json::to_vec(&hit).unwrap(),
@@ -2726,7 +2830,7 @@ mod tests {
             vec![],
         );
         let path = cache_path(&meta);
-        write_cache(&path, k2, &doc);
+        write_cache(&path, k2, &doc, &BTreeSet::new());
         let got = read_cache(&path, k2, &tmp).expect("cache hit");
         assert_eq!(got.vertices.len(), doc.vertices.len());
         // 다른 키와 손상된 파일은 None — 새 수확으로 넘어간다.
@@ -2893,7 +2997,7 @@ mod tests {
             .any(|v| v.id == "inc_cache::part::before"));
         assert_eq!(unwalked_inputs(&doc).len(), 1);
         let path = cache_path(&meta);
-        write_cache(&path, 7, &doc);
+        write_cache(&path, 7, &doc, &BTreeSet::new());
         assert!(
             read_cache(&path, 7, &root).is_some(),
             "unchanged inputs hit"
@@ -2902,6 +3006,81 @@ mod tests {
         assert!(
             read_cache(&path, 7, &root).is_none(),
             "an edited non-.rs module file must miss"
+        );
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// 캐시는 수확이 읽은 파일을 정점이 없어도 지켜본다. `#[cfg]`로 갈린 `#[path]` 선언의 다른 쪽 파일
+    /// (`real.inc`)이 비어 있으면 그 파일을 가리키는 정점이 없다 — 예전에는 거기에 함수를 더해도 캐시가 적중해
+    /// 새 정점이 빠졌다. `#[path]`가 가리킨 자리에 없던 파일이 생겨도 빗나간다.
+    #[test]
+    fn cache_watches_read_files_without_vertices() {
+        let tmp =
+            std::env::temp_dir().join(format!("rustograph-cache-read-{}", std::process::id()));
+        std::fs::remove_dir_all(&tmp).ok();
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+        std::fs::write(
+            tmp.join("Cargo.toml"),
+            "[package]\nname='read_cache'\nversion='0.1.0'\nedition='2021'\n[workspace]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("src/main.rs"),
+            "#[cfg(test)]\n#[path = \"fake.rs\"]\nmod backend;\n#[cfg(not(test))]\n#[path = \"real.inc\"]\nmod backend;\n#[cfg(feature = \"later\")]\n#[path = \"later.inc\"]\nmod later;\nfn main() {}\n",
+        )
+        .unwrap();
+        std::fs::write(tmp.join("src/fake.rs"), "").unwrap();
+        let real = tmp.join("src/real.inc");
+        std::fs::write(&real, "").unwrap();
+        let meta = cargo_meta::load(&tmp).unwrap();
+        let root = meta.workspace_root.clone();
+        let opts = Options {
+            symbol_level: true,
+            ..Default::default()
+        };
+        let harvested = || {
+            let mut sink = Sink {
+                want_edges: true,
+                ..Default::default()
+            };
+            let (doc, _) = harvest(&tmp, &meta, &opts, Some(&mut sink)).unwrap();
+            (doc, unwalked_read_files(&sink.read_files, &root))
+        };
+        let (doc, read) = harvested();
+        assert!(
+            unwalked_inputs(&doc).is_empty(),
+            "no vertex points at the empty real.inc"
+        );
+        let names: BTreeSet<String> = read
+            .iter()
+            .map(|f| f.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            BTreeSet::from(["later.inc".to_string(), "real.inc".to_string()]),
+            "the walk already folds fake.rs and main.rs"
+        );
+        let path = cache_path(&meta);
+        write_cache(&path, 9, &doc, &read);
+        assert!(
+            read_cache(&path, 9, &root).is_some(),
+            "unchanged inputs hit"
+        );
+
+        std::fs::write(&real, "pub fn added() {}\n").unwrap();
+        assert!(
+            read_cache(&path, 9, &root).is_none(),
+            "an edited input without vertices must miss"
+        );
+        let (doc, read) = harvested();
+        assert!(doc.vertices.iter().any(|v| v.id.ends_with("::added")));
+        write_cache(&path, 9, &doc, &read);
+        assert!(read_cache(&path, 9, &root).is_some());
+
+        std::fs::write(tmp.join("src/later.inc"), "pub fn late() {}\n").unwrap();
+        assert!(
+            read_cache(&path, 9, &root).is_none(),
+            "a #[path] target that did not exist at harvest time must miss once it appears"
         );
         std::fs::remove_dir_all(&tmp).ok();
     }
@@ -2927,7 +3106,7 @@ mod tests {
         let root = tmp.join("ws");
         let path = root.join(".rustograph/semantic-cache.json");
         // 정상 쓰기 — 디렉터리, .gitignore, 임시 파일 없는 캐시.
-        write_cache(&path, 1, &doc);
+        write_cache(&path, 1, &doc, &BTreeSet::new());
         assert!(read_cache(&path, 1, &root).is_some());
         assert_eq!(
             std::fs::read_to_string(root.join(".rustograph/.gitignore")).unwrap(),
@@ -2944,7 +3123,7 @@ mod tests {
         std::fs::write(&victim, &seeded).unwrap();
         std::fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink(&victim, &path).unwrap();
-        write_cache(&path, 2, &doc);
+        write_cache(&path, 2, &doc, &BTreeSet::new());
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), seeded);
         assert!(std::fs::symlink_metadata(&path).unwrap().is_symlink());
         assert!(read_cache(&path, 1, &root).is_none());
@@ -2953,7 +3132,7 @@ mod tests {
         let elsewhere = tmp.join("elsewhere");
         std::fs::create_dir_all(&elsewhere).unwrap();
         std::os::unix::fs::symlink(&elsewhere, root.join(".rustograph")).unwrap();
-        write_cache(&path, 3, &doc);
+        write_cache(&path, 3, &doc, &BTreeSet::new());
         assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
         std::fs::remove_dir_all(&tmp).ok();
     }

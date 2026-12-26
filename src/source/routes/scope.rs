@@ -5,7 +5,7 @@
 //! 모듈의 동명 항목으로 바뀌어, 실제로 등록되지 않은 경로와 핸들러가 `dynamic: false`로
 //! 나간다. 이 모듈은 블록마다 프레임을 쌓아 가장 안쪽 바인딩부터 찾는다.
 
-use super::common::{is_test_item, str_lit, Imports};
+use super::common::{is_test_item, local_const_decls, str_lit, Imports};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// 지역 이름 하나가 뜻하는 것.
@@ -76,6 +76,10 @@ impl<V: Clone> Scopes<V> {
     /// 위치와 무관하게 블록 전체에서 보인다.
     pub fn push_block(&mut self, stmts: &[syn::Stmt]) {
         let mut frame = Frame::default();
+        // 같은 이름이 `#[cfg]`로 갈려 두 번 나오거나 하나뿐인 선언이 조건부면 값을 확정하지 않는다 — 조건이
+        // 꺼진 빌드에서 그 이름은 다른 선언이나 바깥의 같은 이름이다. 이름은 가려 둔다.
+        let decls = local_const_decls(stmts);
+        let sole = |name: &str| decls.get(name) == Some(&(1, true));
         for stmt in stmts {
             let syn::Stmt::Item(item) = stmt else {
                 continue;
@@ -83,26 +87,21 @@ impl<V: Clone> Scopes<V> {
             match item {
                 syn::Item::Use(u) => frame.uses.add(u),
                 syn::Item::Const(c) if !is_test_item(&c.attrs) => {
-                    // 같은 이름이 `#[cfg]`로 갈려 두 번 나오면 값을 확정하지 않는다.
-                    let slot = match (
-                        str_lit(&c.expr),
-                        frame.vars.contains_key(&c.ident.to_string()),
-                    ) {
-                        (Some((v, _)), false) => Slot::Str(v),
+                    let name = c.ident.to_string();
+                    let slot = match str_lit(&c.expr) {
+                        Some((v, _)) if sole(&name) => Slot::Str(v),
                         _ => Slot::Opaque,
                     };
-                    frame.vars.insert(c.ident.to_string(), slot);
+                    frame.vars.insert(name, slot);
                 }
                 syn::Item::Static(s) if !is_test_item(&s.attrs) => {
                     let fixed = matches!(s.mutability, syn::StaticMutability::None);
-                    let slot = match (
-                        str_lit(&s.expr),
-                        frame.vars.contains_key(&s.ident.to_string()),
-                    ) {
-                        (Some((v, _)), false) if fixed => Slot::Str(v),
+                    let name = s.ident.to_string();
+                    let slot = match str_lit(&s.expr) {
+                        Some((v, _)) if fixed && sole(&name) => Slot::Str(v),
                         _ => Slot::Opaque,
                     };
-                    frame.vars.insert(s.ident.to_string(), slot);
+                    frame.vars.insert(name, slot);
                 }
                 syn::Item::Fn(f) => {
                     frame.vars.insert(f.sig.ident.to_string(), Slot::Opaque);

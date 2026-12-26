@@ -5,7 +5,7 @@
 //! 호출 사실을 낸다. 해석은 구문 수준이다 — 증명하지 못한 값은 [`Origin`]을 단
 //! 값 조각으로 남고, 조립 규칙(`compose`)이 dynamic으로 판정한다.
 
-use super::super::common::{is_test_item, Ctx, Imports, Loc};
+use super::super::common::{is_test_item, local_const_decls, Ctx, Imports, Loc};
 use super::super::compose::{Origin, Outcome, PathAnchor, Piece, UrlVal};
 use super::super::flow::{is_select, SelectArms};
 use super::super::wrappers::{self, ArgValue, CallArg, Wrapper, WrapperKind};
@@ -247,6 +247,8 @@ impl Val {
 #[derive(Clone, Debug)]
 pub(super) struct CallSite {
     pub loc: Loc,
+    /// 이 호출을 읽은 모듈 — 같은 파일을 두 모듈로 실으면 호출은 모듈마다 하나씩이고 소유 정점도 따로다.
+    pub module: String,
     /// None이면 `methodDynamic`.
     pub method: Option<String>,
     pub outcome: Outcome,
@@ -414,26 +416,57 @@ struct Binding {
 struct Env {
     scopes: Vec<BTreeMap<String, Binding>>,
     uses: Vec<Imports>,
+    /// 스코프마다, 선언이 `#[cfg]`에 달려 값을 확정하지 않은 지역 `const`·`static` 이름 — 그 이름을 읽으면
+    /// 한계로 센다.
+    cfg_split: Vec<BTreeSet<String>>,
 }
 
 impl Env {
     fn push(&mut self) {
         self.scopes.push(BTreeMap::new());
         self.uses.push(Imports::default());
+        self.cfg_split.push(BTreeSet::new());
     }
 
     fn pop(&mut self) {
         self.scopes.pop();
         self.uses.pop();
+        self.cfg_split.pop();
     }
 
     fn bind(&mut self, name: String, b: Binding) {
         if self.scopes.is_empty() {
             self.push();
         }
+        // 같은 스코프의 새 바인딩(`let`)은 앞의 조건부 상수를 가린다.
+        if let Some(split) = self.cfg_split.last_mut() {
+            split.remove(&name);
+        }
         if let Some(top) = self.scopes.last_mut() {
             top.insert(name, b);
         }
+    }
+
+    /// 값을 모르는 조건부 지역 상수 `name`을 가장 안쪽 스코프에 묶는다.
+    fn bind_cfg_split(&mut self, name: String, ty: Option<String>) {
+        let b = Binding {
+            val: Val::unknown(),
+            ty,
+        };
+        self.bind(name.clone(), b);
+        if let Some(split) = self.cfg_split.last_mut() {
+            split.insert(name);
+        }
+    }
+
+    /// `name`의 가장 안쪽 바인딩이 조건부 지역 상수인가.
+    fn is_cfg_split(&self, name: &str) -> bool {
+        self.scopes
+            .iter()
+            .zip(&self.cfg_split)
+            .rev()
+            .find(|(scope, _)| scope.contains_key(name))
+            .is_some_and(|(_, split)| split.contains(name))
     }
 
     fn add_use(&mut self, u: &syn::ItemUse) {
@@ -540,7 +573,7 @@ impl Scanner<'_, '_> {
         self.in_wrapper = self
             .sh
             .ctx
-            .owner_of(&own)
+            .owner_in(&own, &self.module)
             .is_some_and(|id| self.sh.fn_wrappers.contains_key(&id));
         self.env.push();
         for input in &sig.inputs {
@@ -852,6 +885,13 @@ impl Scanner<'_, '_> {
     fn eval_path(&self, segs: &[String], depth: usize) -> Val {
         if let [one] = segs {
             if let Some(b) = self.env.get(one) {
+                if self.env.is_cfg_split(one) {
+                    self.sh
+                        .out
+                        .borrow_mut()
+                        .unstable_consts
+                        .insert(format!("{}::{{local}}::{one}", self.module));
+                }
                 return b.val.clone();
             }
         }
@@ -1193,6 +1233,7 @@ impl Scanner<'_, '_> {
                 file: self.file.clone(),
                 span,
             },
+            module: self.module.clone(),
             method,
             outcome,
             base_ref,
@@ -1563,7 +1604,13 @@ impl Scanner<'_, '_> {
 
     /// 블록 안의 항목을 미리 올린다 — 지역 `fn`·`const`·`static`·`use`는 블록 전체에서
     /// 모듈의 동명 항목을 가린다.
+    ///
+    /// 지역 `const`·`static`의 값은 테스트가 아닌 선언이 하나이고 무조건일 때만 확정한다. `#[cfg(unix)]`와
+    /// `#[cfg(windows)]`로 갈린 같은 이름의 마지막 선언을 고르면 다른 타깃의 URL이 사실이 되고, 하나뿐인
+    /// `#[cfg(unix)]` 선언도 unix가 아닌 빌드에서는 바깥의 같은 이름에 자리를 내준다.
     fn hoist_items(&mut self, b: &syn::Block) {
+        let decls = local_const_decls(&b.stmts);
+        let sole = |name: &str| decls.get(name) == Some(&(1, true));
         for stmt in &b.stmts {
             let syn::Stmt::Item(item) = stmt else {
                 continue;
@@ -1578,13 +1625,24 @@ impl Scanner<'_, '_> {
                     },
                 ),
                 syn::Item::Const(c) if !is_test_item(&c.attrs) => {
+                    let name = c.ident.to_string();
+                    if !sole(&name) {
+                        let ty = self.resolve_type(&c.ty);
+                        self.env.bind_cfg_split(name, ty);
+                        continue;
+                    }
                     let b = Binding {
                         val: self.eval(&c.expr),
                         ty: self.resolve_type(&c.ty),
                     };
-                    self.env.bind(c.ident.to_string(), b);
+                    self.env.bind(name, b);
                 }
                 syn::Item::Static(st) if !is_test_item(&st.attrs) => {
+                    if !sole(&st.ident.to_string()) {
+                        let ty = self.resolve_type(&st.ty);
+                        self.env.bind_cfg_split(st.ident.to_string(), ty);
+                        continue;
+                    }
                     let fixed = matches!(st.mutability, syn::StaticMutability::None);
                     let b = Binding {
                         val: if fixed {

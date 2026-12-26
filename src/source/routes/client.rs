@@ -325,7 +325,7 @@ fn coverage(members: &[Member], c: &Collected) -> Vec<String> {
     }
     if !c.unstable_consts.is_empty() {
         out.push(format!(
-            "route-call-coverage: {} constant(s) or static(s) used in a URL have cfg-dependent declarations or are `static mut` ({}); their value is not folded and the calls keep pathAnchor base",
+            "route-call-coverage: {} constant(s) or static(s) used in a URL have cfg-dependent declarations or are `static mut` ({}); their value is not folded and the calls keep pathAnchor base or are dynamic",
             c.unstable_consts.len(),
             c.unstable_consts
                 .iter()
@@ -407,7 +407,7 @@ fn facts(
             unlocated += 1;
             continue;
         };
-        let symbol = ctx.owner_of(&c.loc).map(|id| FactSymbol {
+        let symbol = ctx.owner_in(&c.loc, &c.module).map(|id| FactSymbol {
             qualified_name: id.clone(),
             usr: id,
         });
@@ -479,7 +479,17 @@ fn to_fact(
 }
 
 /// 사실의 결정적 정렬 키.
-fn fact_key(f: &CallFact) -> (String, u32, u32, Option<String>, Option<String>, bool) {
+fn fact_key(
+    f: &CallFact,
+) -> (
+    String,
+    u32,
+    u32,
+    Option<String>,
+    Option<String>,
+    bool,
+    Option<String>,
+) {
     (
         f.location.path.clone(),
         f.location.line,
@@ -487,5 +497,7 @@ fn fact_key(f: &CallFact) -> (String, u32, u32, Option<String>, Option<String>, 
         f.method.clone(),
         f.channel.clone(),
         f.dynamic,
+        // 같은 파일을 두 모듈로 실으면 같은 자리의 호출이 함수마다 하나씩이다 — 소유 정점이 다르면 다른 사실이다.
+        f.symbol.as_ref().map(|s| s.usr.clone()),
     )
 }

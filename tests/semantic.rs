@@ -1057,6 +1057,53 @@ fn name_fan_out_stays_within_the_calling_crates_dependencies() {
     );
 }
 
+/// 캐시 유무에 따라 정점이 달라지지 않는다. `#[cfg]`로 갈린 `#[path]` 선언의 두 파일이 비어 있을 때 만든
+/// 캐시는, 정점이 없던 `real.inc`에 함수를 더한 뒤 적중하면 안 된다 — 예전에는 `--no-cache`에만 `added`가 있었다.
+#[test]
+fn semantic_cache_misses_when_a_read_file_without_vertices_changes() {
+    let dir = std::env::temp_dir().join(format!("rustograph-sem-readcache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname='semread'\nversion='0.1.0'\nedition='2021'\n[workspace]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/main.rs"),
+        "#[cfg(test)]\n#[path = \"fake.rs\"]\nmod backend;\n#[cfg(not(test))]\n#[path = \"real.inc\"]\nmod backend;\nfn main() {}\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("src/fake.rs"), "").unwrap();
+    std::fs::write(dir.join("src/real.inc"), "").unwrap();
+    let load = |cache: bool| {
+        source::load(
+            &dir,
+            &Options {
+                symbol_level: true,
+                semantic: true,
+                cache,
+                ..Default::default()
+            },
+        )
+    };
+    let has_added = |d: &Document| d.vertices.iter().any(|v| v.id.ends_with("::added"));
+    let first = load(true);
+    let cache_file = dir.join(".rustograph/semantic-cache.json");
+    let cached = cache_file.is_file();
+    std::fs::write(dir.join("src/real.inc"), "pub fn added() {}\n").unwrap();
+    let (again, fresh) = (load(true), load(false));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!has_added(&first.unwrap()));
+    assert!(cached, "the first run writes the cache");
+    assert!(
+        has_added(&fresh.unwrap()),
+        "--no-cache sees the new function"
+    );
+    assert!(has_added(&again.unwrap()), "the cached run must see it too");
+}
+
 /// `--target`은 의미 해석에도 닿는다 — 호스트 설정으로 푼 본문을 다른 타깃의 확정 간선으로 쓰지 않는다.
 /// `#[cfg(unix)] use u::pick;`과 windows 쪽이 갈린 호출은 요청한 타깃의 대안에 붙는다. 예전에는 타깃을 주어도
 /// 호스트의 `pick` 하나만 조건 없이 확정했고, 두 함수가 모두 무조건부라 사후 타깃 필터로도 고쳐지지 않았다.

@@ -27,8 +27,9 @@ pub(super) struct Loc {
 pub(super) enum Handler {
     /// 그래프 정점 ID로 해석된 함수·메서드.
     Usr(String),
-    /// 클로저 핸들러 — usr는 감싸는 정점으로 근사하고 한계로 센다.
-    Closure(Loc),
+    /// 클로저 핸들러 — usr는 감싸는 정점으로 근사하고 한계로 센다. 뒤는 그 클로저를 읽은 모듈이다(같은 파일을
+    /// 두 모듈로 실으면 감싸는 정점이 모듈마다 따로다).
+    Closure(Loc, String),
     /// 서비스·팩토리 호출 등 정점으로 해석하지 못한 핸들러.
     Unknown,
 }
@@ -144,6 +145,12 @@ thread_local! {
     static EXAMINED_IDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// [`OwnerIndex::innermost`]가 살핀 범위 수 — 호출마다 파일의 범위를 모두 훑지 않는지 본다.
+    static EXAMINED_SPANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// 테스트용 — 이 스레드에서 지금까지 `resolve_vertex`가 살핀 정점 ID 수.
 #[cfg(test)]
 fn examined_ids() -> usize {
@@ -157,8 +164,64 @@ pub(super) struct Ctx<'a> {
     /// 문서 경로의 기준(정규화된 워크스페이스 루트).
     pub root: PathBuf,
     sources: RefCell<BTreeMap<PathBuf, Option<String>>>,
-    owners: BTreeMap<PathBuf, Vec<(std::ops::Range<usize>, String)>>,
+    owners: BTreeMap<PathBuf, OwnerIndex>,
     consts: BTreeMap<String, ConstDef>,
+}
+
+/// 파일 하나의 정점 범위 색인 — 바이트 자리를 감싸는 가장 안쪽 정점을 이진 탐색과 조상 사슬로 찾는다.
+///
+/// 예전에는 호출마다 그 파일의 범위를 모두 훑어, 호출과 정점이 함께 많은 파일에서 제곱으로 늘었다. 범위는
+/// AST의 것이라 서로 겹치지 않거나 한쪽이 다른 쪽을 감싼다. 같은 파일을 두 모듈로 실으면
+/// (`#[path = "same.rs"] mod a;`와 `mod b;`) 같은 범위를 두 정점이 나눠 가진다.
+struct OwnerIndex {
+    /// (시작, 끝의 역순, ID) 순 — 감싸는 범위가 감싸인 범위보다 앞에 온다.
+    spans: Vec<(std::ops::Range<usize>, String)>,
+    /// 자리마다 그 범위를 감싸는 가장 가까운 범위의 자리(같은 범위도 감싼다고 본다).
+    parents: Vec<Option<usize>>,
+}
+
+impl OwnerIndex {
+    fn new(mut spans: Vec<(std::ops::Range<usize>, String)>) -> OwnerIndex {
+        spans.sort_by(|(ra, ia), (rb, ib)| {
+            (ra.start, std::cmp::Reverse(ra.end), ia).cmp(&(
+                rb.start,
+                std::cmp::Reverse(rb.end),
+                ib,
+            ))
+        });
+        let mut parents = Vec::with_capacity(spans.len());
+        let mut open: Vec<usize> = Vec::new();
+        for (range, _) in &spans {
+            while open.last().is_some_and(|&top| spans[top].0.end < range.end) {
+                open.pop();
+            }
+            parents.push(open.last().copied());
+            open.push(parents.len() - 1);
+        }
+        OwnerIndex { spans, parents }
+    }
+
+    /// `byte`를 감싸는 가장 안쪽 범위의 정점들 — 그 범위를 나눠 가진 정점이 여럿이면 모두(ID 내림차순).
+    fn innermost(&self, byte: usize) -> Vec<&str> {
+        let upto = self.spans.partition_point(|(r, _)| r.start <= byte);
+        let mut at = upto.checked_sub(1);
+        while let Some(i) = at {
+            #[cfg(test)]
+            EXAMINED_SPANS.with(|c| c.set(c.get() + 1));
+            if byte < self.spans[i].0.end {
+                break;
+            }
+            at = self.parents[i];
+        }
+        let mut out = Vec::new();
+        let Some(first) = at else { return out };
+        let range = &self.spans[first].0;
+        while let Some(i) = at.filter(|&i| self.spans[i].0 == *range) {
+            out.push(self.spans[i].1.as_str());
+            at = self.parents[i];
+        }
+        out
+    }
 }
 
 /// 모듈 수준 `const` 하나의 테스트가 아닌 선언들 — `#[cfg]`로 갈린 동명 선언이 모두 남는다.
@@ -177,15 +240,19 @@ impl<'a> Ctx<'a> {
     /// 수확 산출물로 문맥을 만든다. 정점 범위는 그래프에 실제로 있는 ID만 담는다.
     pub fn new(parts: &'a Parts, root: PathBuf) -> Ctx<'a> {
         let ids: BTreeSet<&str> = parts.vertex_ids.iter().map(String::as_str).collect();
-        let mut owners: BTreeMap<PathBuf, Vec<(std::ops::Range<usize>, String)>> = BTreeMap::new();
+        let mut spans: BTreeMap<PathBuf, Vec<(std::ops::Range<usize>, String)>> = BTreeMap::new();
         for sp in &parts.spans {
             if ids.contains(sp.id.as_str()) && !sp.range.is_empty() {
-                owners
+                spans
                     .entry(sp.file.clone())
                     .or_default()
                     .push((sp.range.clone(), sp.id.clone()));
             }
         }
+        let owners = spans
+            .into_iter()
+            .map(|(file, spans)| (file, OwnerIndex::new(spans)))
+            .collect();
         let mut ctx = Ctx {
             parts,
             ids,
@@ -341,6 +408,30 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// 정점 ID가 정의마다 따로인 모듈 수준 함수(`#[cfg]`로 갈린 모듈·함수의 것)의 정점 — 테스트가 아닌 정의가
+    /// 하나뿐일 때 그 정의의 정점이다. `#[cfg(test)] mod api`와 `#[cfg(not(test))] mod api`가 함께 있으면
+    /// `api::h`라는 ID의 정점은 없지만, 문서가 싣는 운영 선언의 핸들러는 하나로 정해진다.
+    pub fn sole_fn_vertex(&self, module: &str, segs: &[String]) -> Option<String> {
+        let id = self.resolve_item(module, segs)?;
+        let (owner, name) = id.rsplit_once("::")?;
+        if self.module_is_test(owner) {
+            return None;
+        }
+        let mut sites = Vec::new();
+        for (file, items) in self.parts.module_items(owner) {
+            for item in items {
+                if let syn::Item::Fn(f) = item {
+                    if f.sig.ident == name && !is_test_item(&f.attrs) {
+                        sites.push((file.clone(), f.sig.ident.span()));
+                    }
+                }
+            }
+        }
+        let [(file, span)] = <[(PathBuf, Span); 1]>::try_from(sites).ok()?;
+        let vertex = self.owner_of(&Loc { file, span })?;
+        vertex.ends_with(&format!("::{name}")).then_some(vertex)
+    }
+
     /// 경로가 가리키는 `&str` 상수의 리터럴 값이다. `#[cfg]`로 갈린 선언의 값이 서로
     /// 다르거나 하나라도 리터럴이 아니면 None이다 — 한쪽만 확정하면 다른 조건에서 틀린다.
     pub fn const_str(&self, module: &str, segs: &[String]) -> Option<String> {
@@ -364,15 +455,26 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    /// 바이트 오프셋을 감싸는 가장 안쪽 정점 — 클로저 핸들러의 usr 근사다.
+    /// 바이트 오프셋을 감싸는 가장 안쪽 정점 — 클로저 핸들러의 usr 근사다. 그 범위를 여러 정점이 나눠 가지면
+    /// ID가 가장 앞선 것이다 — 읽은 모듈을 알면 [`Ctx::owner_in`]을 쓴다.
     pub fn owner_of(&self, loc: &Loc) -> Option<String> {
         let byte = loc.span.byte_range().start;
-        self.owners
-            .get(&loc.file)?
+        let hits = self.owners.get(&loc.file)?.innermost(byte);
+        hits.into_iter().min().map(str::to_string)
+    }
+
+    /// [`Ctx::owner_of`]와 같되, 그 범위를 여러 정점이 나눠 가지면 `module` 아래의 정점을 고른다. 같은 파일을
+    /// 두 모듈로 실으면(`#[path = "same.rs"] mod a;`와 `mod b;`) 스캐너는 그 파일을 모듈마다 한 번씩 읽는다 —
+    /// 자리만으로 고르면 `b`로 읽은 호출도 `a::read`의 것이 돼 `b::read`의 사실이 사라진다.
+    pub fn owner_in(&self, loc: &Loc, module: &str) -> Option<String> {
+        let byte = loc.span.byte_range().start;
+        let hits = self.owners.get(&loc.file)?.innermost(byte);
+        let prefix = format!("{module}::");
+        let mine = hits
             .iter()
-            .filter(|(r, _)| r.start <= byte && byte < r.end)
-            .min_by(|(ra, ia), (rb, ib)| (ra.len(), ia).cmp(&(rb.len(), ib)))
-            .map(|(_, id)| id.clone())
+            .filter(|id| **id == module || id.starts_with(&prefix))
+            .min();
+        mine.or(hits.iter().min()).map(|id| id.to_string())
     }
 
     /// 계약의 위치(루트 기준 경로, 1 기반 줄, UTF-8 바이트 열)다.
@@ -431,6 +533,36 @@ impl<'a> Ctx<'a> {
 /// 같은 판정([`crate::cfgeval::Facts::test_off`])을 쓴다.
 pub(super) fn cfg_is_test_only(cfg: &str) -> bool {
     crate::cfgeval::eval(cfg, &crate::cfgeval::Facts::test_off()) == Some(false)
+}
+
+/// 테스트가 아닌 모든 빌드에 있는 항목인가 — `#[cfg]`가 없거나 `not(test)`처럼 테스트 밖에서 늘 참이다.
+///
+/// 함수 안의 `#[cfg(unix)] const URL`은 unix가 아닌 빌드에서 바깥의 같은 이름을 가리지 않는다 — 조건을 증명하지
+/// 못한 지역 선언의 값을 확정하면 다른 빌드의 요청·경로를 사실로 낸다.
+pub(super) fn is_unconditional(attrs: &[syn::Attribute]) -> bool {
+    crate::modtree::cfg_of(attrs).is_none_or(|cfg| {
+        crate::cfgeval::eval(&cfg, &crate::cfgeval::Facts::test_off()) == Some(true)
+    })
+}
+
+/// 블록이 직접 선언한 테스트가 아닌 `const`·`static` 이름마다의 선언 수와, 그 선언이 모두 무조건인가.
+/// 값을 확정해도 되는 이름은 선언이 하나이고 무조건인 것뿐이다 — 선언 순서와 무관하게 먼저 센다.
+pub(super) fn local_const_decls(stmts: &[syn::Stmt]) -> BTreeMap<String, (usize, bool)> {
+    let mut out: BTreeMap<String, (usize, bool)> = BTreeMap::new();
+    for stmt in stmts {
+        let (ident, attrs) = match stmt {
+            syn::Stmt::Item(syn::Item::Const(c)) => (&c.ident, &c.attrs),
+            syn::Stmt::Item(syn::Item::Static(s)) => (&s.ident, &s.attrs),
+            _ => continue,
+        };
+        if is_test_item(attrs) {
+            continue;
+        }
+        let entry = out.entry(ident.to_string()).or_insert((0, true));
+        entry.0 += 1;
+        entry.1 &= is_unconditional(attrs);
+    }
+    out
 }
 
 /// 테스트 항목(`#[test]`·`#[tokio::test]`·`#[actix_web::test]`·테스트 전용 `#[cfg]`)인가.
@@ -731,7 +863,7 @@ pub(super) fn pat_ident(p: &syn::Pat) -> Option<String> {
 #[derive(Clone, Debug)]
 pub(super) enum HandlerRef {
     Path { module: String, segs: Vec<String> },
-    Closure(Loc),
+    Closure(Loc, String),
     Unknown,
 }
 
@@ -739,11 +871,16 @@ impl HandlerRef {
     /// 정점 ID로 해석한다 — 못 하면 Unknown(usr 없음).
     pub fn resolve(&self, ctx: &Ctx) -> Handler {
         match self {
-            HandlerRef::Path { module, segs } => match ctx.resolve_vertex(module, segs) {
-                Some(id) => Handler::Usr(id),
-                None => Handler::Unknown,
-            },
-            HandlerRef::Closure(l) => Handler::Closure(l.clone()),
+            HandlerRef::Path { module, segs } => {
+                let vertex = ctx
+                    .resolve_vertex(module, segs)
+                    .or_else(|| ctx.sole_fn_vertex(module, segs));
+                match vertex {
+                    Some(id) => Handler::Usr(id),
+                    None => Handler::Unknown,
+                }
+            }
+            HandlerRef::Closure(l, module) => Handler::Closure(l.clone(), module.clone()),
             HandlerRef::Unknown => Handler::Unknown,
         }
     }
@@ -778,10 +915,13 @@ pub(super) fn handler_ref<V: Clone>(
         syn::Expr::Paren(p) => handler_ref(scopes, module, file, &p.expr),
         syn::Expr::Group(g) => handler_ref(scopes, module, file, &g.expr),
         syn::Expr::Reference(r) => handler_ref(scopes, module, file, &r.expr),
-        syn::Expr::Closure(c) => HandlerRef::Closure(Loc {
-            file: file.to_path_buf(),
-            span: c.span(),
-        }),
+        syn::Expr::Closure(c) => HandlerRef::Closure(
+            Loc {
+                file: file.to_path_buf(),
+                span: c.span(),
+            },
+            module.to_string(),
+        ),
         _ => HandlerRef::Unknown,
     }
 }
@@ -918,6 +1058,47 @@ mod tests {
         );
         assert_eq!(order_group("actix:", "a::b"), "actix:a::b");
         assert_eq!(take_utf16("a\u{10300}b", 2), "a");
+    }
+
+    /// 범위 색인은 모든 범위를 훑던 예전 판정(가장 짧은 범위, 같으면 앞선 ID)과 같은 정점을 고르고, 조회 하나가
+    /// 살피는 범위는 중첩 깊이에 묶인다 — 형제 정점이 아무리 많아도 늘지 않는다.
+    #[test]
+    fn owner_index_matches_the_linear_scan_without_scanning_siblings() {
+        // 모듈 하나(0..40_010) 안에 형제 함수 2,000개(각 20바이트, 그 안에 중첩 함수 하나)와 같은 범위를 나눠
+        // 가진 두 정점.
+        let mut spans = vec![(0..40_010, "m".to_string())];
+        for i in 0..2_000usize {
+            let start = i * 20;
+            spans.push((start..start + 18, format!("m::f{i}")));
+            spans.push((start + 5..start + 10, format!("m::f{i}::inner")));
+        }
+        spans.push((40_000..40_008, "b::read".to_string()));
+        spans.push((40_000..40_008, "a::read".to_string()));
+        let linear = |byte: usize| {
+            spans
+                .iter()
+                .filter(|(r, _)| r.start <= byte && byte < r.end)
+                .min_by(|(ra, ia), (rb, ib)| (ra.len(), ia).cmp(&(rb.len(), ib)))
+                .map(|(_, id)| id.as_str())
+        };
+        let index = OwnerIndex::new(spans.clone());
+        let before = EXAMINED_SPANS.with(std::cell::Cell::get);
+        let probes: Vec<usize> = (0..40_020).step_by(3).collect();
+        for &byte in &probes {
+            assert_eq!(
+                index.innermost(byte).into_iter().min(),
+                linear(byte),
+                "{byte}"
+            );
+        }
+        let examined = EXAMINED_SPANS.with(std::cell::Cell::get) - before;
+        assert!(
+            examined <= probes.len() * 3,
+            "{examined} spans examined for {} lookups",
+            probes.len()
+        );
+        assert_eq!(index.innermost(40_003), ["b::read", "a::read"]);
+        assert!(index.innermost(50_000).is_empty());
     }
 
     /// 의존 없는 임시 크레이트 `app`(lib.rs 하나) — 자기 `[workspace]`라 바깥 워크스페이스에

@@ -337,7 +337,7 @@ fn assemble(
             Handler::Usr(id) => Some(id.clone()),
             // 감싸는 정점을 찾은 클로저만 근사 usr 한계로 센다 — 못 찾으면 usr가 없는
             // 핸들러와 같다.
-            Handler::Closure(l) => match ctx.owner_of(l) {
+            Handler::Closure(l, module) => match ctx.owner_in(l, module) {
                 Some(id) => {
                     closures += 1;
                     Some(id)

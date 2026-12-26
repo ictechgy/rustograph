@@ -468,6 +468,49 @@ pub async fn run() {{
     }
 }
 
+/// 함수 안의 `#[cfg]` 상수도 같다 — 갈린 선언은 물론, 하나뿐인 `#[cfg(unix)]` 선언도 unix가 아닌 빌드에서는
+/// 모듈의 같은 이름에 자리를 내주므로 값을 확정하지 않는다. `#[cfg(not(test))]`는 테스트 밖에서 늘 참이다.
+#[test]
+fn local_cfg_constants_are_not_folded_without_proof() {
+    for (first, second) in [("unix", "windows"), ("windows", "unix")] {
+        let d = axum(
+            "localcfg",
+            &format!(
+                r#"{AXUM_HEAD}
+const P: &str = "/outer";
+pub async fn split() {{
+    #[cfg({first})] const P: &str = "/{first}";
+    #[cfg({second})] const P: &str = "/{second}";
+    axum::serve(listener(), Router::new().route(P, get(h))).await;
+}}
+pub async fn single() {{
+    #[cfg(unix)] const P: &str = "/single-unix";
+    axum::serve(listener(), Router::new().route(P, get(h))).await;
+}}
+pub async fn proven() {{
+    #[cfg(not(test))] const P: &str = "/proven";
+    #[cfg(test)] const P: &str = "/mock";
+    axum::serve(listener(), Router::new().route(P, get(h))).await;
+}}
+"#
+            ),
+        );
+        for channel in ["/unix", "/windows", "/single-unix", "/outer", "/mock"] {
+            lacks_channel(&d, channel);
+        }
+        has(&d, "GET /proven root strict app::h");
+        let r = rows(&d);
+        assert_eq!(
+            r.iter()
+                .filter(|x| x.starts_with("GET P ") && x.contains(" dynamic"))
+                .count(),
+            2,
+            "{r:#?}"
+        );
+        limited(&d, "route-coverage: a route path at");
+    }
+}
+
 /// `#[cfg]`로 갈린 동명 함수는 둘 다 평가한다 — 마지막 정의만 남기지 않는다.
 #[test]
 fn cfg_split_functions_are_all_evaluated() {
@@ -486,6 +529,76 @@ pub async fn run() {{ axum::serve(listener(), app()).await; }}
     has(&d, "GET /with-a root strict app::h");
     has(&d, "GET /without-a root strict app::h");
     limited(&d, "cfg-dependent definitions");
+}
+
+/// 같은 이름의 `#[cfg(not(test))] mod api`와 `#[cfg(test)] mod api`는 한 모듈로 합쳐지고 모듈 정점의 조건이
+/// 빈다 — 선언(묶음)마다의 조건을 보지 않으면 테스트 선언의 라우트·상수·임포트가 `tests: excluded`인 문서에
+/// 실린다. 테스트 선언에만 있는 하위 모듈도 같다. 선언 순서와 무관하다.
+#[test]
+fn cfg_split_modules_drop_the_test_declaration() {
+    let prod = r#"
+#[cfg(not(test))]
+mod api {
+    use axum::{routing::get, Router};
+    const P: &str = "/live";
+    async fn h() {}
+    pub fn app() -> Router { Router::new().route(P, get(h)) }
+}
+"#;
+    let test = r#"
+#[cfg(test)]
+mod api {
+    use axum::{routing::post as get, Router};
+    const P: &str = "/fixture";
+    async fn h() {}
+    pub fn app() -> Router { Router::new().route(P, get(h)).merge(deep::more()) }
+    pub mod deep {
+        use axum::{routing::get, Router};
+        async fn h() {}
+        pub fn more() -> Router { Router::new().route("/deep-fixture", get(h)) }
+        pub async fn run() { axum::serve(super::super::listener(), more()).await; }
+    }
+}
+"#;
+    let rest =
+        "fn listener() {}\npub async fn run() { axum::serve(listener(), api::app()).await; }\n";
+    for (tag, first, second) in [("cfgmod", prod, test), ("cfgmodrev", test, prod)] {
+        let d = axum(tag, &format!("{first}{second}{rest}"));
+        lacks_channel(&d, "/fixture");
+        lacks_channel(&d, "/deep-fixture");
+        let r = rows(&d);
+        assert_eq!(r.len(), 1, "{tag}: {r:#?}");
+        // 갈린 모듈의 정점 ID는 선언마다 따로다(`api::@..::h`) — 운영 선언의 핸들러 하나로 정해진다.
+        assert!(
+            r[0].starts_with("GET /live root strict app::api::@") && r[0].ends_with("::h"),
+            "{tag}: {r:#?}"
+        );
+        assert!(
+            !r.iter().any(|x| x.contains(" dynamic")),
+            "{tag}: the production constant and import are the only ones: {r:#?}"
+        );
+    }
+}
+
+/// 같은 파일을 두 모듈로 실으면 그 파일의 클로저 핸들러는 모듈마다의 함수가 감싼다 — 자리만으로 고르면 두
+/// 등록이 모두 `a::app`의 것이 된다.
+#[test]
+fn one_file_mounted_as_two_modules_keeps_both_closure_owners() {
+    let dir = temp_crate(
+        "samefile",
+        &[("axum", "0.8.9")],
+        "#[path = \"same.rs\"]\npub mod a;\n#[path = \"same.rs\"]\npub mod b;\n",
+    );
+    std::fs::write(
+        dir.join("app/src/same.rs"),
+        "use axum::{routing::get, Router};\nfn listener() {}\npub async fn app() {\n    let r = Router::new().route(\"/shared\", get(|| async {}));\n    axum::serve(listener(), r).await;\n}\n",
+    )
+    .unwrap();
+    let d = routes::routes(&dir, "test", &RouteOptions { framework: None }).expect("routes");
+    let _ = std::fs::remove_dir_all(&dir);
+    let d = serde_json::to_value(&d).expect("serializes");
+    has(&d, "GET /shared root strict app::a::app");
+    has(&d, "GET /shared root strict app::b::app");
 }
 
 // ── 동사 ───────────────────────────────────────────────
