@@ -1,0 +1,463 @@
+//! `rustograph routes --role client` 건전성 회귀 — 증명되지 않은 값을 확정 사실로 내지 않는다.
+//!
+//! 각 테스트는 실제 요청과 다른 `dynamic: false` 사실이 나오던 입력이다: `#[cfg]`로 갈린
+//! 상수, 지역 이름에 가려진 API, 실제 호출 대상이 아닌 래퍼, 목록에 없던 수정 메서드,
+//! 분해 대입, 가지 안의 가림, let 체인, 타입 별칭 생성자, 파서가 거부하는 authority.
+
+use rustograph::source::routes::client::{client_routes, ClientOptions};
+use rustograph::source::routes::wrappers;
+use serde_json::Value;
+use std::path::PathBuf;
+
+/// 임시 워크스페이스 — 끝나면 지운다.
+struct Crate {
+    dir: PathBuf,
+}
+
+impl Crate {
+    fn new(tag: &str, src: &str) -> Crate {
+        let dir =
+            std::env::temp_dir().join(format!("rg-client-sound-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("ws/app/src")).unwrap();
+        let mut deps = String::new();
+        for (name, version) in [
+            ("reqwest", "0.13.5"),
+            ("serde", "1.0.0"),
+            ("tokio", "1.0.0"),
+        ] {
+            let stub = dir.join(format!("stub-{name}"));
+            std::fs::create_dir_all(stub.join("src")).unwrap();
+            std::fs::write(
+                stub.join("Cargo.toml"),
+                format!(
+                    "[package]\nname = \"{name}\"\nversion = \"{version}\"\nedition = \"2021\"\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(stub.join("src/lib.rs"), "").unwrap();
+            deps.push_str(&format!("{name} = {{ path = \"../../stub-{name}\" }}\n"));
+        }
+        std::fs::write(
+            dir.join("ws/Cargo.toml"),
+            "[workspace]\nmembers = [\"app\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("ws/app/Cargo.toml"),
+            format!(
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n{deps}"
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join("ws/app/src/lib.rs"), src).unwrap();
+        Crate { dir }
+    }
+
+    fn doc(&self, wrappers_json: Option<&str>) -> Value {
+        let wrappers = wrappers_json
+            .map(|t| wrappers::parse(t).expect("wrappers parse"))
+            .unwrap_or_default();
+        let opts = ClientOptions {
+            wrappers,
+            service: None,
+        };
+        let d = client_routes(&self.dir.join("ws"), "test", &opts).expect("client extraction");
+        serde_json::to_value(&d).expect("serializes")
+    }
+}
+
+impl Drop for Crate {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// (usr 끝 이름, method 또는 *, channel 또는 DYN:prefix, anchor).
+type Row = (String, String, String, String);
+
+fn rows(doc: &Value) -> Vec<Row> {
+    doc["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            let usr = f["symbol"]["usr"].as_str().unwrap_or("-");
+            let short = usr.rsplit("::").next().unwrap_or(usr).to_string();
+            let channel = match f["channel"].as_str() {
+                Some(c) => c.to_string(),
+                None => format!("DYN:{}", f["channelPrefix"].as_str().unwrap_or("")),
+            };
+            (
+                short,
+                f["method"].as_str().unwrap_or("*").to_string(),
+                channel,
+                f["pathAnchor"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+fn has(rows: &[Row], usr: &str, method: &str, channel: &str, anchor: &str) -> bool {
+    rows.iter()
+        .any(|r| r.0 == usr && r.1 == method && r.2 == channel && r.3 == anchor)
+}
+
+/// 이 함수의 사실들.
+fn of<'r>(rows: &'r [Row], usr: &str) -> Vec<&'r Row> {
+    rows.iter().filter(|r| r.0 == usr).collect()
+}
+
+/// 이 함수에서 host가 확정된(root) 사실이 하나도 없다.
+fn no_root(rows: &[Row], usr: &str) -> bool {
+    let mine = of(rows, usr);
+    !mine.is_empty() && mine.iter().all(|r| r.3 == "base")
+}
+
+fn limitations(doc: &Value) -> Vec<String> {
+    doc["limitations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l.as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn cfg_split_constants_and_production_only_items() {
+    for (first, second) in [("not(test)", "test"), ("test", "not(test)")] {
+        let src = format!(
+            r#"
+use reqwest::Client;
+
+#[cfg({first})]
+const BASE: &str = "http://h.test/{first}";
+#[cfg({second})]
+const BASE: &str = "http://h.test/{second}";
+
+pub fn base_call() {{ Client::new().get(format!("{{BASE}}/x")); }}
+
+#[cfg(not(test))]
+pub fn only_prod() {{ Client::new().get("http://h.test/only-prod"); }}
+
+#[cfg(test)]
+pub fn only_test() {{ Client::new().get("http://h.test/only-test"); }}
+"#
+        );
+        let c = Crate::new("cfg-test", &src);
+        let doc = c.doc(None);
+        let r = rows(&doc);
+        // 테스트 전용 선언은 순서와 무관하게 버리고, 상용 선언 하나로 확정한다.
+        assert!(
+            has(&r, "base_call", "GET", "/not(test)/x", "root"),
+            "{r:#?}"
+        );
+        // `#[cfg(not(test))]`는 상용 코드다 — "test"라는 단어가 들었다고 버리지 않는다.
+        assert!(has(&r, "only_prod", "GET", "/only-prod", "root"), "{r:#?}");
+        assert!(of(&r, "only_test").is_empty(), "{r:#?}");
+    }
+}
+
+#[test]
+fn conflicting_cfg_constants_and_static_mut_are_not_folded() {
+    for (first, second) in [("unix", "windows"), ("windows", "unix")] {
+        let src = format!(
+            r#"
+use reqwest::Client;
+
+#[cfg({first})]
+const SOCK: &str = "http://h.test/{first}";
+#[cfg({second})]
+const SOCK: &str = "http://h.test/{second}";
+
+pub fn sock() {{ Client::new().get(format!("{{SOCK}}/s")); }}
+
+static mut ENDPOINT: &str = "http://h.test/initial";
+
+pub fn configure(v: &'static str) {{ unsafe {{ ENDPOINT = v; }} }}
+pub fn mutable_static() {{ let u = unsafe {{ ENDPOINT }}; Client::new().get(format!("{{u}}/m")); }}
+pub fn mutable_direct() {{ Client::new().get(unsafe {{ ENDPOINT }}); }}
+"#
+        );
+        let c = Crate::new("cfg-conflict", &src);
+        let doc = c.doc(None);
+        let r = rows(&doc);
+        // 두 선언 중 어느 쪽인지 모른다 — host를 확정하지 않는다.
+        assert!(has(&r, "sock", "GET", "/s", "base"), "{r:#?}");
+        assert!(no_root(&r, "mutable_static"), "{r:#?}");
+        assert!(no_root(&r, "mutable_direct"), "{r:#?}");
+        let l = limitations(&doc);
+        assert!(
+            l.iter()
+                .any(|x| x.starts_with("route-call-coverage:") && x.contains("cfg-dependent")),
+            "{l:#?}"
+        );
+    }
+}
+
+#[test]
+fn local_names_shadow_imported_client_functions() {
+    let src = r#"
+use reqwest::get;
+
+pub fn closure_shadow() { let get = |_: &str| {}; get("https://h.test/ghost"); }
+pub fn local_fn_shadow() { fn get(_: &str) {} get("https://h.test/ghost2"); }
+pub fn param_shadow(get: fn(&str)) { get("https://h.test/ghost3"); }
+pub fn local_use() {
+    use crate::other::get;
+    get("https://h.test/ghost4");
+}
+pub fn real() { let _ = get("https://h.test/real"); }
+
+pub mod other { pub fn get(_: &str) {} }
+"#;
+    let c = Crate::new("shadow", src);
+    let doc = c.doc(None);
+    let r = rows(&doc);
+    assert!(has(&r, "real", "GET", "/real", "root"), "{r:#?}");
+    assert!(!r.iter().any(|x| x.2.contains("ghost")), "{r:#?}");
+}
+
+#[test]
+fn wrapper_calls_follow_the_real_callee() {
+    let src = r#"
+pub struct Api;
+pub trait Send { fn call(&self, p: &str); }
+impl Api { pub fn call(&self, _p: &str) {} }
+impl Send for Api { fn call(&self, _p: &str) {} }
+
+// 메서드 호출은 고유 메서드로 간다 — 트레이트 구현 래퍼가 아니다.
+pub fn inherent(api: &Api) { api.call("/local"); }
+
+pub struct Only;
+impl Send for Only { fn call(&self, _p: &str) {} }
+pub fn through_trait(o: &Only) { o.call("/through-trait"); }
+
+pub struct Two;
+pub trait Other { fn call(&self, p: &str); }
+impl Send for Two { fn call(&self, _p: &str) {} }
+impl Other for Two { fn call(&self, _p: &str) {} }
+pub fn ambiguous(t: &Two) { t.call("/ambiguous"); }
+"#;
+    let wrappers = r#"{"format":"http-wrappers","version":1,"wrappers":[
+        {"language":"rust","kind":"function","owner":"app::Api::<Send>","name":"call","pathArg":{"index":0},"defaultMethod":"POST","pathAnchor":"root"},
+        {"language":"rust","kind":"function","owner":"app::Only::<Send>","name":"call","pathArg":{"index":0},"defaultMethod":"POST","pathAnchor":"root"},
+        {"language":"rust","kind":"function","owner":"app::Two::<Send>","name":"call","pathArg":{"index":0},"defaultMethod":"POST","pathAnchor":"root"}
+    ]}"#;
+    let c = Crate::new("wrapper-callee", src);
+    let doc = c.doc(Some(wrappers));
+    let r = rows(&doc);
+    assert!(of(&r, "inherent").is_empty(), "{r:#?}");
+    assert!(
+        has(&r, "through_trait", "POST", "/through-trait", "root"),
+        "{r:#?}"
+    );
+    assert!(of(&r, "ambiguous").is_empty(), "{r:#?}");
+    let l = limitations(&doc);
+    assert!(
+        l.iter()
+            .any(|x| x.contains("wrappers[0]") && x.contains("has no calls")),
+        "{l:#?}"
+    );
+    assert!(
+        l.iter()
+            .any(|x| x.starts_with("route-call-coverage:") && x.contains("ambiguous")),
+        "{l:#?}"
+    );
+}
+
+#[test]
+fn mutated_locals_are_not_folded() {
+    let src = r#"
+use reqwest::get;
+
+pub fn popped() { let mut url = String::from("https://h.test/ab"); url.pop(); let _ = get(url); }
+pub fn cloned_from() {
+    let mut u = String::from("https://h.test/cf");
+    u.clone_from(&String::from("https://h.test/other"));
+    let _ = get(u);
+}
+pub fn written() {
+    use std::fmt::Write;
+    let mut u = String::from("https://h.test/w");
+    write!(u, "/more").unwrap();
+    let _ = get(u);
+}
+pub fn tuple_assigned(next: String) {
+    let mut u = String::from("https://h.test/t");
+    let n;
+    (u, n) = (next, 1);
+    let _ = (get(u), n);
+}
+pub fn untouched() { let mut u = String::from("https://h.test/ok"); let _ = u.len(); u = u; let _ = get("https://h.test/ok"); }
+pub fn read_only() { let mut u = String::from("https://h.test/ro"); let _ = u.len(); let _ = get(u.clone()); u.clear(); }
+pub fn plain() { let u = String::from("https://h.test/plain"); let _ = u.len(); let _ = get(u); }
+"#;
+    let c = Crate::new("mutated", src);
+    let doc = c.doc(None);
+    let r = rows(&doc);
+    for f in ["popped", "cloned_from", "written", "tuple_assigned"] {
+        assert!(no_root(&r, f), "{f}: {r:#?}");
+    }
+    // 바뀌지 않는 값은 계속 확정한다.
+    assert!(has(&r, "plain", "GET", "/plain", "root"), "{r:#?}");
+    assert!(has(&r, "untouched", "GET", "/ok", "root"), "{r:#?}");
+}
+
+#[test]
+fn fields_changed_without_a_field_expression_are_not_folded() {
+    let src = r#"
+use reqwest::get;
+
+pub struct A { base: String }
+impl A {
+    pub fn new() -> A { A { base: String::from("https://h.test/old-a") } }
+    pub fn call(&self) { let _ = get(format!("{}/x", self.base)); }
+}
+pub fn tuple_assign(a: &mut A) { (a.base,) = (String::from("https://h.test/new"),); }
+
+pub struct D { base: String }
+impl D {
+    pub fn new() -> D { D { base: String::from("https://h.test/old-d") } }
+    pub fn set(&mut self, b: String) { let D { base, .. } = self; *base = b; }
+    pub fn call(&self) { let _ = get(format!("{}/x", self.base)); }
+}
+
+pub struct P { base: String }
+impl P {
+    pub fn new() -> P { P { base: String::from("https://h.test/old-p") } }
+    pub fn call(&self) { let _ = get(format!("{}/x", self.base)); }
+}
+pub fn popped(p: &mut P) { p.base.pop(); }
+
+#[derive(serde::Deserialize)]
+pub struct Cfg { base: String }
+impl Cfg {
+    pub fn new() -> Cfg { Cfg { base: String::from("https://h.test/old-cfg") } }
+    pub fn call(&self) { let _ = get(format!("{}/x", self.base)); }
+}
+
+pub struct Api { base: String }
+pub type CustomApi = Api;
+impl Api {
+    pub fn new() -> Api { Api { base: String::from("https://h.test/old-api") } }
+    pub fn call(&self) { let _ = get(format!("{}/x", self.base)); }
+}
+pub fn custom(url: String) -> Api { CustomApi { base: url } }
+
+pub struct Fixed { base: String }
+impl Fixed {
+    pub fn new() -> Fixed { Fixed { base: String::from("https://h.test/fixed") } }
+    pub fn peek(&self) -> usize { let Fixed { base } = self; base.len() }
+    pub fn call(&self) { let _ = get(format!("{}/x", self.base)); }
+}
+"#;
+    let c = Crate::new("fields", src);
+    let doc = c.doc(None);
+    let r = rows(&doc);
+    assert!(!r.iter().any(|x| x.2.contains("old")), "{r:#?}");
+    assert_eq!(
+        r.iter()
+            .filter(|x| x.0 == "call" && x.2 == "/x" && x.3 == "base")
+            .count(),
+        5,
+        "{r:#?}"
+    );
+    // 읽기만 하는 분해는 필드를 바꾸지 않는다 — 계속 확정한다.
+    assert!(has(&r, "call", "GET", "/fixed/x", "root"), "{r:#?}");
+}
+
+#[test]
+fn branch_local_bindings_do_not_read_the_outer_value() {
+    let src = r#"
+use reqwest::get;
+
+pub fn branch_shadow(y: bool) {
+    let tail = "";
+    let s = if y { let tail = "/real"; tail } else { tail };
+    let _ = get(format!("https://h.test/api{s}"));
+}
+pub fn arm_shadow(x: Option<&str>) {
+    let tail = "?q";
+    let s = match x { Some(tail) => tail, None => "" };
+    let _ = get(format!("https://h.test/arm{s}"));
+}
+pub fn let_chain(arg: Option<&str>) {
+    let url = "https://h.test/outside";
+    if let Some(url) = arg && { let _ = get(url); true } {}
+    let _ = url;
+}
+pub fn query_tail(page: Option<u32>) {
+    let q = if let Some(p) = page { format!("?page={p}") } else { String::new() };
+    let _ = get(format!("https://h.test/search{q}"));
+}
+"#;
+    let c = Crate::new("branches", src);
+    let doc = c.doc(None);
+    let r = rows(&doc);
+    // 가지가 `/real`을 붙일 수 있다 — `/api`로 확정하지 않는다.
+    assert!(
+        has(&r, "branch_shadow", "GET", "DYN:/api", "root"),
+        "{r:#?}"
+    );
+    assert!(has(&r, "arm_shadow", "GET", "DYN:/arm", "root"), "{r:#?}");
+    assert!(no_root(&r, "let_chain"), "{r:#?}");
+    assert!(!r.iter().any(|x| x.2.contains("outside")), "{r:#?}");
+    // 모든 가지가 `?`로 시작하거나 비면 여전히 query 꼬리다.
+    assert!(has(&r, "query_tail", "GET", "/search", "root"), "{r:#?}");
+}
+
+#[test]
+fn macros_with_requests_are_scanned_or_reported() {
+    let src = r#"
+use reqwest::Client;
+
+pub async fn selected(c: Client) {
+    tokio::select! {
+        a = c.get("http://h.test/select-a").send() => { let _ = a; }
+        _ = other() => { let _ = c.post("http://h.test/select-body"); }
+    }
+}
+async fn other() {}
+
+macro_rules! custom { ($($t:tt)*) => {}; }
+pub fn unparsed(c: Client) { custom!(c => get "http://h.test/custom"); }
+pub fn unrelated() { custom!(a => b "text"); }
+"#;
+    let c = Crate::new("macros", src);
+    let doc = c.doc(None);
+    let r = rows(&doc);
+    assert!(has(&r, "selected", "GET", "/select-a", "root"), "{r:#?}");
+    assert!(
+        has(&r, "selected", "POST", "/select-body", "root"),
+        "{r:#?}"
+    );
+    let l = limitations(&doc);
+    let line = l
+        .iter()
+        .find(|x| x.starts_with("route-call-coverage:") && x.contains("could not be parsed"))
+        .unwrap_or_else(|| panic!("{l:#?}"));
+    // 클라이언트를 언급한 매크로 하나만 센다.
+    assert!(line.contains(" 1 macro invocation"), "{line}");
+}
+
+#[test]
+fn authorities_the_url_parser_rejects_are_unrequestable() {
+    let src = r#"
+pub async fn bad_port() { let _ = reqwest::get("https://api.test:99999/x").await; }
+pub async fn bad_ipv6() { let _ = reqwest::get("http://[::1]random/y").await; }
+pub async fn good() { let _ = reqwest::get("http://[::1]:3000/z").await; }
+"#;
+    let c = Crate::new("authority", src);
+    let doc = c.doc(None);
+    let r = rows(&doc);
+    assert!(of(&r, "bad_port").is_empty(), "{r:#?}");
+    assert!(of(&r, "bad_ipv6").is_empty(), "{r:#?}");
+    assert!(has(&r, "good", "GET", "/z", "root"), "{r:#?}");
+    let l = limitations(&doc);
+    assert!(
+        l.iter()
+            .any(|x| x.starts_with("route-call-coverage:") && x.contains("2 ")),
+        "{l:#?}"
+    );
+}

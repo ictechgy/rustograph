@@ -300,6 +300,30 @@ fn coverage(members: &[Member], c: &Collected) -> Vec<String> {
             c.unproven
         ));
     }
+    if !c.unstable_consts.is_empty() {
+        out.push(format!(
+            "route-call-coverage: {} constant(s) or static(s) used in a URL have cfg-dependent declarations or are `static mut` ({}); their value is not folded and the calls keep pathAnchor base",
+            c.unstable_consts.len(),
+            c.unstable_consts
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if c.unparsed_macros > 0 {
+        out.push(format!(
+            "route-call-coverage: {} macro invocation(s) that mention an HTTP client could not be parsed; requests inside them are not reported",
+            c.unparsed_macros
+        ));
+    }
+    if c.ambiguous_wrapper_calls > 0 {
+        out.push(format!(
+            "route-call-coverage: {} method call(s) match a declared wrapper name on a type with several trait implementations of that method; the callee is ambiguous and they are not reported",
+            c.ambiguous_wrapper_calls
+        ));
+    }
     if c.unrequestable > 0 {
         out.push(format!(
             "route-call-coverage: {} call(s) pass a relative URL with no base or a non-http(s) URL, which the client rejects before sending; they are not reported",

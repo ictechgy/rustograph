@@ -204,6 +204,10 @@ impl UrlVal {
             return;
         };
         if let Some(end) = head.find(['/', '?', '#']) {
+            if authority_is_invalid(&head[..end]) {
+                self.path = UrlPath::Unrequestable;
+                return;
+            }
             self.authority = authority_of(&head[..end]);
             let mut pieces = vec![Piece::Lit(head[end..].to_string())];
             pieces.extend(tail[1..].iter().cloned());
@@ -219,6 +223,10 @@ impl UrlVal {
             return;
         }
         if tail.len() == 1 {
+            if authority_is_invalid(head) {
+                self.path = UrlPath::Unrequestable;
+                return;
+            }
             self.authority = authority_of(head);
             self.path = UrlPath::Known {
                 anchor: PathAnchor::Root,
@@ -542,6 +550,55 @@ fn authority_of(raw: &str) -> Option<String> {
         Some(p) => format!("{host}:{p}"),
         None => host.to_string(),
     })
+}
+
+/// 완전한 리터럴 authority를 URL 파서가 거부하는가 — 그런 요청은 보내기 전에 실패한다.
+///
+/// `authority_of`가 `None`인 것만으로는 부족하다: 계약이 싣지 않을 뿐 보낼 수 있는
+/// host(IDNA 등)도 `None`이다. 여기서는 `url::Url::parse`가 확실히 거부하는 모양만
+/// 고른다 — 범위 밖·숫자 아닌 포트(`h:99999`), 닫히지 않았거나 뒤에 다른 글자가 붙은
+/// IPv6 괄호(`[::1]random`), 빈 host, host에 올 수 없는 ASCII 문자.
+fn authority_is_invalid(raw: &str) -> bool {
+    let host_port = raw.rsplit_once('@').map_or(raw, |(_, h)| h);
+    let (host, port) = if host_port.starts_with('[') {
+        let Some(close) = host_port.find(']') else {
+            return true;
+        };
+        let rest = &host_port[close + 1..];
+        let port = match rest.strip_prefix(':') {
+            Some(p) => Some(p),
+            None if rest.is_empty() => None,
+            None => return true,
+        };
+        let inner = &host_port[1..close];
+        if inner.is_empty()
+            || !inner
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+        {
+            return true;
+        }
+        (&host_port[..=close], port)
+    } else {
+        match host_port.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (host_port, None),
+        }
+    };
+    if host.is_empty() {
+        return true;
+    }
+    if !host.starts_with('[')
+        && host.chars().any(|c| {
+            c.is_ascii_control() || matches!(c, ' ' | '<' | '>' | '[' | ']' | '^' | '|' | ':')
+        })
+    {
+        return true;
+    }
+    match port {
+        None | Some("") => false,
+        Some(p) => !p.chars().all(|c| c.is_ascii_digit()) || p.parse::<u16>().is_err(),
+    }
 }
 
 /// 조각의 첫 `?`·`#`부터 끝까지 뗀다. 뗐으면 true.
@@ -1001,6 +1058,27 @@ mod tests {
         assert_eq!(authority_of("My_Api.test").as_deref(), Some("my_api.test"));
         assert_eq!(authority_of("h:").as_deref(), Some("h"));
         assert_eq!(authority_of("h:x1"), None);
+        // 파서가 거부하는 완전한 리터럴 authority는 요청이 될 수 없다.
+        for bad in [
+            "https://api.test:99999/x",
+            "http://[::1]random/y",
+            "http://[::1/y",
+            "http://h:x1/z",
+            "http://:80/z",
+            "http://a b/z",
+        ] {
+            let v = UrlVal::parse(&[lit(bad)], true);
+            assert_eq!(v.outcome(), Outcome::Unrequestable, "{bad}");
+        }
+        for good in [
+            "https://api.test:65535/x",
+            "http://[::1]:3000/y",
+            "http://h:/z",
+            "http://u:p@h:0",
+        ] {
+            let v = UrlVal::parse(&[lit(good)], true);
+            assert_ne!(v.outcome(), Outcome::Unrequestable, "{good}");
+        }
     }
 
     #[test]

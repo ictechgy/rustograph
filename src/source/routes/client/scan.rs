@@ -7,6 +7,7 @@
 
 use super::super::common::{is_test_item, Ctx, Imports, Loc};
 use super::super::compose::{Origin, Outcome, PathAnchor, Piece, UrlVal};
+use super::super::flow::{is_select, SelectArms};
 use super::super::wrappers::{self, ArgValue, CallArg, Wrapper, WrapperKind};
 use super::index::{module_groups, workspace_resolve, Index};
 use std::cell::RefCell;
@@ -48,32 +49,115 @@ const BUILDER_METHODS: &[&str] = &[
     "content_type",
 ];
 
-/// 값을 제자리에서 바꾸는 메서드 — 그 지역 변수·필드의 값은 믿지 않는다.
-const MUTATORS: &[&str] = &[
-    "push_str",
-    "push",
-    "insert",
-    "insert_str",
-    "clear",
-    "truncate",
-    "extend",
-    "retain",
-    "drain",
-    "remove",
-    "replace_range",
-    "set_path",
-    "set_query",
-    "set_fragment",
-    "set_host",
-    "set_port",
-    "set_scheme",
-    "set_username",
-    "set_password",
-    "path_segments_mut",
-    "query_pairs_mut",
-    "make_ascii_lowercase",
-    "make_ascii_uppercase",
-    "as_mut_str",
+/// 수신자를 바꾸지 않는다고 아는 메서드 — 문자열·URL·클라이언트의 읽기와 요청 빌더.
+///
+/// 바꾸는 메서드를 나열하면 목록에 없는 것(`pop`·`clone_from`·…)이 값을 바꿔도 옛 값을
+/// 확정한다. 그래서 반대로 읽기만 하는 메서드를 나열하고, 그 밖의 메서드를 받은 가변
+/// 지역·필드의 값은 믿지 않는다.
+const READ_ONLY: &[&str] = &[
+    "to_string",
+    "to_owned",
+    "into",
+    "as_str",
+    "as_ref",
+    "clone",
+    "borrow",
+    "as_deref",
+    "into_owned",
+    "unwrap",
+    "expect",
+    "len",
+    "is_empty",
+    "starts_with",
+    "ends_with",
+    "contains",
+    "find",
+    "rfind",
+    "trim",
+    "trim_end",
+    "trim_start",
+    "trim_end_matches",
+    "trim_start_matches",
+    "trim_matches",
+    "strip_prefix",
+    "strip_suffix",
+    "to_lowercase",
+    "to_uppercase",
+    "to_ascii_lowercase",
+    "to_ascii_uppercase",
+    "eq_ignore_ascii_case",
+    "split",
+    "rsplit",
+    "splitn",
+    "split_once",
+    "rsplit_once",
+    "split_whitespace",
+    "chars",
+    "char_indices",
+    "bytes",
+    "as_bytes",
+    "lines",
+    "matches",
+    "replace",
+    "replacen",
+    "repeat",
+    "parse",
+    "eq",
+    "ne",
+    "cmp",
+    "partial_cmp",
+    "hash",
+    "fmt",
+    "join",
+    "path",
+    "host",
+    "host_str",
+    "domain",
+    "scheme",
+    "port",
+    "port_or_known_default",
+    "origin",
+    "query",
+    "query_pairs",
+    "fragment",
+    "path_segments",
+    "get",
+    "post",
+    "put",
+    "patch",
+    "delete",
+    "head",
+    "options",
+    "trace",
+    "request",
+    "request_url",
+    "execute",
+    "iter",
+    "map",
+    "and_then",
+    "ok",
+    "ok_or",
+    "is_some",
+    "is_none",
+    "is_ok",
+    "is_err",
+    "unwrap_or",
+    "unwrap_or_default",
+    "unwrap_or_else",
+    "copied",
+    "cloned",
+    "first",
+    "last",
+    "display",
+    "to_str",
+    "to_string_lossy",
+    "as_path",
+    "lock",
+    "read",
+    "get_or_init",
+    "get_or_try_init",
+    "deref",
+    "await",
 ];
 
 /// 값을 그대로 넘기는 메서드(문자열·URL·Result).
@@ -184,6 +268,12 @@ pub(super) struct Collected {
     pub wrapper_calls: BTreeMap<usize, usize>,
     /// 매개변수를 URL·동사로 흘려보내는 선언되지 않은 래퍼 싱크.
     pub undeclared: usize,
+    /// 값을 하나로 정할 수 없는 상수·static(`#[cfg]`로 갈린 값, `static mut`) 중 URL에 쓰인 것.
+    pub unstable_consts: BTreeSet<String>,
+    /// 인자를 읽지 못했는데 요청 호출처럼 보이는 토큰이 든 매크로 호출.
+    pub unparsed_macros: usize,
+    /// 어느 트레이트 구현으로 갈지 모르는 래퍼 이름의 메서드 호출.
+    pub ambiguous_wrapper_calls: usize,
 }
 
 /// 필드 값 누적 — 모든 생성 위치가 같은 값이어야 확정이다.
@@ -232,7 +322,7 @@ impl<'a> Shared<'a> {
         }
         let mut fields: BTreeMap<(String, String), FieldAcc> = BTreeMap::new();
         for (id, s) in &index.structs {
-            if s.derives_default {
+            if s.built_elsewhere {
                 for f in s.fields.keys() {
                     fields.entry((id.clone(), f.clone())).or_default().conflict = true;
                 }
@@ -319,19 +409,22 @@ struct Binding {
     ty: Option<String>,
 }
 
-/// 어휘 스코프 스택.
+/// 어휘 스코프 스택 — 블록마다 값 이름과 블록 안의 `use`를 든다.
 #[derive(Default)]
 struct Env {
     scopes: Vec<BTreeMap<String, Binding>>,
+    uses: Vec<Imports>,
 }
 
 impl Env {
     fn push(&mut self) {
         self.scopes.push(BTreeMap::new());
+        self.uses.push(Imports::default());
     }
 
     fn pop(&mut self) {
         self.scopes.pop();
+        self.uses.pop();
     }
 
     fn bind(&mut self, name: String, b: Binding) {
@@ -343,8 +436,27 @@ impl Env {
         }
     }
 
+    fn add_use(&mut self, u: &syn::ItemUse) {
+        if self.uses.is_empty() {
+            self.push();
+        }
+        if let Some(top) = self.uses.last_mut() {
+            top.add(u);
+        }
+    }
+
     fn get(&self, name: &str) -> Option<&Binding> {
         self.scopes.iter().rev().find_map(|s| s.get(name))
+    }
+
+    /// 경로의 첫 이름이 블록 안의 `use`에 묶였으면 펼친 경로.
+    fn local_use(&self, segs: &[String]) -> Option<Vec<String>> {
+        let first = segs.first()?;
+        self.uses
+            .iter()
+            .rev()
+            .find(|u| u.binding(first).is_some())
+            .map(|u| u.expand(segs))
     }
 }
 
@@ -381,8 +493,8 @@ impl Scanner<'_, '_> {
                     }
                 }
             }
-            syn::Item::Const(c) => self.scan_detached(&c.expr),
-            syn::Item::Static(s) => self.scan_detached(&s.expr),
+            syn::Item::Const(c) if !is_test_item(&c.attrs) => self.scan_detached(&c.expr),
+            syn::Item::Static(s) if !is_test_item(&s.attrs) => self.scan_detached(&s.expr),
             _ => {}
         }
     }
@@ -419,7 +531,7 @@ impl Scanner<'_, '_> {
     fn scan_fn(&mut self, self_ty: Option<String>, sig: &syn::Signature, block: &syn::Block) {
         let saved_env = std::mem::take(&mut self.env);
         let saved_ty = std::mem::replace(&mut self.self_ty, self_ty);
-        let saved_mut = std::mem::replace(&mut self.mutated, mutations(block));
+        let saved_mut = std::mem::replace(&mut self.mutated, mutations(sig, block));
         let saved_wrapper = self.in_wrapper;
         let own = Loc {
             file: self.file.clone(),
@@ -433,6 +545,7 @@ impl Scanner<'_, '_> {
         self.env.push();
         for input in &sig.inputs {
             if let syn::FnArg::Typed(t) = input {
+                self.poison_pat(&t.pat, borrow_of_type(&t.ty));
                 let ty = self.resolve_type(&t.ty);
                 for name in pat_names(&t.pat) {
                     let b = Binding {
@@ -456,20 +569,35 @@ impl Scanner<'_, '_> {
             .resolve_type(self.sh.ctx, &self.module, self.self_ty.as_deref(), ty)
     }
 
+    /// 블록 안의 `use`가 묶은 이름이면 그 경로로 펼친다 — 모듈의 `use`·항목보다 먼저다.
+    fn canon(&self, segs: &[String]) -> Vec<String> {
+        self.env.local_use(segs).unwrap_or_else(|| segs.to_vec())
+    }
+
+    /// 한 세그먼트 경로가 지역 값·지역 fn에 가려졌는가 — 그러면 모듈 항목도 외부 API도
+    /// 아니다(`let get = |..| ..; get(url)`).
+    fn shadowed(&self, segs: &[String]) -> bool {
+        matches!(segs, [one] if self.env.get(one).is_some())
+    }
+
     fn resolve_path(&self, segs: &[String]) -> Option<String> {
-        self.sh
-            .index
-            .resolve_path(self.sh.ctx, &self.module, self.self_ty.as_deref(), segs)
+        self.sh.index.resolve_path(
+            self.sh.ctx,
+            &self.module,
+            self.self_ty.as_deref(),
+            &self.canon(segs),
+        )
     }
 
     /// 경로를 `use`로 펼친다(외부 API 판정).
     fn expand(&self, segs: &[String]) -> Vec<String> {
-        self.imports.expand(segs)
+        self.imports.expand(&self.canon(segs))
     }
 
     /// 경로가 워크스페이스 아이템을 가리키는가 — 같은 이름의 외부 API로 읽지 않기 위해서다.
     fn is_workspace(&self, segs: &[String]) -> bool {
         let dep = crate::modtree::DepCrates::new();
+        let segs = &self.canon(segs)[..];
         segs.first().is_some_and(|f| f == "Self")
             || (1..=segs.len()).any(|cut| {
                 workspace_resolve(self.sh.ctx, self.sh.index, &self.module, &segs[..cut], &dep)
@@ -526,6 +654,9 @@ impl Scanner<'_, '_> {
             return None;
         };
         let segs = crate::harvest::path_segments(&p.path);
+        if self.shadowed(&segs) {
+            return None;
+        }
         if !self.is_workspace(&segs) {
             let full = self.expand(&segs);
             if let Some(t) = self.library_ctor(&full) {
@@ -741,6 +872,15 @@ impl Scanner<'_, '_> {
         let Some(c) = self.sh.index.consts.get(id) else {
             return Val::unknown();
         };
+        if c.unstable {
+            // `#[cfg]`로 갈린 값이나 `static mut` — 한 값을 확정하지 않고 base로 남긴다.
+            self.sh
+                .out
+                .borrow_mut()
+                .unstable_consts
+                .insert(id.to_string());
+            return Val::Other(Origin::Base(id.to_string()));
+        }
         let scanner = Scanner {
             sh: self.sh,
             mode: self.mode,
@@ -805,7 +945,7 @@ impl Scanner<'_, '_> {
             return Val::unknown();
         };
         let segs = crate::harvest::path_segments(&p.path);
-        if self.is_workspace(&segs) {
+        if self.shadowed(&segs) || self.is_workspace(&segs) {
             return Val::unknown();
         }
         let full = self.expand(&segs);
@@ -937,9 +1077,18 @@ impl Scanner<'_, '_> {
     fn eval_local(&self, e: &syn::Expr) -> Val {
         if matches!(e, syn::Expr::If(_) | syn::Expr::Match(_)) {
             let mut branches = Vec::new();
-            if branch_tails(e, &mut branches)
+            // 가지의 끝 식은 바깥 환경에서 평가한다. 가지가 묶은 이름(패턴·`if let`)을 쓰는
+            // 끝 식은 그 평가가 바깥의 동명 값을 읽으므로, 식 자체가 `?` 리터럴로 시작할
+            // 때만 받는다. 끝 식 앞에 문장이 있는 가지는 받지 않는다.
+            if branch_tails(e, &mut Vec::new(), &mut branches)
                 && !branches.is_empty()
-                && branches.iter().all(|b| self.is_query_like(b))
+                && branches.iter().all(|(b, bound)| {
+                    if mentions(b, bound) {
+                        leads_with_query(b)
+                    } else {
+                        self.is_query_like(b)
+                    }
+                })
             {
                 return Val::Str(vec![Piece::QueryTail], None);
             }
@@ -1082,6 +1231,10 @@ impl Scanner<'_, '_> {
             return;
         };
         let segs = crate::harvest::path_segments(&p.path);
+        if self.shadowed(&segs) {
+            // 지역 클로저·지역 fn 호출 — 같은 이름의 임포트(`use reqwest::get;`)가 아니다.
+            return;
+        }
         if self.is_workspace(&segs) {
             self.check_wrapper_call(c, &segs);
             return;
@@ -1213,14 +1366,45 @@ impl Scanner<'_, '_> {
     }
 
     /// 수신자 타입이 래퍼 소유 타입인 메서드 호출.
+    ///
+    /// 호출이 실제로 가는 메서드를 먼저 정한다. 같은 이름의 고유 메서드가 있으면 메서드
+    /// 호출은 고유 메서드로 간다 — 트레이트 구현만 래퍼로 선언됐다면 이 호출은 래퍼가
+    /// 아니다. 고유 메서드가 없고 그 이름을 가진 트레이트 구현이 여럿이면 어느 쪽인지
+    /// 모르므로 래퍼 호출로 세지 않고 한계로 남긴다.
     fn check_wrapper_method(&mut self, m: &syn::ExprMethodCall, owner: &str, name: &str) {
         let inherent = format!("{owner}::{name}");
         let trait_prefix = format!("{owner}::<");
         let suffix = format!(">::{name}");
-        let hit = self.sh.fn_wrappers.iter().find(|(id, _)| {
-            **id == inherent || (id.starts_with(&trait_prefix) && id.ends_with(&suffix))
-        });
-        let Some((_, &i)) = hit else {
+        let known = self
+            .sh
+            .index
+            .methods
+            .get(&(owner.to_string(), name.to_string()));
+        let has_inherent = known.is_some_and(|fs| fs.iter().any(|f| !f.in_trait));
+        let trait_impls = known.map_or(0, |fs| fs.iter().filter(|f| f.in_trait).count());
+        let hit = if has_inherent {
+            self.sh.fn_wrappers.get(&inherent).copied()
+        } else {
+            let mut hits = self
+                .sh
+                .fn_wrappers
+                .iter()
+                .filter(|(id, _)| {
+                    **id == inherent || (id.starts_with(&trait_prefix) && id.ends_with(&suffix))
+                })
+                .map(|(_, &i)| i);
+            match (hits.next(), hits.next()) {
+                (Some(one), None) if trait_impls <= 1 => Some(one),
+                (None, _) => None,
+                _ => {
+                    if self.mode == Mode::Emit {
+                        self.sh.out.borrow_mut().ambiguous_wrapper_calls += 1;
+                    }
+                    None
+                }
+            }
+        };
+        let Some(i) = hit else {
             return;
         };
         let args: Vec<CallArg> = m.args.iter().map(|a| self.call_arg(None, a)).collect();
@@ -1357,26 +1541,96 @@ impl Scanner<'_, '_> {
         }
     }
 
-    /// 조건식 안의 `let` 패턴 이름을 바인딩한다(`if let`·`while let`·let 체인).
-    fn bind_lets(&mut self, cond: &syn::Expr) {
+    /// 조건식을 왼쪽부터 걷는다 — let 체인의 `let` 패턴은 그 오른쪽 식과 본문에서 보인다.
+    ///
+    /// 조건 전체를 먼저 방문하고 나중에 묶으면 `if let Some(url) = arg && { get(url); true }`의
+    /// 오른쪽이 바깥 `url`을 읽는다.
+    fn visit_cond(&mut self, cond: &syn::Expr) {
         match cond {
             syn::Expr::Let(l) => {
-                let v = Val::unknown();
-                self.bind_pat(&l.pat, v, None);
+                self.visit_expr(&l.expr);
+                self.poison_pat(&l.pat, borrow_of_expr(&l.expr));
+                self.bind_pat(&l.pat, Val::unknown(), None);
             }
             syn::Expr::Binary(b) if matches!(b.op, syn::BinOp::And(_)) => {
-                self.bind_lets(&b.left);
-                self.bind_lets(&b.right);
+                self.visit_cond(&b.left);
+                self.visit_cond(&b.right);
             }
-            syn::Expr::Paren(p) => self.bind_lets(&p.expr),
-            _ => {}
+            syn::Expr::Paren(p) => self.visit_cond(&p.expr),
+            other => self.visit_expr(other),
         }
+    }
+
+    /// 블록 안의 항목을 미리 올린다 — 지역 `fn`·`const`·`static`·`use`는 블록 전체에서
+    /// 모듈의 동명 항목을 가린다.
+    fn hoist_items(&mut self, b: &syn::Block) {
+        for stmt in &b.stmts {
+            let syn::Stmt::Item(item) = stmt else {
+                continue;
+            };
+            match item {
+                syn::Item::Use(u) => self.env.add_use(u),
+                syn::Item::Fn(f) => self.env.bind(
+                    f.sig.ident.to_string(),
+                    Binding {
+                        val: Val::unknown(),
+                        ty: None,
+                    },
+                ),
+                syn::Item::Const(c) if !is_test_item(&c.attrs) => {
+                    let b = Binding {
+                        val: self.eval(&c.expr),
+                        ty: self.resolve_type(&c.ty),
+                    };
+                    self.env.bind(c.ident.to_string(), b);
+                }
+                syn::Item::Static(st) if !is_test_item(&st.attrs) => {
+                    let fixed = matches!(st.mutability, syn::StaticMutability::None);
+                    let b = Binding {
+                        val: if fixed {
+                            self.eval(&st.expr)
+                        } else {
+                            Val::unknown()
+                        },
+                        ty: self.resolve_type(&st.ty),
+                    };
+                    self.env.bind(st.ident.to_string(), b);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// 읽지 못한 매크로에 요청 호출처럼 보이는 토큰이 있는가 — 클라이언트 타입의 지역
+    /// 이름, HTTP 라이브러리 이름, 보내기 메서드.
+    fn macro_may_request(&self, mac: &syn::Macro) -> bool {
+        fn idents(ts: proc_macro2::TokenStream, out: &mut Vec<String>) {
+            for t in ts {
+                match t {
+                    proc_macro2::TokenTree::Ident(i) => out.push(i.to_string()),
+                    proc_macro2::TokenTree::Group(g) => idents(g.stream(), out),
+                    _ => {}
+                }
+            }
+        }
+        let mut names = Vec::new();
+        idents(mac.tokens.clone(), &mut names);
+        names.iter().any(|n| {
+            SEND_METHODS.contains(&n.as_str())
+                || self.libs.reqwest.as_deref() == Some(n.as_str())
+                || self.libs.ureq.as_ref().is_some_and(|(l, _)| l == n)
+                || self
+                    .env
+                    .get(n)
+                    .is_some_and(|b| self.client_of(b.ty.as_deref()).is_some())
+        })
     }
 }
 
 impl<'ast> Visit<'ast> for Scanner<'_, '_> {
     fn visit_block(&mut self, b: &'ast syn::Block) {
         self.env.push();
+        self.hoist_items(b);
         syn::visit::visit_block(self, b);
         self.env.pop();
     }
@@ -1387,6 +1641,7 @@ impl<'ast> Visit<'ast> for Scanner<'_, '_> {
             if let Some((_, div)) = &init.diverge {
                 self.visit_expr(div);
             }
+            self.poison_pat(&l.pat, borrow_of_expr(&init.expr));
         }
         let (val, ty) = match &l.init {
             Some(init) if init.diverge.is_none() => {
@@ -1407,9 +1662,8 @@ impl<'ast> Visit<'ast> for Scanner<'_, '_> {
     }
 
     fn visit_expr_if(&mut self, e: &'ast syn::ExprIf) {
-        self.visit_expr(&e.cond);
         self.env.push();
-        self.bind_lets(&e.cond);
+        self.visit_cond(&e.cond);
         self.visit_block(&e.then_branch);
         self.env.pop();
         if let Some((_, other)) = &e.else_branch {
@@ -1418,11 +1672,18 @@ impl<'ast> Visit<'ast> for Scanner<'_, '_> {
     }
 
     fn visit_expr_while(&mut self, e: &'ast syn::ExprWhile) {
-        self.visit_expr(&e.cond);
         self.env.push();
-        self.bind_lets(&e.cond);
+        self.visit_cond(&e.cond);
         self.visit_block(&e.body);
         self.env.pop();
+    }
+
+    fn visit_expr_match(&mut self, e: &'ast syn::ExprMatch) {
+        let borrow = borrow_of_expr(&e.expr);
+        for arm in &e.arms {
+            self.poison_pat(&arm.pat, borrow);
+        }
+        syn::visit::visit_expr_match(self, e);
     }
 
     fn visit_expr_for_loop(&mut self, e: &'ast syn::ExprForLoop) {
@@ -1460,13 +1721,48 @@ impl<'ast> Visit<'ast> for Scanner<'_, '_> {
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        if is_select(mac) {
+            // `tokio::select!` — 가지마다 퓨처·가드·본문을 본다.
+            if let Ok(SelectArms(arms)) = mac.parse_body::<SelectArms>() {
+                for arm in &arms {
+                    self.env.push();
+                    if let Some(fut) = &arm.future {
+                        self.visit_expr(fut);
+                    }
+                    if let Some(pat) = &arm.pat {
+                        self.bind_pat(pat, Val::unknown(), None);
+                    }
+                    if let Some(guard) = &arm.guard {
+                        self.visit_expr(guard);
+                    }
+                    self.visit_expr(&arm.body);
+                    self.env.pop();
+                }
+                return;
+            }
+        }
         // 매크로 인자가 쉼표로 나뉜 식이면 그 안의 요청도 본다(`tokio::join!` 등).
         let parsed = mac.parse_body_with(
             syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated,
         );
-        if let Ok(exprs) = parsed {
-            for e in &exprs {
-                self.visit_expr(e);
+        match parsed {
+            Ok(exprs) => {
+                let name = mac.path.segments.last().map(|s| s.ident.to_string());
+                if matches!(name.as_deref(), Some("write" | "writeln")) {
+                    // `write!(self.url, ..)`는 `&mut` 없이 첫 인자를 바꾼다.
+                    if let Some(target) = exprs.first() {
+                        self.poison_targets(target);
+                    }
+                }
+                for e in &exprs {
+                    self.visit_expr(e);
+                }
+            }
+            // 읽지 못한 매크로 — 안에 요청이 있으면 놓친다. 조용히 버리지 않는다.
+            Err(_) => {
+                if self.mode == Mode::Emit && self.macro_may_request(mac) {
+                    self.sh.out.borrow_mut().unparsed_macros += 1;
+                }
             }
         }
     }
@@ -1477,7 +1773,7 @@ impl<'ast> Visit<'ast> for Scanner<'_, '_> {
     }
 
     fn visit_expr_method_call(&mut self, m: &'ast syn::ExprMethodCall) {
-        if MUTATORS.contains(&m.method.to_string().as_str()) {
+        if !READ_ONLY.contains(&m.method.to_string().as_str()) {
             self.poison_field(&m.receiver);
         }
         self.check_method(m);
@@ -1498,7 +1794,7 @@ impl<'ast> Visit<'ast> for Scanner<'_, '_> {
     }
 
     fn visit_expr_assign(&mut self, a: &'ast syn::ExprAssign) {
-        self.poison_field(&a.left);
+        self.poison_targets(&a.left);
         syn::visit::visit_expr_assign(self, a);
     }
 
@@ -1541,18 +1837,138 @@ impl Scanner<'_, '_> {
         }
     }
 
-    /// 필드를 제자리 수정하는 식이면 그 필드 이름을 믿지 않는다(`Collect`).
+    /// 필드를 제자리 수정하는 식이면 그 필드 이름을 믿지 않는다(`Collect`). 역참조와
+    /// 메서드 체인(`*self.base`, `self.base.as_mut()`)을 벗겨 필드에 닿는다.
     fn poison_field(&self, target: &syn::Expr) {
         if self.mode != Mode::Collect {
             return;
         }
-        if let syn::Expr::Field(f) = strip(target) {
-            if let syn::Member::Named(n) = &f.member {
-                let owner = self.ty(&f.base);
-                self.sh.poisoned.borrow_mut().insert((owner, n.to_string()));
+        match strip(target) {
+            syn::Expr::Field(f) => {
+                if let syn::Member::Named(n) = &f.member {
+                    let owner = self.ty(&f.base);
+                    self.sh.poisoned.borrow_mut().insert((owner, n.to_string()));
+                }
             }
+            syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Deref(_)) => {
+                self.poison_field(&u.expr)
+            }
+            syn::Expr::Index(i) => self.poison_field(&i.expr),
+            _ => {}
         }
     }
+
+    /// 대입식 왼쪽의 모든 대입 대상 — 튜플·구조체·배열 분해 대입을 재귀로 푼다
+    /// (`(a.base,) = (..)`, `S { base: a.base } = ..`).
+    fn poison_targets(&self, target: &syn::Expr) {
+        match strip(target) {
+            syn::Expr::Tuple(t) => t.elems.iter().for_each(|e| self.poison_targets(e)),
+            syn::Expr::Array(a) => a.elems.iter().for_each(|e| self.poison_targets(e)),
+            syn::Expr::Struct(s) => s.fields.iter().for_each(|f| self.poison_targets(&f.expr)),
+            syn::Expr::Call(c) => c.args.iter().for_each(|e| self.poison_targets(e)),
+            other => self.poison_field(other),
+        }
+    }
+
+    /// 구조체 패턴으로 필드를 꺼내 바꿀 수 있으면 그 필드를 믿지 않는다(`Collect`).
+    ///
+    /// `let S { base, .. } = &mut s;`나 `let Api { base, .. } = self; *base = b;`는 필드
+    /// 식(`s.base`)을 거치지 않고 필드를 바꾼다. `&mut`로 빌린 값의 패턴은 적힌 필드
+    /// 전부를, 공유 참조(`&s`)는 아무것도, 그 밖(값·`self`)은 `ref mut`이거나 꺼낸 이름이
+    /// 이 함수에서 바뀌는 필드를 표시한다.
+    fn poison_pat(&self, pat: &syn::Pat, borrow: Borrow) {
+        if self.mode != Mode::Collect || borrow == Borrow::Shared {
+            return;
+        }
+        match pat {
+            syn::Pat::Struct(ps) => {
+                let owner = self.resolve_path(&crate::harvest::path_segments(&ps.path));
+                for f in &ps.fields {
+                    let syn::Member::Named(name) = &f.member else {
+                        continue;
+                    };
+                    let touched = borrow == Borrow::Mutable
+                        || has_ref_mut(&f.pat)
+                        || pat_names(&f.pat).iter().any(|n| self.mutated.contains(n));
+                    if touched {
+                        self.sh
+                            .poisoned
+                            .borrow_mut()
+                            .insert((owner.clone(), name.to_string()));
+                    }
+                    self.poison_pat(&f.pat, borrow);
+                }
+            }
+            syn::Pat::TupleStruct(t) => t.elems.iter().for_each(|p| self.poison_pat(p, borrow)),
+            syn::Pat::Tuple(t) => t.elems.iter().for_each(|p| self.poison_pat(p, borrow)),
+            syn::Pat::Slice(t) => t.elems.iter().for_each(|p| self.poison_pat(p, borrow)),
+            syn::Pat::Or(o) => o.cases.iter().for_each(|p| self.poison_pat(p, borrow)),
+            syn::Pat::Reference(r) => {
+                let inner = if r.mutability.is_some() {
+                    Borrow::Mutable
+                } else {
+                    Borrow::Shared
+                };
+                self.poison_pat(&r.pat, inner);
+            }
+            syn::Pat::Paren(p) => self.poison_pat(&p.pat, borrow),
+            syn::Pat::Type(t) => self.poison_pat(&t.pat, borrow),
+            syn::Pat::Ident(i) => {
+                if let Some((_, sub)) = &i.subpat {
+                    self.poison_pat(sub, borrow);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 패턴이 맞춰 보는 값이 어떻게 빌려졌는가.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Borrow {
+    /// `&expr`·`&T` — 패턴으로 꺼낸 이름으로는 바꿀 수 없다.
+    Shared,
+    /// `&mut expr`·`&mut T`.
+    Mutable,
+    /// 값이거나 알 수 없다(`self`는 `&mut self`일 수 있다).
+    Unknown,
+}
+
+/// 식이 명시적으로 빌린 참조인가.
+fn borrow_of_expr(e: &syn::Expr) -> Borrow {
+    match e {
+        syn::Expr::Reference(r) if r.mutability.is_some() => Borrow::Mutable,
+        syn::Expr::Reference(_) => Borrow::Shared,
+        syn::Expr::Paren(p) => borrow_of_expr(&p.expr),
+        syn::Expr::Group(g) => borrow_of_expr(&g.expr),
+        _ => Borrow::Unknown,
+    }
+}
+
+/// 타입이 참조인가.
+fn borrow_of_type(ty: &syn::Type) -> Borrow {
+    match ty {
+        syn::Type::Reference(r) if r.mutability.is_some() => Borrow::Mutable,
+        syn::Type::Reference(_) => Borrow::Shared,
+        syn::Type::Paren(p) => borrow_of_type(&p.elem),
+        _ => Borrow::Unknown,
+    }
+}
+
+/// 패턴에 `ref mut` 바인딩이 있는가.
+fn has_ref_mut(p: &syn::Pat) -> bool {
+    struct Finder(bool);
+    impl<'ast> Visit<'ast> for Finder {
+        fn visit_pat_ident(&mut self, i: &'ast syn::PatIdent) {
+            if i.by_ref.is_some() && i.mutability.is_some() {
+                self.0 = true;
+            }
+            syn::visit::visit_pat_ident(self, i);
+        }
+    }
+    let mut f = Finder(false);
+    f.visit_pat(p);
+    f.0
 }
 
 /// 리터럴·상수만으로 된 값인가 — 생성 위치의 매개변수·지역 값에서 온 필드는
@@ -1696,71 +2112,281 @@ fn pat_names(p: &syn::Pat) -> Vec<String> {
     n.0
 }
 
-/// 함수 본문에서 제자리 수정되는 지역 변수 이름(대입·복합 대입·`&mut`·수정 메서드).
-fn mutations(block: &syn::Block) -> BTreeSet<String> {
-    struct Finder(BTreeSet<String>);
-    impl Finder {
-        fn target(&mut self, e: &syn::Expr) {
-            if let syn::Expr::Path(p) = strip(e) {
+/// 함수 본문에서 제자리 수정되는 지역 변수 이름.
+///
+/// 대입(분해·역참조 대입 포함)·복합 대입·`&mut` 차용·`write!`의 첫 인자는 확실한 수정이다.
+/// `mut`로 선언된 이름이 읽기 전용으로 알려지지 않은 메서드의 수신자가 되거나 읽지 못한
+/// 매크로에 나오면 그것도 수정으로 본다 — 수정 메서드를 나열하는 대신 읽기 메서드를
+/// 나열해, 목록에 없는 `pop`·`clone_from` 같은 수정을 놓치지 않는다.
+fn mutations(sig: &syn::Signature, block: &syn::Block) -> BTreeSet<String> {
+    #[derive(Default)]
+    struct Finder {
+        /// 확실히 수정되는 이름.
+        hard: BTreeSet<String>,
+        /// `mut`로 선언됐을 때만 수정으로 보는 이름.
+        soft: BTreeSet<String>,
+        /// `mut`·`ref mut`로 선언된 이름.
+        mutable: BTreeSet<String>,
+    }
+    /// 수정 대상 식의 뿌리 이름들(`*x`, `x.f`, `x[i]`, `(a, b)`, `S { f: a }`).
+    fn roots(e: &syn::Expr, out: &mut Vec<String>) {
+        match e {
+            syn::Expr::Path(p) => {
                 if let Some(id) = p.path.get_ident() {
-                    self.0.insert(id.to_string());
+                    out.push(id.to_string());
                 }
             }
+            syn::Expr::Paren(p) => roots(&p.expr, out),
+            syn::Expr::Group(g) => roots(&g.expr, out),
+            syn::Expr::Reference(r) => roots(&r.expr, out),
+            syn::Expr::Unary(u) => roots(&u.expr, out),
+            syn::Expr::Field(f) => roots(&f.base, out),
+            syn::Expr::Index(i) => roots(&i.expr, out),
+            syn::Expr::Tuple(t) => t.elems.iter().for_each(|x| roots(x, out)),
+            syn::Expr::Array(a) => a.elems.iter().for_each(|x| roots(x, out)),
+            syn::Expr::Struct(s) => s.fields.iter().for_each(|x| roots(&x.expr, out)),
+            syn::Expr::Call(c) => c.args.iter().for_each(|x| roots(x, out)),
+            syn::Expr::MethodCall(m) => roots(&m.receiver, out),
+            _ => {}
+        }
+    }
+    impl Finder {
+        fn hard(&mut self, e: &syn::Expr) {
+            let mut names = Vec::new();
+            roots(e, &mut names);
+            self.hard.extend(names);
+        }
+        fn soft(&mut self, e: &syn::Expr) {
+            let mut names = Vec::new();
+            roots(e, &mut names);
+            self.soft.extend(names);
         }
     }
     impl<'ast> Visit<'ast> for Finder {
+        fn visit_pat_ident(&mut self, i: &'ast syn::PatIdent) {
+            if i.mutability.is_some() {
+                self.mutable.insert(i.ident.to_string());
+            }
+            syn::visit::visit_pat_ident(self, i);
+        }
         fn visit_expr_assign(&mut self, a: &'ast syn::ExprAssign) {
-            self.target(&a.left);
+            self.hard(&a.left);
             syn::visit::visit_expr_assign(self, a);
         }
         fn visit_expr_binary(&mut self, b: &'ast syn::ExprBinary) {
             if is_compound_assign(&b.op) {
-                self.target(&b.left);
+                self.hard(&b.left);
             }
             syn::visit::visit_expr_binary(self, b);
         }
         fn visit_expr_reference(&mut self, r: &'ast syn::ExprReference) {
             if r.mutability.is_some() {
-                self.target(&r.expr);
+                self.hard(&r.expr);
             }
             syn::visit::visit_expr_reference(self, r);
         }
         fn visit_expr_method_call(&mut self, m: &'ast syn::ExprMethodCall) {
-            if MUTATORS.contains(&m.method.to_string().as_str()) {
-                self.target(&m.receiver);
+            if !READ_ONLY.contains(&m.method.to_string().as_str()) {
+                self.soft(&m.receiver);
             }
             syn::visit::visit_expr_method_call(self, m);
         }
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            // syn은 매크로 인자를 식으로 걷지 않는다 — 여기서 직접 읽는다.
+            if is_select(mac) {
+                if let Ok(SelectArms(arms)) = mac.parse_body::<SelectArms>() {
+                    for arm in &arms {
+                        if let Some(pat) = &arm.pat {
+                            self.visit_pat(pat);
+                        }
+                        for e in [arm.future.as_ref(), arm.guard.as_ref(), Some(&arm.body)]
+                            .into_iter()
+                            .flatten()
+                        {
+                            self.visit_expr(e);
+                        }
+                    }
+                    return;
+                }
+            }
+            let parsed = mac.parse_body_with(
+                syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated,
+            );
+            match parsed {
+                Ok(exprs) => {
+                    let name = mac.path.segments.last().map(|s| s.ident.to_string());
+                    if matches!(name.as_deref(), Some("write" | "writeln")) {
+                        if let Some(target) = exprs.first() {
+                            self.hard(target);
+                        }
+                    }
+                    for e in &exprs {
+                        self.visit_expr(e);
+                    }
+                }
+                Err(_) => {
+                    fn idents(ts: proc_macro2::TokenStream, out: &mut BTreeSet<String>) {
+                        for t in ts {
+                            match t {
+                                proc_macro2::TokenTree::Ident(i) => {
+                                    out.insert(i.to_string());
+                                }
+                                proc_macro2::TokenTree::Group(g) => idents(g.stream(), out),
+                                _ => {}
+                            }
+                        }
+                    }
+                    idents(mac.tokens.clone(), &mut self.soft);
+                }
+            }
+        }
     }
-    let mut f = Finder(BTreeSet::new());
+    let mut f = Finder::default();
+    for input in &sig.inputs {
+        if let syn::FnArg::Typed(t) = input {
+            f.visit_pat(&t.pat);
+        }
+    }
     f.visit_block(block);
-    f.0
+    let Finder {
+        mut hard,
+        soft,
+        mutable,
+    } = f;
+    hard.extend(soft.into_iter().filter(|n| mutable.contains(n)));
+    hard
 }
 
-/// `if`/`match` 식의 가지 끝 식들. 끝 식이 없는 가지가 있으면 false.
-fn branch_tails<'e>(e: &'e syn::Expr, out: &mut Vec<&'e syn::Expr>) -> bool {
+/// `if`/`match` 식의 가지 끝 식들과, 그 가지에서 패턴이 묶은 이름들. 끝 식이 없는 가지가
+/// 있으면 false.
+fn branch_tails<'e>(
+    e: &'e syn::Expr,
+    bound: &mut Vec<String>,
+    out: &mut Vec<(&'e syn::Expr, Vec<String>)>,
+) -> bool {
     match e {
         syn::Expr::If(i) => {
             let Some((_, other)) = &i.else_branch else {
                 return false;
             };
-            block_tail(&i.then_branch).is_some_and(|t| branch_tails(t, out))
-                && branch_tails(other, out)
+            let depth = bound.len();
+            cond_names(&i.cond, bound);
+            let then_ok = block_tail(&i.then_branch).is_some_and(|t| branch_tails(t, bound, out));
+            bound.truncate(depth);
+            then_ok && branch_tails(other, bound, out)
         }
-        syn::Expr::Match(m) => m.arms.iter().all(|a| branch_tails(&a.body, out)),
-        syn::Expr::Block(b) => block_tail(&b.block).is_some_and(|t| branch_tails(t, out)),
-        syn::Expr::Paren(p) => branch_tails(&p.expr, out),
+        syn::Expr::Match(m) => m.arms.iter().all(|a| {
+            let depth = bound.len();
+            bound.extend(pat_names(&a.pat));
+            let ok = branch_tails(&a.body, bound, out);
+            bound.truncate(depth);
+            ok
+        }),
+        syn::Expr::Block(b) => block_tail(&b.block).is_some_and(|t| branch_tails(t, bound, out)),
+        syn::Expr::Paren(p) => branch_tails(&p.expr, bound, out),
         other => {
-            out.push(other);
+            out.push((other, bound.clone()));
             true
         }
     }
 }
 
-/// 블록의 끝 식(세미콜론 없는 마지막 식).
+/// 조건식의 `let` 패턴이 묶는 이름.
+fn cond_names(cond: &syn::Expr, out: &mut Vec<String>) {
+    match cond {
+        syn::Expr::Let(l) => out.extend(pat_names(&l.pat)),
+        syn::Expr::Binary(b) => {
+            cond_names(&b.left, out);
+            cond_names(&b.right, out);
+        }
+        syn::Expr::Paren(p) => cond_names(&p.expr, out),
+        _ => {}
+    }
+}
+
+/// 식에 이 이름들 중 하나가 나오는가(매크로 인자와 서식 문자열의 `{name}` 포함).
+fn mentions(e: &syn::Expr, names: &[String]) -> bool {
+    struct Finder<'n> {
+        names: &'n [String],
+        hit: bool,
+    }
+    impl Finder<'_> {
+        fn tokens(&mut self, ts: proc_macro2::TokenStream) {
+            for t in ts {
+                match t {
+                    proc_macro2::TokenTree::Ident(i) => {
+                        self.hit |= self.names.iter().any(|n| i == n);
+                    }
+                    proc_macro2::TokenTree::Group(g) => self.tokens(g.stream()),
+                    proc_macro2::TokenTree::Literal(l) => {
+                        let text = l.to_string();
+                        self.hit |= self.names.iter().any(|n| text.contains(n.as_str()));
+                    }
+                    proc_macro2::TokenTree::Punct(_) => {}
+                }
+            }
+        }
+    }
+    impl<'ast> Visit<'ast> for Finder<'_> {
+        fn visit_ident(&mut self, i: &'ast proc_macro2::Ident) {
+            self.hit |= self.names.iter().any(|n| i == n);
+        }
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            self.tokens(mac.tokens.clone());
+        }
+    }
+    if names.is_empty() {
+        return false;
+    }
+    let mut f = Finder { names, hit: false };
+    f.visit_expr(e);
+    f.hit
+}
+
+/// 식이 환경과 무관하게 빈 문자열이거나 `?`로 시작하는 문자열인가 — 리터럴, `format!`의
+/// 서식 문자열, `String::new()`, 그리고 그것들을 그대로 넘기는 메서드.
+fn leads_with_query(e: &syn::Expr) -> bool {
+    match e {
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(s),
+            ..
+        }) => {
+            let v = s.value();
+            v.is_empty() || v.starts_with('?')
+        }
+        syn::Expr::Macro(m) if m.mac.path.is_ident("format") => m
+            .mac
+            .parse_body_with(|input: syn::parse::ParseStream| {
+                let lit: syn::LitStr = input.parse()?;
+                let _: proc_macro2::TokenStream = input.parse()?;
+                Ok(lit)
+            })
+            .is_ok_and(|lit| lit.value().starts_with('?')),
+        syn::Expr::Call(c) => {
+            let syn::Expr::Path(p) = &*c.func else {
+                return false;
+            };
+            let segs = crate::harvest::path_segments(&p.path);
+            match (segs.as_slice(), c.args.first()) {
+                ([.., ty, f], None) if ty == "String" && f == "new" => true,
+                ([.., ty, f], Some(arg)) if ty == "String" && f == "from" => leads_with_query(arg),
+                _ => false,
+            }
+        }
+        syn::Expr::MethodCall(m) if PASS_THROUGH.contains(&m.method.to_string().as_str()) => {
+            leads_with_query(&m.receiver)
+        }
+        syn::Expr::Reference(r) => leads_with_query(&r.expr),
+        syn::Expr::Paren(p) => leads_with_query(&p.expr),
+        _ => false,
+    }
+}
+
+/// 블록이 끝 식 하나뿐이면 그 식 — 앞에 문장이 있으면 그 문장이 이름을 묶거나 값을
+/// 바꿀 수 있어 끝 식을 바깥 환경에서 평가할 수 없다.
 fn block_tail(b: &syn::Block) -> Option<&syn::Expr> {
-    match b.stmts.last() {
-        Some(syn::Stmt::Expr(e, None)) => Some(e),
+    match b.stmts.as_slice() {
+        [syn::Stmt::Expr(e, None)] => Some(e),
         _ => None,
     }
 }

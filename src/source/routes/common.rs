@@ -291,6 +291,12 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// 모듈 기준으로 경로가 가리키는 대상(모듈·타입·항목·외부 크레이트 정점) — 후보가
+    /// 하나일 때만. 클라이언트 색인이 타입·상수 경로를 풀 때 쓴다.
+    pub fn resolve_any(&self, module: &str, segs: &[String]) -> Option<String> {
+        self.resolve_unique(module, segs, |_| true)
+    }
+
     /// 모듈 기준으로 경로가 가리키는 모듈 수준 항목의 `모듈::이름` — 정점 집합은 보지
     /// 않는다. `#[cfg]`로 갈린 동명 함수는 정점 ID가 정의마다 따로라 이 이름으로
     /// [`Ctx::crate_fns`]의 표를 찾는다.

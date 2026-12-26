@@ -129,47 +129,6 @@ fn merge_values<F: Flow>(
     f.merge(None, &refs, at, region)
 }
 
-/// 블록을 순서대로 평가하고 꼬리식 값을 돌려준다.
-pub(super) fn block<F: Flow>(f: &mut F, b: &syn::Block) -> Option<F::V> {
-    f.scopes().push_block(&b.stmts);
-    let mut tail = None;
-    for stmt in &b.stmts {
-        tail = None;
-        match stmt {
-            syn::Stmt::Local(l) => local(f, l),
-            syn::Stmt::Expr(e, semi) => {
-                if let Some(cfg) = crate::modtree::cfg_of(expr_attrs(e)) {
-                    // `#[cfg(..)] { app = app.route(..); }` — 성립하는 빌드에서만 실행된다.
-                    if !super::common::cfg_is_test_only(&cfg) {
-                        let mut fork = Fork::new(f);
-                        f.region(true, Region::Branch, e.span());
-                        fork.arm(f, diverges(e), |f| {
-                            eval(f, e);
-                        });
-                        f.region(false, Region::Branch, e.span());
-                        fork.join(f, e.span(), Region::Branch, true);
-                    }
-                    continue;
-                }
-                let v = eval(f, e);
-                if semi.is_none() {
-                    tail = v;
-                }
-                if matches!(e, syn::Expr::Return(_)) {
-                    // 뒤의 문장은 실행되지 않는다.
-                    break;
-                }
-            }
-            syn::Stmt::Macro(m) => {
-                mac(f, &m.mac);
-            }
-            syn::Stmt::Item(_) => {}
-        }
-    }
-    f.scopes().pop();
-    tail
-}
-
 /// 문장 자리 식에 붙은 속성 — `#[cfg]`가 붙을 수 있는 흔한 모양만 본다.
 fn expr_attrs(e: &syn::Expr) -> &[syn::Attribute] {
     match e {
@@ -189,54 +148,6 @@ fn expr_attrs(e: &syn::Expr) -> &[syn::Attribute] {
         syn::Expr::Return(x) => &x.attrs,
         _ => &[],
     }
-}
-
-/// `let` 문 하나 — 초기식을 평가하고 패턴의 이름을 묶는다.
-fn local<F: Flow>(f: &mut F, l: &syn::Local) {
-    if let Some(cfg) = crate::modtree::cfg_of(&l.attrs) {
-        if super::common::cfg_is_test_only(&cfg) {
-            return;
-        }
-        // 조건부 `let` — 성립하지 않는 빌드에서는 바깥의 같은 이름이 그대로다.
-        let mut fork = Fork::new(f);
-        f.region(true, Region::Branch, l.span());
-        fork.arm(f, false, |f| bind_local(f, l));
-        f.region(false, Region::Branch, l.span());
-        fork.join(f, l.span(), Region::Branch, true);
-        return;
-    }
-    bind_local(f, l);
-}
-
-fn bind_local<F: Flow>(f: &mut F, l: &syn::Local) {
-    let Some(init) = &l.init else {
-        f.scopes().bind_pat(&l.pat);
-        return;
-    };
-    let value = eval(f, &init.expr);
-    if let Some((_, otherwise)) = &init.diverge {
-        // `let … else { .. }` — else 블록은 빠져나간다. 안의 서빙·return만 본다.
-        let mut fork = Fork::new(f);
-        fork.arm(f, true, |f| {
-            eval(f, otherwise);
-        });
-        fork.join(f, l.span(), Region::Branch, true);
-    }
-    let Some(name) = pat_ident(&l.pat) else {
-        f.scopes().bind_pat(&l.pat);
-        return;
-    };
-    let mutable =
-        matches!(binding_of(&l.pat), Some(i) if i.mutability.is_some() || i.by_ref.is_some());
-    let slot = match value {
-        Some(v) => Slot::Val(v),
-        None => match f.classify(&init.expr) {
-            Some(slot) => slot,
-            None if mutable => Slot::Opaque,
-            None => fixed_slot(f.scopes(), &init.expr),
-        },
-    };
-    f.scopes().bind(name, slot);
 }
 
 /// `x`·`mut x`·`x: T` 패턴의 식별자 노드.
@@ -275,37 +186,51 @@ fn fixed_slot<V: Clone>(scopes: &Scopes<V>, init: &syn::Expr) -> Slot<V> {
 }
 
 /// 식이 뒤로 이어지지 않는가(구문만 본다) — `return`·`break`·`continue`, 패닉 매크로,
-/// 그런 식으로 끝나는 블록.
+/// 그런 식으로 끝나는 블록. 블록의 끝 식을 따라 내려가는 반복이다.
 pub(super) fn diverges(e: &syn::Expr) -> bool {
-    match e {
-        syn::Expr::Return(_) | syn::Expr::Break(_) | syn::Expr::Continue(_) => true,
-        syn::Expr::Macro(m) => m.mac.path.segments.last().is_some_and(|s| {
-            matches!(
-                s.ident.to_string().as_str(),
-                "panic" | "unreachable" | "todo" | "unimplemented" | "bail"
-            )
-        }),
-        syn::Expr::Block(b) => block_diverges(&b.block),
-        syn::Expr::Unsafe(u) => block_diverges(&u.block),
-        syn::Expr::Paren(p) => diverges(&p.expr),
-        syn::Expr::Call(c) => matches!(&*c.func, syn::Expr::Path(p)
-            if p.path.segments.len() >= 2
-                && p.path.segments.last().is_some_and(|s| s.ident == "exit" || s.ident == "abort")),
+    let mut cur = e;
+    loop {
+        let block = match cur {
+            syn::Expr::Return(_) | syn::Expr::Break(_) | syn::Expr::Continue(_) => return true,
+            syn::Expr::Macro(m) => return panics(&m.mac),
+            syn::Expr::Block(b) => &b.block,
+            syn::Expr::Unsafe(u) => &u.block,
+            syn::Expr::Paren(p) => {
+                cur = &p.expr;
+                continue;
+            }
+            syn::Expr::Call(c) => {
+                return matches!(&*c.func, syn::Expr::Path(p)
+                    if p.path.segments.len() >= 2
+                        && p.path.segments.last().is_some_and(|s| s.ident == "exit" || s.ident == "abort"));
+            }
+            _ => return false,
+        };
+        match block.stmts.last() {
+            Some(syn::Stmt::Expr(e, _)) => cur = e,
+            Some(syn::Stmt::Macro(m)) => return panics(&m.mac),
+            _ => return false,
+        }
+    }
+}
+
+/// 블록이 뒤로 이어지지 않는 문장으로 끝나는가.
+fn block_diverges(b: &syn::Block) -> bool {
+    match b.stmts.last() {
+        Some(syn::Stmt::Expr(e, _)) => diverges(e),
+        Some(syn::Stmt::Macro(m)) => panics(&m.mac),
         _ => false,
     }
 }
 
-fn block_diverges(b: &syn::Block) -> bool {
-    match b.stmts.last() {
-        Some(syn::Stmt::Expr(e, _)) => diverges(e),
-        Some(syn::Stmt::Macro(m)) => m.mac.path.segments.last().is_some_and(|s| {
-            matches!(
-                s.ident.to_string().as_str(),
-                "panic" | "unreachable" | "todo" | "unimplemented" | "bail"
-            )
-        }),
-        _ => false,
-    }
+/// 돌아오지 않는 매크로인가(`panic!`·`unreachable!`·`todo!`·`unimplemented!`·`bail!`).
+fn panics(m: &syn::Macro) -> bool {
+    m.path.segments.last().is_some_and(|s| {
+        matches!(
+            s.ident.to_string().as_str(),
+            "panic" | "unreachable" | "todo" | "unimplemented" | "bail"
+        )
+    })
 }
 
 /// `return`의 값이 추적 값일 리 없는 모양인가 — 오류·없음·리터럴.
@@ -317,177 +242,6 @@ fn plainly_untracked(e: &syn::Expr) -> bool {
         syn::Expr::Call(c) => matches!(&*c.func, syn::Expr::Path(p) if p.path.is_ident("Err")),
         syn::Expr::Paren(p) => plainly_untracked(&p.expr),
         _ => false,
-    }
-}
-
-/// 식을 평가한다 — 제어 흐름은 여기서, 나머지는 도메인이 본다.
-pub(super) fn eval<F: Flow>(f: &mut F, e: &syn::Expr) -> Option<F::V> {
-    match e {
-        syn::Expr::Paren(p) => eval(f, &p.expr),
-        syn::Expr::Group(g) => eval(f, &g.expr),
-        syn::Expr::Reference(r) => eval(f, &r.expr),
-        syn::Expr::Await(a) => eval(f, &a.base),
-        syn::Expr::Try(t) => eval(f, &t.expr),
-        syn::Expr::Block(b) => block(f, &b.block),
-        syn::Expr::Unsafe(u) => block(f, &u.block),
-        syn::Expr::Const(c) => block(f, &c.block),
-        syn::Expr::TryBlock(t) => block(f, &t.block),
-        syn::Expr::If(i) => {
-            let mut fork = Fork::new(f);
-            let at = i.span();
-            f.region(true, Region::Branch, at);
-            let then_v = fork.arm(f, block_diverges(&i.then_branch), |f| {
-                f.scopes().push();
-                eval(f, &i.cond);
-                let v = block(f, &i.then_branch);
-                f.scopes().pop();
-                v
-            });
-            let mut values = Vec::new();
-            if !block_diverges(&i.then_branch) {
-                values.push(then_v);
-            }
-            let has_else = i.else_branch.is_some();
-            if let Some((_, otherwise)) = &i.else_branch {
-                let gone = diverges(otherwise);
-                let v = fork.arm(f, gone, |f| eval(f, otherwise));
-                if !gone {
-                    values.push(v);
-                }
-            }
-            f.region(false, Region::Branch, at);
-            fork.join(f, at, Region::Branch, !has_else);
-            if has_else {
-                merge_values(f, &values, at, Region::Branch)
-            } else {
-                None
-            }
-        }
-        syn::Expr::Match(m) => {
-            eval(f, &m.expr);
-            let at = m.span();
-            let mut fork = Fork::new(f);
-            let mut values = Vec::new();
-            f.region(true, Region::Branch, at);
-            for arm in &m.arms {
-                let gone = diverges(&arm.body);
-                let v = fork.arm(f, gone, |f| {
-                    f.scopes().push();
-                    f.scopes().bind_pat(&arm.pat);
-                    if let Some((_, guard)) = &arm.guard {
-                        eval(f, guard);
-                    }
-                    let v = eval(f, &arm.body);
-                    f.scopes().pop();
-                    v
-                });
-                if !gone {
-                    values.push(v);
-                }
-            }
-            f.region(false, Region::Branch, at);
-            fork.join(f, at, Region::Branch, m.arms.is_empty());
-            merge_values(f, &values, at, Region::Branch)
-        }
-        syn::Expr::ForLoop(l) => {
-            eval(f, &l.expr);
-            repeat(f, l.span(), |f| {
-                f.scopes().bind_pat(&l.pat);
-                block(f, &l.body);
-            });
-            None
-        }
-        syn::Expr::While(w) => {
-            repeat(f, w.span(), |f| {
-                eval(f, &w.cond);
-                block(f, &w.body);
-            });
-            None
-        }
-        syn::Expr::Loop(l) => {
-            repeat(f, l.span(), |f| {
-                block(f, &l.body);
-            });
-            None
-        }
-        syn::Expr::Closure(c) => {
-            let at = c.span();
-            let kept = f.returns().len();
-            let mut fork = Fork::new(f);
-            f.region(true, Region::Deferred, at);
-            let value = fork.arm(f, false, |f| {
-                f.scopes().push();
-                for input in &c.inputs {
-                    f.scopes().bind_pat(input);
-                }
-                let v = eval(f, &c.body);
-                f.scopes().pop();
-                v
-            });
-            f.region(false, Region::Deferred, at);
-            // 클로저의 `return`은 바깥 함수의 반환이 아니다.
-            f.returns().truncate(kept);
-            fork.join(f, at, Region::Deferred, true);
-            f.closure_value(value.as_ref(), c);
-            None
-        }
-        syn::Expr::Async(a) => {
-            let at = a.span();
-            let kept = f.returns().len();
-            let mut fork = Fork::new(f);
-            f.region(true, Region::Deferred, at);
-            fork.arm(f, false, |f| {
-                block(f, &a.block);
-            });
-            f.region(false, Region::Deferred, at);
-            f.returns().truncate(kept);
-            fork.join(f, at, Region::Deferred, true);
-            None
-        }
-        syn::Expr::Return(r) => {
-            if let Some(inner) = &r.expr {
-                let v = eval(f, inner);
-                if v.is_some() || !plainly_untracked(inner) {
-                    f.returns().push(v);
-                }
-            }
-            None
-        }
-        syn::Expr::Assign(a) => {
-            let v = eval(f, &a.right);
-            match &*a.left {
-                syn::Expr::Path(p) if p.path.get_ident().is_some() => {
-                    let name = p.path.segments[0].ident.to_string();
-                    let slot = match v {
-                        Some(v) => Slot::Val(v),
-                        None => Slot::Opaque,
-                    };
-                    f.scopes().assign(&name, slot);
-                }
-                other => {
-                    // 구조 분해 대입 `(a, b) = ..`의 왼쪽 이름은 값을 모르게 된다.
-                    let mut names = Vec::new();
-                    assigned_names(other, &mut names);
-                    for name in names {
-                        f.scopes().assign(&name, Slot::Opaque);
-                    }
-                }
-            }
-            None
-        }
-        syn::Expr::Let(l) => {
-            eval(f, &l.expr);
-            f.scopes().bind_pat(&l.pat);
-            None
-        }
-        syn::Expr::Binary(b) => {
-            // let 체인은 왼쪽부터 묶는다 — 오른쪽은 왼쪽의 바인딩을 본다.
-            eval(f, &b.left);
-            eval(f, &b.right);
-            None
-        }
-        syn::Expr::Macro(m) => mac(f, &m.mac),
-        other => f.leaf(other),
     }
 }
 
@@ -523,62 +277,396 @@ fn assigned_names(e: &syn::Expr, out: &mut Vec<String>) {
     }
 }
 
+/// 블록·식·`let`·매크로를 걷는 재귀 하강 — 서로를 부르는 다섯 걸음을 한 트레이트의
+/// 메서드로 둔다.
+///
+/// `Flow`를 구현한 평가기는 모두 이 걸음을 그대로 쓴다. 평가기의 `leaf`가 다시 `eval`을
+/// 부르므로 걸음과 평가기는 한 재귀를 이룬다 — 걸음을 `Flow`의 확장으로 두면 그 재귀가
+/// 평가기 타입 하나의 메서드 사이에 머문다.
+trait Walk: Flow + Sized {
+    /// 블록을 순서대로 평가하고 꼬리식 값을 돌려준다.
+    fn walk_block(&mut self, b: &syn::Block) -> Option<Self::V> {
+        let f = self;
+        f.scopes().push_block(&b.stmts);
+        let mut tail = None;
+        for stmt in &b.stmts {
+            tail = None;
+            match stmt {
+                syn::Stmt::Local(l) => f.walk_local(l),
+                syn::Stmt::Expr(e, semi) => {
+                    if let Some(cfg) = crate::modtree::cfg_of(expr_attrs(e)) {
+                        // `#[cfg(..)] { app = app.route(..); }` — 성립하는 빌드에서만 실행된다.
+                        if !super::common::cfg_is_test_only(&cfg) {
+                            let mut fork = Fork::new(f);
+                            f.region(true, Region::Branch, e.span());
+                            fork.arm(f, diverges(e), |f| {
+                                f.walk_eval(e);
+                            });
+                            f.region(false, Region::Branch, e.span());
+                            fork.join(f, e.span(), Region::Branch, true);
+                        }
+                        continue;
+                    }
+                    let v = f.walk_eval(e);
+                    if semi.is_none() {
+                        tail = v;
+                    }
+                    if matches!(e, syn::Expr::Return(_)) {
+                        // 뒤의 문장은 실행되지 않는다.
+                        break;
+                    }
+                }
+                syn::Stmt::Macro(m) => {
+                    f.walk_mac(&m.mac);
+                }
+                syn::Stmt::Item(_) => {}
+            }
+        }
+        f.scopes().pop();
+        tail
+    }
+
+    /// `let` 문 하나 — 초기식을 평가하고 패턴의 이름을 묶는다.
+    fn walk_local(&mut self, l: &syn::Local) {
+        let f = self;
+        if let Some(cfg) = crate::modtree::cfg_of(&l.attrs) {
+            if super::common::cfg_is_test_only(&cfg) {
+                return;
+            }
+            // 조건부 `let` — 성립하지 않는 빌드에서는 바깥의 같은 이름이 그대로다.
+            let mut fork = Fork::new(f);
+            f.region(true, Region::Branch, l.span());
+            fork.arm(f, false, |f| f.walk_bind_local(l));
+            f.region(false, Region::Branch, l.span());
+            fork.join(f, l.span(), Region::Branch, true);
+            return;
+        }
+        f.walk_bind_local(l);
+    }
+
+    fn walk_bind_local(&mut self, l: &syn::Local) {
+        let f = self;
+        let Some(init) = &l.init else {
+            f.scopes().bind_pat(&l.pat);
+            return;
+        };
+        let value = f.walk_eval(&init.expr);
+        if let Some((_, otherwise)) = &init.diverge {
+            // `let … else { .. }` — else 블록은 빠져나간다. 안의 서빙·return만 본다.
+            let mut fork = Fork::new(f);
+            fork.arm(f, true, |f| {
+                f.walk_eval(otherwise);
+            });
+            fork.join(f, l.span(), Region::Branch, true);
+        }
+        let Some(name) = pat_ident(&l.pat) else {
+            f.scopes().bind_pat(&l.pat);
+            return;
+        };
+        let mutable =
+            matches!(binding_of(&l.pat), Some(i) if i.mutability.is_some() || i.by_ref.is_some());
+        let slot = match value {
+            Some(v) => Slot::Val(v),
+            None => match f.classify(&init.expr) {
+                Some(slot) => slot,
+                None if mutable => Slot::Opaque,
+                None => fixed_slot(f.scopes(), &init.expr),
+            },
+        };
+        f.scopes().bind(name, slot);
+    }
+
+    /// 식을 평가한다 — 제어 흐름은 여기서, 나머지는 도메인이 본다.
+    fn walk_eval(&mut self, e: &syn::Expr) -> Option<Self::V> {
+        let f = self;
+        match e {
+            syn::Expr::Paren(p) => f.walk_eval(&p.expr),
+            syn::Expr::Group(g) => f.walk_eval(&g.expr),
+            syn::Expr::Reference(r) => f.walk_eval(&r.expr),
+            syn::Expr::Await(a) => f.walk_eval(&a.base),
+            syn::Expr::Try(t) => f.walk_eval(&t.expr),
+            syn::Expr::Block(b) => f.walk_block(&b.block),
+            syn::Expr::Unsafe(u) => f.walk_block(&u.block),
+            syn::Expr::Const(c) => f.walk_block(&c.block),
+            syn::Expr::TryBlock(t) => f.walk_block(&t.block),
+            syn::Expr::If(i) => {
+                let mut fork = Fork::new(f);
+                let at = i.span();
+                f.region(true, Region::Branch, at);
+                let then_v = fork.arm(f, block_diverges(&i.then_branch), |f| {
+                    f.scopes().push();
+                    f.walk_eval(&i.cond);
+                    let v = f.walk_block(&i.then_branch);
+                    f.scopes().pop();
+                    v
+                });
+                let mut values = Vec::new();
+                if !block_diverges(&i.then_branch) {
+                    values.push(then_v);
+                }
+                let has_else = i.else_branch.is_some();
+                if let Some((_, otherwise)) = &i.else_branch {
+                    let gone = diverges(otherwise);
+                    let v = fork.arm(f, gone, |f| f.walk_eval(otherwise));
+                    if !gone {
+                        values.push(v);
+                    }
+                }
+                f.region(false, Region::Branch, at);
+                fork.join(f, at, Region::Branch, !has_else);
+                if has_else {
+                    merge_values(f, &values, at, Region::Branch)
+                } else {
+                    None
+                }
+            }
+            syn::Expr::Match(m) => {
+                f.walk_eval(&m.expr);
+                let at = m.span();
+                let mut fork = Fork::new(f);
+                let mut values = Vec::new();
+                f.region(true, Region::Branch, at);
+                for arm in &m.arms {
+                    let gone = diverges(&arm.body);
+                    let v = fork.arm(f, gone, |f| {
+                        f.scopes().push();
+                        f.scopes().bind_pat(&arm.pat);
+                        if let Some((_, guard)) = &arm.guard {
+                            f.walk_eval(guard);
+                        }
+                        let v = f.walk_eval(&arm.body);
+                        f.scopes().pop();
+                        v
+                    });
+                    if !gone {
+                        values.push(v);
+                    }
+                }
+                f.region(false, Region::Branch, at);
+                fork.join(f, at, Region::Branch, m.arms.is_empty());
+                merge_values(f, &values, at, Region::Branch)
+            }
+            syn::Expr::ForLoop(l) => {
+                f.walk_eval(&l.expr);
+                repeat(f, l.span(), |f| {
+                    f.scopes().bind_pat(&l.pat);
+                    f.walk_block(&l.body);
+                });
+                None
+            }
+            syn::Expr::While(w) => {
+                repeat(f, w.span(), |f| {
+                    f.walk_eval(&w.cond);
+                    f.walk_block(&w.body);
+                });
+                None
+            }
+            syn::Expr::Loop(l) => {
+                repeat(f, l.span(), |f| {
+                    f.walk_block(&l.body);
+                });
+                None
+            }
+            syn::Expr::Closure(c) => {
+                let at = c.span();
+                let kept = f.returns().len();
+                let mut fork = Fork::new(f);
+                f.region(true, Region::Deferred, at);
+                let value = fork.arm(f, false, |f| {
+                    f.scopes().push();
+                    for input in &c.inputs {
+                        f.scopes().bind_pat(input);
+                    }
+                    let v = f.walk_eval(&c.body);
+                    f.scopes().pop();
+                    v
+                });
+                f.region(false, Region::Deferred, at);
+                // 클로저의 `return`은 바깥 함수의 반환이 아니다.
+                f.returns().truncate(kept);
+                fork.join(f, at, Region::Deferred, true);
+                f.closure_value(value.as_ref(), c);
+                None
+            }
+            syn::Expr::Async(a) => {
+                let at = a.span();
+                let kept = f.returns().len();
+                let mut fork = Fork::new(f);
+                f.region(true, Region::Deferred, at);
+                fork.arm(f, false, |f| {
+                    f.walk_block(&a.block);
+                });
+                f.region(false, Region::Deferred, at);
+                f.returns().truncate(kept);
+                fork.join(f, at, Region::Deferred, true);
+                None
+            }
+            syn::Expr::Return(r) => {
+                if let Some(inner) = &r.expr {
+                    let v = f.walk_eval(inner);
+                    if v.is_some() || !plainly_untracked(inner) {
+                        f.returns().push(v);
+                    }
+                }
+                None
+            }
+            syn::Expr::Assign(a) => {
+                let v = f.walk_eval(&a.right);
+                match &*a.left {
+                    syn::Expr::Path(p) if p.path.get_ident().is_some() => {
+                        let name = p.path.segments[0].ident.to_string();
+                        let slot = match v {
+                            Some(v) => Slot::Val(v),
+                            None => Slot::Opaque,
+                        };
+                        f.scopes().assign(&name, slot);
+                    }
+                    other => {
+                        // 구조 분해 대입 `(a, b) = ..`의 왼쪽 이름은 값을 모르게 된다.
+                        let mut names = Vec::new();
+                        assigned_names(other, &mut names);
+                        for name in names {
+                            f.scopes().assign(&name, Slot::Opaque);
+                        }
+                    }
+                }
+                None
+            }
+            syn::Expr::Let(l) => {
+                f.walk_eval(&l.expr);
+                f.scopes().bind_pat(&l.pat);
+                None
+            }
+            syn::Expr::Binary(b) => {
+                // let 체인은 왼쪽부터 묶는다 — 오른쪽은 왼쪽의 바인딩을 본다.
+                f.walk_eval(&b.left);
+                f.walk_eval(&b.right);
+                None
+            }
+            syn::Expr::Macro(m) => f.walk_mac(&m.mac),
+            other => f.leaf(other),
+        }
+    }
+
+    /// 매크로 호출 — 인자를 식으로 읽을 수 있으면 걷는다.
+    ///
+    /// `tokio::select!`는 가지마다 퓨처와 본문을 읽고, 그 밖은 쉼표로 나뉜 식 목록
+    /// (`tokio::join!`·`vec!`·`println!`·`assert!`)으로 읽는다. 못 읽으면 도메인에 알린다.
+    fn walk_mac(&mut self, m: &syn::Macro) -> Option<Self::V> {
+        let f = self;
+        if is_select(m) {
+            let Ok(SelectArms(arms)) = m.parse_body::<SelectArms>() else {
+                f.opaque_macro(m);
+                return None;
+            };
+            let at = m.span();
+            // 모든 가지의 퓨처는 먼저 만들어진다 — 그 뒤 한 가지의 본문만 실행된다.
+            for arm in &arms {
+                if let Some(fut) = &arm.future {
+                    f.walk_eval(fut);
+                }
+            }
+            let mut fork = Fork::new(f);
+            f.region(true, Region::Branch, at);
+            for arm in &arms {
+                let gone = diverges(&arm.body);
+                fork.arm(f, gone, |f| {
+                    f.scopes().push();
+                    if let Some(pat) = &arm.pat {
+                        f.scopes().bind_pat(pat);
+                    }
+                    if let Some(guard) = &arm.guard {
+                        f.walk_eval(guard);
+                    }
+                    f.walk_eval(&arm.body);
+                    f.scopes().pop();
+                });
+            }
+            f.region(false, Region::Branch, at);
+            fork.join(f, at, Region::Branch, arms.is_empty());
+            return None;
+        }
+        let parser = syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated;
+        match m.parse_body_with(parser) {
+            Ok(args) => {
+                for a in &args {
+                    f.walk_eval(a);
+                }
+            }
+            Err(_) => f.opaque_macro(m),
+        }
+        None
+    }
+}
+
+impl<F: Flow> Walk for F {}
+
+/// 블록을 평가한다 — 끝 식의 값.
+pub(super) fn block<F: Flow>(f: &mut F, b: &syn::Block) -> Option<F::V> {
+    f.walk_block(b)
+}
+
+/// 식을 평가한다.
+pub(super) fn eval<F: Flow>(f: &mut F, e: &syn::Expr) -> Option<F::V> {
+    f.walk_eval(e)
+}
+
 /// 도메인이 모르는 식의 하위 식을 효과(서빙 지점·대입)만 보고 걷는다.
 pub(super) fn children<F: Flow>(f: &mut F, e: &syn::Expr) {
     match e {
         syn::Expr::Array(a) => a.elems.iter().for_each(|x| {
-            eval(f, x);
+            f.walk_eval(x);
         }),
         syn::Expr::Tuple(t) => t.elems.iter().for_each(|x| {
-            eval(f, x);
+            f.walk_eval(x);
         }),
         syn::Expr::Struct(s) => {
             for field in &s.fields {
-                eval(f, &field.expr);
+                f.walk_eval(&field.expr);
             }
             if let Some(rest) = &s.rest {
-                eval(f, rest);
+                f.walk_eval(rest);
             }
         }
         syn::Expr::Cast(c) => {
-            eval(f, &c.expr);
+            f.walk_eval(&c.expr);
         }
         syn::Expr::Field(x) => {
-            eval(f, &x.base);
+            f.walk_eval(&x.base);
         }
         syn::Expr::Index(i) => {
-            eval(f, &i.expr);
-            eval(f, &i.index);
+            f.walk_eval(&i.expr);
+            f.walk_eval(&i.index);
         }
         syn::Expr::Unary(u) => {
-            eval(f, &u.expr);
+            f.walk_eval(&u.expr);
         }
         syn::Expr::Range(r) => {
             if let Some(s) = &r.start {
-                eval(f, s);
+                f.walk_eval(s);
             }
             if let Some(s) = &r.end {
-                eval(f, s);
+                f.walk_eval(s);
             }
         }
         syn::Expr::Repeat(r) => {
-            eval(f, &r.expr);
+            f.walk_eval(&r.expr);
         }
         syn::Expr::Break(b) => {
             if let Some(x) = &b.expr {
-                eval(f, x);
+                f.walk_eval(x);
             }
         }
         syn::Expr::Call(c) => {
-            eval(f, &c.func);
+            f.walk_eval(&c.func);
             for a in &c.args {
-                eval(f, a);
+                f.walk_eval(a);
             }
         }
         syn::Expr::MethodCall(m) => {
-            eval(f, &m.receiver);
+            f.walk_eval(&m.receiver);
             for a in &m.args {
-                eval(f, a);
+                f.walk_eval(a);
             }
         }
         _ => {}
@@ -656,53 +744,4 @@ impl syn::parse::Parse for SelectArms {
 /// 매크로 이름이 `select`로 끝나는가(`tokio::select!`·`futures::select!`).
 pub(super) fn is_select(m: &syn::Macro) -> bool {
     m.path.segments.last().is_some_and(|s| s.ident == "select")
-}
-
-/// 매크로 호출 — 인자를 식으로 읽을 수 있으면 걷는다.
-///
-/// `tokio::select!`는 가지마다 퓨처와 본문을 읽고, 그 밖은 쉼표로 나뉜 식 목록
-/// (`tokio::join!`·`vec!`·`println!`·`assert!`)으로 읽는다. 못 읽으면 도메인에 알린다.
-fn mac<F: Flow>(f: &mut F, m: &syn::Macro) -> Option<F::V> {
-    if is_select(m) {
-        let Ok(SelectArms(arms)) = m.parse_body::<SelectArms>() else {
-            f.opaque_macro(m);
-            return None;
-        };
-        let at = m.span();
-        // 모든 가지의 퓨처는 먼저 만들어진다 — 그 뒤 한 가지의 본문만 실행된다.
-        for arm in &arms {
-            if let Some(fut) = &arm.future {
-                eval(f, fut);
-            }
-        }
-        let mut fork = Fork::new(f);
-        f.region(true, Region::Branch, at);
-        for arm in &arms {
-            let gone = diverges(&arm.body);
-            fork.arm(f, gone, |f| {
-                f.scopes().push();
-                if let Some(pat) = &arm.pat {
-                    f.scopes().bind_pat(pat);
-                }
-                if let Some(guard) = &arm.guard {
-                    eval(f, guard);
-                }
-                eval(f, &arm.body);
-                f.scopes().pop();
-            });
-        }
-        f.region(false, Region::Branch, at);
-        fork.join(f, at, Region::Branch, arms.is_empty());
-        return None;
-    }
-    let parser = syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated;
-    match m.parse_body_with(parser) {
-        Ok(args) => {
-            for a in &args {
-                eval(f, a);
-            }
-        }
-        Err(_) => f.opaque_macro(m),
-    }
-    None
 }
