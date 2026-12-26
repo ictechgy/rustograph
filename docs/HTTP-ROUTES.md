@@ -128,6 +128,7 @@ dispatch 하나만 선언한다). 둘 다 없으면 사실 0건과 `route-covera
 |---|---|
 | 워크스페이스에 axum·actix-web 의존이 없음 | 사실 0건 + `route-coverage:` |
 | 확인한 메이저 밖의 버전 | `route-framework-version-unknown:` |
+| 64 MiB를 넘거나 구문 중첩이 분석 상한을 넘어 파싱하지 않은 모듈 파일 | 그 파일의 등록·핸들러는 빠지고 파일 수를 `route-coverage:`로 낸다 |
 | 리터럴·`&str` 상수가 아닌 경로 | dynamic 사실(원문 요약 — 공백류를 한 칸으로 접고 제어 문자·NEL·U+2028/2029를 지운 한 줄, UTF-16 2,048 단위 이하. 템플릿으로 못 바꾼 리터럴 경로도 같다) + `route-coverage:` |
 | 평가하지 못한 nest·merge·서비스·설정 함수 | 그 자리 접두사가 리터럴이면 `templatePrefixes` 스코프의 `route-coverage:`, 아니면 스코프 없음 |
 | 조건·반복 안의 actix `ServiceConfig` 등록 | `route-coverage:` |

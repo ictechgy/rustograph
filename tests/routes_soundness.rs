@@ -1,0 +1,898 @@
+//! `rustograph routes --role server` — 병렬 리뷰가 찾은 건전성 반례의 회귀 테스트.
+//!
+//! 공통 원칙은 둘이다. 실제로 등록되지 않은 경로·동사·핸들러를 `dynamic: false`
+//! 사실로 내지 않는다. 평가하지 못한 등록은 조용히 버리지 않고 한계로 남긴다.
+
+use rustograph::source::routes::{self, RouteOptions};
+use serde_json::Value;
+use std::path::PathBuf;
+
+fn temp_crate(tag: &str, deps: &[(&str, &str)], src: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("rg-sound-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("app/src")).unwrap();
+    let mut dep_lines = String::new();
+    for (name, version) in deps {
+        let stub = dir.join(format!("stub-{name}"));
+        std::fs::create_dir_all(stub.join("src")).unwrap();
+        std::fs::write(
+            stub.join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"{version}\"\nedition = \"2021\"\n"),
+        )
+        .unwrap();
+        std::fs::write(stub.join("src/lib.rs"), "").unwrap();
+        dep_lines.push_str(&format!("{name} = {{ path = \"../stub-{name}\" }}\n"));
+    }
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("app/Cargo.toml"),
+        format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n{dep_lines}"),
+    )
+    .unwrap();
+    std::fs::write(dir.join("app/src/lib.rs"), src).unwrap();
+    dir
+}
+
+fn axum(tag: &str, src: &str) -> Value {
+    let dir = temp_crate(tag, &[("axum", "0.8.9")], src);
+    let d = routes::routes(&dir, "test", &RouteOptions { framework: None }).expect("routes");
+    let _ = std::fs::remove_dir_all(&dir);
+    serde_json::to_value(&d).expect("serializes")
+}
+
+fn actix(tag: &str, src: &str) -> Value {
+    let dir = temp_crate(tag, &[("actix-web", "4.15.0")], src);
+    let d = routes::routes(&dir, "test", &RouteOptions { framework: None }).expect("routes");
+    let _ = std::fs::remove_dir_all(&dir);
+    serde_json::to_value(&d).expect("serializes")
+}
+
+/// 사실의 `METHOD 채널 앵커 끝슬래시[ dynamic][ usr]` 요약.
+fn rows(doc: &Value) -> Vec<String> {
+    doc["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            format!(
+                "{} {} {} {}{}{}",
+                f["method"].as_str().unwrap(),
+                f["channel"].as_str().unwrap_or("null"),
+                f["pathAnchor"].as_str().unwrap(),
+                f["trailingSlash"].as_str().unwrap_or("-"),
+                if f["dynamic"] == true { " dynamic" } else { "" },
+                f.pointer("/symbol/usr")
+                    .and_then(Value::as_str)
+                    .map(|u| format!(" {u}"))
+                    .unwrap_or_default()
+            )
+        })
+        .collect()
+}
+
+fn limitations(doc: &Value) -> Vec<String> {
+    doc["limitations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l.as_str().unwrap().to_string())
+        .collect()
+}
+
+#[track_caller]
+fn has(doc: &Value, want: &str) {
+    let r = rows(doc);
+    assert!(r.iter().any(|x| x == want), "missing {want:?} in {r:#?}");
+}
+
+#[track_caller]
+fn lacks_channel(doc: &Value, channel: &str) {
+    let r = rows(doc);
+    assert!(
+        !r.iter().any(|x| x.split(' ').nth(1) == Some(channel)),
+        "unexpected {channel:?} in {r:#?}"
+    );
+}
+
+#[track_caller]
+fn limited(doc: &Value, needle: &str) {
+    let l = limitations(doc);
+    assert!(
+        l.iter().any(|x| x.contains(needle)),
+        "no {needle:?} in {l:#?}"
+    );
+}
+
+const AXUM_HEAD: &str = "use axum::{routing::get, Router};\nasync fn h() {}\nfn listener() {}\n";
+
+// ── axum: 서빙 시점의 값 ───────────────────────────────────
+
+/// 서빙 뒤에 같은 이름으로 다시 묶은 라우터는 서빙된 라우터가 아니다(Astra H10).
+#[test]
+fn axum_serves_the_router_bound_at_the_serve_point() {
+    let d = axum(
+        "servepoint",
+        &format!(
+            r#"{AXUM_HEAD}
+pub fn run() {{
+    let app: Router = Router::new().route("/served", get(h));
+    let _svc = app.into_make_service();
+    let app: Router = Router::new().route("/late", get(h));
+    drop(app);
+}}
+"#
+        ),
+    );
+    has(&d, "GET /served root strict app::h");
+    lacks_channel(&d, "/late");
+}
+
+/// 같은 이름을 두 번 서빙하면 둘 다 서빙된 라우터다(Opus H3).
+#[test]
+fn axum_two_serves_of_one_name_keep_both_routers() {
+    let d = axum(
+        "twoserves",
+        &format!(
+            r#"{AXUM_HEAD}
+fn public() -> Router {{ Router::new().route("/public", get(h)) }}
+fn admin() -> Router {{ Router::new().route("/admin", get(h)) }}
+pub async fn run() {{
+    let app = public();
+    axum::serve(listener(), app).await;
+    let app = admin();
+    axum::serve(listener(), app).await;
+}}
+"#
+        ),
+    );
+    has(&d, "GET /public root strict app::h");
+    has(&d, "GET /admin root strict app::h");
+}
+
+/// 클로저 안에서 다시 선언한 라우터를 서빙하면 그 라우터가 서빙된다. 호출하지 않은
+/// 클로저의 `return`은 바깥 함수의 반환이 아니다(Astra H10).
+#[test]
+fn axum_closure_scopes_are_separate() {
+    let d = axum(
+        "closure",
+        &format!(
+            r#"{AXUM_HEAD}
+pub fn run() {{
+    let app: Router = Router::new().route("/outer", get(h));
+    let start = move || {{
+        let app: Router = Router::new().route("/inner", get(h));
+        let _svc = app.into_make_service();
+    }};
+    drop(app);
+    start();
+}}
+pub fn built() -> Router {{
+    let _unused = || {{ return 1; }};
+    Router::new().route("/kept", get(h))
+}}
+pub async fn serve_built() {{ axum::serve(listener(), built()).await; }}
+"#
+        ),
+    );
+    has(&d, "GET /inner root strict app::h");
+    lacks_channel(&d, "/outer");
+    has(&d, "GET /kept root strict app::h");
+}
+
+/// 조건·반복 안의 등록과 가지마다 다른 라우터는 남기고 한계를 낸다(Astra H10, Opus H3).
+#[test]
+fn axum_conditional_and_repeated_registrations_are_kept_with_limitations() {
+    let d = axum(
+        "cond",
+        &format!(
+            r#"{AXUM_HEAD}
+pub async fn run(debug: bool, extra: Vec<String>) {{
+    let mut app = Router::new().route("/first", get(h));
+    if debug {{
+        app = app.route("/debug", get(h));
+    }}
+    for p in &extra {{
+        app = app.route(p, get(h));
+    }}
+    unsafe {{
+        app = app.route("/unsafe", get(h));
+    }}
+    axum::serve(listener(), app).await;
+}}
+pub async fn pick(x: bool) {{
+    let app = if x {{
+        Router::new().route("/left", get(h))
+    }} else {{
+        Router::new().route("/right", get(h))
+    }};
+    axum::serve(listener(), app).await;
+}}
+pub async fn replace(flag: bool) {{
+    let mut app = Router::new().route("/before", get(h));
+    if flag {{
+        app = Router::new().route("/after", get(h));
+    }}
+    axum::serve(listener(), app).await;
+}}
+"#
+        ),
+    );
+    for want in [
+        "GET /first root strict app::h",
+        "GET /debug root strict app::h",
+        "GET /unsafe root strict app::h",
+        "GET /left root strict app::h",
+        "GET /right root strict app::h",
+        "GET /before root strict app::h",
+        "GET /after root strict app::h",
+    ] {
+        has(&d, want);
+    }
+    limited(&d, "route-coverage: a conditional router registration");
+    limited(&d, "route-coverage: a repeated router registration");
+    // 반복 안의 비리터럴 경로는 dynamic 사실이다.
+    assert!(
+        rows(&d).iter().any(|r| r.contains(" dynamic")),
+        "{:#?}",
+        rows(&d)
+    );
+}
+
+/// `Router::default()`, 크레이트 별칭, 함수 안의 `use`, `tokio::spawn(async move {..})`,
+/// `tokio::select!` 안의 서빙을 읽는다(Opus H3).
+#[test]
+fn axum_common_shapes_are_evaluated() {
+    let d = axum(
+        "shapes",
+        r#"
+use axum as web;
+async fn h() {}
+fn listener() {}
+pub async fn by_default() {
+    let app = web::Router::default().route("/default", web::routing::get(h));
+    web::serve(listener(), app).await;
+}
+pub async fn local_use() {
+    use axum::routing::post;
+    use axum::Router as R;
+    let app = R::new().route("/local-use", post(h));
+    axum::serve(listener(), app).await;
+}
+pub fn spawned() {
+    let app = web::Router::new().route("/spawned", web::routing::get(h));
+    tokio::spawn(async move {
+        axum::serve(listener(), app).await;
+    });
+}
+pub async fn selected() {
+    let app = web::Router::new().route("/selected", web::routing::get(h));
+    tokio::select! {
+        _ = axum::serve(listener(), app) => {}
+        _ = shutdown() => {}
+    }
+}
+"#,
+    );
+    has(&d, "GET /default root strict app::h");
+    has(&d, "POST /local-use root strict app::h");
+    has(&d, "GET /spawned root strict app::h");
+    has(&d, "GET /selected root strict app::h");
+}
+
+/// 라우터를 매개변수로 받아 등록을 더하거나 서빙하는 함수는 호출 지점의 인자로 푼다(Opus H3).
+#[test]
+fn axum_router_parameters_are_substituted_at_the_call() {
+    let d = axum(
+        "params",
+        &format!(
+            r#"{AXUM_HEAD}
+fn add(r: Router) -> Router {{ r.route("/added", get(h)) }}
+async fn run(app: Router) {{ axum::serve(listener(), app).await; }}
+pub async fn main_like() {{
+    let app = add(Router::new().route("/base", get(h)));
+    run(app).await;
+}}
+"#
+        ),
+    );
+    has(&d, "GET /base root strict app::h");
+    has(&d, "GET /added root strict app::h");
+}
+
+/// 평가하지 못한 서빙 식과 어디에도 닿지 않는 라우터는 한계다(Opus H3).
+#[test]
+fn axum_unresolved_serve_and_lost_router_are_limitations() {
+    let d = axum(
+        "unresolved",
+        &format!(
+            r#"{AXUM_HEAD}
+pub async fn external() {{
+    axum::serve(listener(), other_crate::router()).await;
+}}
+pub fn lost() {{
+    let app = Router::new().route("/lost", get(h));
+    let (_a, _b) = (app, 1);
+}}
+"#
+        ),
+    );
+    limited(&d, "could not be evaluated");
+    limited(&d, "neither returned nor served");
+    lacks_channel(&d, "/lost");
+}
+
+// ── axum: 어휘 스코프 ─────────────────────────────────────
+
+/// 함수 안의 `const`·`let`이 모듈의 동명 상수·핸들러를 가린다(Astra H11, Opus H6·L3).
+#[test]
+fn axum_local_names_shadow_module_items() {
+    let d = axum(
+        "shadow",
+        &format!(
+            r#"{AXUM_HEAD}
+const P: &str = "/outer";
+async fn actual() {{}}
+pub fn run() {{
+    const P: &str = "/inner";
+    let h = actual;
+    let app: Router = Router::new().route(P, get(h));
+    let _svc = app.into_make_service();
+}}
+pub fn by_param(P: &str, h: fn()) {{
+    let app: Router = Router::new().route(P, get(h));
+    let _svc = app.into_make_service();
+}}
+pub fn by_closure() {{
+    let h = || async {{}};
+    let app: Router = Router::new().route("/closure", get(h));
+    let _svc = app.into_make_service();
+}}
+"#
+        ),
+    );
+    has(&d, "GET /inner root strict app::actual");
+    lacks_channel(&d, "/outer");
+    // 매개변수가 가린 경로는 dynamic이고 핸들러는 정점으로 확정하지 않는다.
+    let r = rows(&d);
+    assert!(
+        r.iter()
+            .any(|x| x.starts_with("GET P ") && x.contains(" dynamic")),
+        "{r:#?}"
+    );
+    assert!(r.iter().any(|x| x == "GET /closure root strict"), "{r:#?}");
+    limited(&d, "missing-route-usrs:");
+}
+
+/// 가린 지역 `get`은 axum의 `get`이 아니다.
+#[test]
+fn axum_shadowed_api_name_is_not_the_api() {
+    let d = axum(
+        "shadowapi",
+        &format!(
+            r#"{AXUM_HEAD}
+pub fn run() {{
+    let get = |_h: ()| 1;
+    let app: Router = Router::new().route("/x", get(()));
+    let _svc = app.into_make_service();
+}}
+"#
+        ),
+    );
+    assert!(
+        !rows(&d).iter().any(|r| r.starts_with("GET /x")),
+        "{:#?}",
+        rows(&d)
+    );
+    limited(&d, "a method router at");
+}
+
+// ── 테스트 제외와 cfg로 갈린 상수 ──────────────────────────
+
+/// `#[cfg(not(test))]`는 운영 코드다. `#[cfg(test)]` 상수는 고르지 않는다(Astra H12,
+/// Devin RG-02, Fable H3, Opus M4).
+#[test]
+fn cfg_not_test_is_production_and_cfg_test_constants_are_ignored() {
+    for flipped in [false, true] {
+        let consts = if flipped {
+            "#[cfg(test)] const P: &str = \"/fixtures\";\n#[cfg(not(test))] const P: &str = \"/prod\";"
+        } else {
+            "#[cfg(not(test))] const P: &str = \"/prod\";\n#[cfg(test)] const P: &str = \"/fixtures\";"
+        };
+        let d = axum(
+            "cfgtest",
+            &format!(
+                r#"{AXUM_HEAD}
+{consts}
+pub async fn run() {{
+    let app = Router::new().route(P, get(h));
+    axum::serve(listener(), app).await;
+}}
+#[cfg(not(test))]
+pub async fn only_prod() {{
+    let app = Router::new().route("/two", get(h));
+    axum::serve(listener(), app).await;
+}}
+#[cfg(all(test, unix))]
+pub async fn only_test() {{
+    let app = Router::new().route("/test-only", get(h));
+    axum::serve(listener(), app).await;
+}}
+"#
+            ),
+        );
+        has(&d, "GET /prod root strict app::h");
+        has(&d, "GET /two root strict app::h");
+        lacks_channel(&d, "/fixtures");
+        lacks_channel(&d, "/test-only");
+    }
+}
+
+/// 테스트가 아닌 조건으로 갈린 동명 상수는 값을 확정하지 않는다 — 선언 순서와 무관하다.
+#[test]
+fn conflicting_cfg_constants_are_dynamic() {
+    for flipped in [false, true] {
+        let (a, b) = if flipped {
+            ("windows", "unix")
+        } else {
+            ("unix", "windows")
+        };
+        let d = axum(
+            "cfgconflict",
+            &format!(
+                r#"{AXUM_HEAD}
+#[cfg({a})] const P: &str = "/{a}";
+#[cfg({b})] const P: &str = "/{b}";
+#[cfg(unix)] const SAME: &str = "/same";
+#[cfg(windows)] const SAME: &str = "/same";
+pub async fn run() {{
+    let app = Router::new().route(P, get(h)).route(SAME, get(h));
+    axum::serve(listener(), app).await;
+}}
+"#
+            ),
+        );
+        lacks_channel(&d, "/unix");
+        lacks_channel(&d, "/windows");
+        has(&d, "GET /same root strict app::h");
+        let r = rows(&d);
+        assert!(
+            r.iter()
+                .any(|x| x.starts_with("GET P ") && x.contains(" dynamic")),
+            "{r:#?}"
+        );
+        limited(&d, "route-coverage: a route path at");
+    }
+}
+
+/// `#[cfg]`로 갈린 동명 함수는 둘 다 평가한다 — 마지막 정의만 남기지 않는다.
+#[test]
+fn cfg_split_functions_are_all_evaluated() {
+    let d = axum(
+        "cfgfns",
+        &format!(
+            r#"{AXUM_HEAD}
+#[cfg(feature = "a")]
+fn app() -> Router {{ Router::new().route("/with-a", get(h)) }}
+#[cfg(not(feature = "a"))]
+fn app() -> Router {{ Router::new().route("/without-a", get(h)) }}
+pub async fn run() {{ axum::serve(listener(), app()).await; }}
+"#
+        ),
+    );
+    has(&d, "GET /with-a root strict app::h");
+    has(&d, "GET /without-a root strict app::h");
+    limited(&d, "cfg-dependent definitions");
+}
+
+// ── 동사 ───────────────────────────────────────────────
+
+/// 메서드 필터는 이름의 철자가 아니라 가리키는 상수로 정한다(Astra H15).
+#[test]
+fn axum_method_filter_follows_the_constant() {
+    let d = axum(
+        "filter",
+        r#"
+use axum::{routing::{on, MethodFilter}, Router};
+async fn h() {}
+const GET: MethodFilter = MethodFilter::POST;
+const BOTH: MethodFilter = MethodFilter::PUT.or(MethodFilter::DELETE);
+pub fn run(runtime: MethodFilter) {
+    let app: Router = Router::new()
+        .route("/x", on(GET, h))
+        .route("/both", on(BOTH, h))
+        .route("/direct", on(MethodFilter::PATCH, h))
+        .route("/runtime", on(runtime, h));
+    let _svc = app.into_make_service();
+}
+"#,
+    );
+    has(&d, "POST /x root strict app::h");
+    assert!(!rows(&d).iter().any(|r| r.starts_with("GET /x")));
+    has(&d, "PUT /both root strict app::h");
+    has(&d, "DELETE /both root strict app::h");
+    has(&d, "PATCH /direct root strict app::h");
+    // 읽지 못한 필터는 동사를 지어내지 않는다.
+    has(&d, "ANY /runtime root strict app::h");
+    limited(&d, "its methods are unknown");
+}
+
+// ── 정규화 ─────────────────────────────────────────────
+
+/// 한 라우터를 감싼 경로 정규화는 다른 라우터의 끝 슬래시 규칙을 바꾸지 않는다(Astra M06).
+#[test]
+fn axum_normalize_path_applies_to_the_wrapped_router_only() {
+    let d = axum(
+        "normscope",
+        &format!(
+            r#"{AXUM_HEAD}
+use tower_http::normalize_path::NormalizePath;
+pub fn plain() {{
+    let app: Router = Router::new().route("/plain", get(h));
+    let _svc = app.into_make_service();
+}}
+pub fn wrapped() {{
+    let other: Router = Router::new().route("/wrapped", get(h));
+    let svc = NormalizePath::trim_trailing_slash(other);
+    let _svc = axum::ServiceExt::<axum::extract::Request>::into_make_service(svc);
+}}
+"#
+        ),
+    );
+    has(&d, "GET /plain root strict app::h");
+    has(&d, "GET /wrapped root optional app::h");
+}
+
+// ── 평탄화 예산 ──────────────────────────────────────────
+
+/// 같은 하위 라우터를 두 번씩 nest하는 사슬은 지수로 커진다 — 값은 공유하고 평탄화는
+/// 예산에서 멈춰 한계를 낸다(Opus M3, Astra M12).
+#[test]
+fn axum_repeated_nesting_is_shared_and_capped() {
+    let mut src = String::from(AXUM_HEAD);
+    src.push_str("fn r0() -> Router { Router::new().route(\"/leaf\", get(h)) }\n");
+    src.push_str("fn e0() -> Router { Router::new() }\n");
+    for n in 1..=40 {
+        src.push_str(&format!(
+            "fn r{n}() -> Router {{ Router::new().nest(\"/a\", r{p}()).nest(\"/b\", r{p}()) }}\n",
+            p = n - 1
+        ));
+        src.push_str(&format!(
+            "fn e{n}() -> Router {{ Router::new().nest(\"/a\", e{p}()).nest(\"/b\", e{p}()) }}\n",
+            p = n - 1
+        ));
+    }
+    src.push_str("pub async fn run() { axum::serve(listener(), r40()).await; }\n");
+    src.push_str("pub async fn empty() { axum::serve(listener(), e40()).await; }\n");
+    let started = std::time::Instant::now();
+    let d = axum("nesting", &src);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(60),
+        "took {:?}",
+        started.elapsed()
+    );
+    limited(
+        &d,
+        "route-template-expansion-capped: router flattening stopped",
+    );
+    assert!(d["facts"].as_array().unwrap().len() <= 60_000);
+}
+
+// ── actix ──────────────────────────────────────────────
+
+const ACTIX_HEAD: &str = "use actix_web::{web, App};\nasync fn h() -> &'static str { \"\" }\n";
+
+fn group_of(doc: &Value, channel: &str) -> Option<Value> {
+    doc["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["channel"] == channel)
+        .and_then(|f| f.pointer("/order/group").cloned())
+}
+
+fn index_of(doc: &Value, channel: &str) -> Option<Value> {
+    doc["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["channel"] == channel)
+        .and_then(|f| f.pointer("/order/index").cloned())
+}
+
+/// 옮겨 간 App의 과거 상태는 서버가 아니다. 같은 이름으로 만든 두 App은 둘 다 남는다
+/// (Astra M05, Opus H4).
+#[test]
+fn actix_apps_are_tracked_by_constructor() {
+    let d = actix(
+        "appid",
+        &format!(
+            r#"{ACTIX_HEAD}
+pub fn moved() {{
+    let a = App::new().route("/a", web::get().to(h));
+    let b = a.route("/b", web::post().to(h));
+    drop(b);
+}}
+pub fn same_name() {{
+    let app = App::new().route("/first", web::get().to(h));
+    drop(app);
+    let app = App::new().route("/second", web::get().to(h));
+    drop(app);
+}}
+"#
+        ),
+    );
+    assert_eq!(
+        d["facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["channel"] == "/a")
+            .count(),
+        1,
+        "{:#?}",
+        rows(&d)
+    );
+    assert_eq!(group_of(&d, "/a"), group_of(&d, "/b"));
+    assert_eq!(index_of(&d, "/a"), Some(Value::from(0)));
+    assert_eq!(index_of(&d, "/b"), Some(Value::from(1)));
+    has(&d, "GET /first root strict app::h");
+    has(&d, "GET /second root strict app::h");
+    assert_ne!(group_of(&d, "/first"), group_of(&d, "/second"));
+}
+
+/// 조건부 등록, App 팩토리, 앞쪽 `return`은 남기거나 한계로 낸다(Opus H4).
+#[test]
+fn actix_conditional_factory_and_early_return() {
+    let d = actix(
+        "actixcond",
+        &format!(
+            r#"{ACTIX_HEAD}
+pub fn conditional(debug: bool) {{
+    let mut app = App::new().route("/always", web::get().to(h));
+    if debug {{
+        app = app.route("/dbg", web::get().to(h));
+    }}
+    drop(app);
+}}
+fn mk() -> App<()> {{ App::new().route("/made", web::get().to(h)) }}
+pub fn factory() {{
+    let app = mk().route("/kk", web::get().to(h));
+    drop(app);
+}}
+fn pick(y: bool) -> actix_web::Scope {{
+    if y {{
+        return web::scope("/one").route("/x", web::get().to(h));
+    }}
+    web::scope("/two").route("/x", web::get().to(h))
+}}
+pub fn early() {{
+    let app = App::new().service(pick(true));
+    drop(app);
+}}
+pub fn assigned() {{
+    let mut s = web::scope("/s");
+    s = s.route("/x", web::get().to(h));
+    let app = App::new().service(s);
+    drop(app);
+}}
+"#
+        ),
+    );
+    has(&d, "GET /always root strict app::h");
+    has(&d, "GET /dbg root strict app::h");
+    limited(&d, "a conditional or repeated registration");
+    has(&d, "GET /made root strict app::h");
+    has(&d, "GET /kk root strict app::h");
+    assert_eq!(group_of(&d, "/made"), group_of(&d, "/kk"));
+    // 가지마다 다른 스코프를 돌려주는 함수는 하나를 고르지 않는다.
+    limited(&d, "a service the analyzer could not evaluate");
+    has(&d, "GET /s/x root strict app::h");
+}
+
+/// `ServiceConfig`는 넘긴 인자 위치의 매개변수로 따라가고, 설정 함수 본문의 `let`·
+/// `unsafe`·`loop`·별칭을 읽는다(Astra M04, Opus H4).
+#[test]
+fn actix_service_config_delegation_and_statements() {
+    let d = actix(
+        "actixcfg",
+        &format!(
+            r#"{ACTIX_HEAD}
+fn install(version: u8, cfg: &mut web::ServiceConfig) {{
+    let _ = version;
+    cfg.route("/v", web::get().to(h));
+}}
+fn config(cfg: &mut web::ServiceConfig) {{
+    install(1, cfg);
+    let _ = cfg.route("/let", web::get().to(h));
+    unsafe {{
+        cfg.route("/unsafe", web::get().to(h));
+    }}
+    let r = cfg;
+    r.route("/alias", web::get().to(h));
+    loop {{
+        r.route("/loop", web::get().to(h));
+        break;
+    }}
+    external::setup(r);
+}}
+pub fn build() {{
+    let app = App::new().configure(config);
+    drop(app);
+}}
+"#
+        ),
+    );
+    for want in [
+        "GET /v root strict app::h",
+        "GET /let root strict app::h",
+        "GET /unsafe root strict app::h",
+        "GET /alias root strict app::h",
+        "GET /loop root strict app::h",
+    ] {
+        has(&d, want);
+    }
+    limited(&d, "a conditional or repeated registration");
+    limited(&d, "a configuration call the analyzer could not resolve");
+}
+
+/// 가드 생성자는 `use`로 펼친 원래 이름으로 읽는다(Astra H15).
+#[test]
+fn actix_guard_follows_the_import() {
+    let d = actix(
+        "guardalias",
+        r#"
+use actix_web::guard::Post as Get;
+use actix_web::{guard, web, App};
+async fn h() -> &'static str { "" }
+fn custom() -> impl guard::Guard { guard::Header("x", "y") }
+pub fn build() {
+    let Put = custom;
+    let app = App::new()
+        .service(web::resource("/write").guard(Get()).to(h))
+        .service(web::resource("/read").guard(guard::Get()).to(h))
+        .service(web::resource("/local").guard(Put()).to(h));
+    drop(app);
+}
+"#,
+    );
+    has(&d, "POST /write root strict app::h");
+    assert!(!rows(&d).iter().any(|r| r.starts_with("GET /write")));
+    has(&d, "GET /read root strict app::h");
+    // 지역 이름 `Put`은 actix의 가드가 아니다 — 동사를 정하지 않는다.
+    assert!(!rows(&d).iter().any(|r| r.starts_with("PUT /local")));
+    assert!(
+        d["facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["channel"] == "/local" && f["method"] == "ANY" && f["narrowed"] == true),
+        "{:#?}",
+        d["facts"]
+    );
+}
+
+/// actix도 지역 이름이 모듈 항목을 가리고, `web::resource(vec![..])`를 읽는다(Opus L2).
+#[test]
+fn actix_local_shadowing_and_vec_paths() {
+    let d = actix(
+        "actixshadow",
+        &format!(
+            r#"{ACTIX_HEAD}
+const P: &str = "/outer";
+async fn actual() -> &'static str {{ "" }}
+pub fn build() {{
+    const P: &str = "/inner";
+    let h = actual;
+    let app = App::new()
+        .route(P, web::get().to(h))
+        .service(web::resource(vec!["/v1", "/v2"]).to(actual));
+    drop(app);
+}}
+"#
+        ),
+    );
+    has(&d, "GET /inner root strict app::actual");
+    lacks_channel(&d, "/outer");
+    has(&d, "ANY /v1 root strict app::actual");
+    has(&d, "ANY /v2 root strict app::actual");
+}
+
+/// 같은 스코프를 두 번씩 등록하는 사슬도 예산에서 멈춘다(Opus M3).
+#[test]
+fn actix_repeated_scopes_are_capped() {
+    let mut src = String::from(ACTIX_HEAD);
+    src.push_str(
+        "fn s0() -> actix_web::Scope { web::scope(\"/l\").route(\"/leaf\", web::get().to(h)) }\n",
+    );
+    for n in 1..=40 {
+        src.push_str(&format!(
+            "fn s{n}() -> actix_web::Scope {{ web::scope(\"/a\").service(s{p}()).service(s{p}()) }}\n",
+            p = n - 1
+        ));
+    }
+    src.push_str("pub fn build() { let app = App::new().service(s40()); drop(app); }\n");
+    let started = std::time::Instant::now();
+    let d = actix("scopes", &src);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(60),
+        "took {:?}",
+        started.elapsed()
+    );
+    limited(
+        &d,
+        "route-template-expansion-capped: service expansion stopped",
+    );
+}
+
+/// 스코프가 1,000개를 넘거나 원소 합계가 10,000개를 넘는 문서는 isthmus가 문서째
+/// 거부한다 — 넘는 스코프는 싣지 않고(그 한계는 문서 전체에 걸린다) 그 수를 적는다.
+#[test]
+fn limitation_scopes_stay_within_the_exchange_caps() {
+    let mut src = String::from("use axum::{routing::get, Router};\nasync fn h() {}\n");
+    for i in 0..1_100 {
+        src.push_str(&format!(
+            "pub fn r{i}() -> Router {{ Router::new().route(\"/한글{i}\", get(h)) }}\n"
+        ));
+    }
+    let doc = axum("scope-cap", &src);
+    let lines = doc["limitations"].as_array().unwrap().len();
+    let scopes = doc["limitationScopes"].as_array().unwrap();
+    assert_eq!(scopes.len(), 1_000, "{lines} limitation lines");
+    let items: usize = scopes
+        .iter()
+        .map(|s| {
+            [
+                "templates",
+                "templatePrefixes",
+                "templateSuffixes",
+                "methods",
+            ]
+            .iter()
+            .map(|k| s[*k].as_array().map_or(0, Vec::len))
+            .sum::<usize>()
+        })
+        .sum();
+    assert!(items <= 10_000, "{items}");
+    // 스코프의 한계 번호는 여전히 실제 한계 문장을 가리킨다.
+    for s in scopes {
+        assert!((s["limitationIndex"].as_u64().unwrap() as usize) < lines);
+    }
+    limited(
+        &doc,
+        "route-limitation-scopes-capped: 100 limitation scope(s)",
+    );
+}
+
+/// 공백뿐인 `--service`는 isthmus가 문서째 거부한다 — 내기 전에 사용 오류(2)로 막는다.
+#[test]
+fn blank_client_service_is_a_usage_error() {
+    let dir = temp_crate("blank-service", &[("reqwest", "0.13.5")], "pub fn f() {}\n");
+    for blank in ["   ", "\u{a0}", ""] {
+        let argv: Vec<String> = [
+            "routes",
+            "--role",
+            "client",
+            "--service",
+            blank,
+            "--dir",
+            dir.to_str().unwrap(),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = rustograph::cli::run(&argv, &mut out, &mut err);
+        assert_eq!(code, 2, "{blank:?}");
+        assert!(out.is_empty(), "{blank:?}");
+        assert!(
+            String::from_utf8_lossy(&err).contains("--service must be a non-blank name"),
+            "{blank:?}: {}",
+            String::from_utf8_lossy(&err)
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

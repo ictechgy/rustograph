@@ -556,3 +556,100 @@ fn special_include_targets_fail_closed_without_reading_them() {
         std::fs::remove_file(fresh).unwrap();
     }
 }
+
+/// `--graph`는 정규 파일만 상한까지 읽는다 — FIFO는 여는 순간 쓰는 쪽을 영원히 기다려 CLI와 MCP 서버가
+/// 멈췄다. 디렉터리와 FIFO 모두 종료 코드 2의 "cannot read" 오류로 곧바로 끝난다.
+#[cfg(unix)]
+#[test]
+fn graph_snapshots_must_be_regular_files() {
+    let fixture = Fixture::new("special-graph");
+    let fifo = fixture.0.join("graph.fifo");
+    let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(made.success());
+    for special in [fifo.as_path(), fixture.0.as_path()] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rustograph"))
+            .args(["dead", "--graph"])
+            .arg(special)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if started.elapsed() > std::time::Duration::from_secs(20) {
+                child.kill().unwrap();
+                panic!("--graph {} blocked instead of failing", special.display());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(status.code(), Some(2), "{}", special.display());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("cannot read") && stderr.contains("not a regular file"),
+            "{stderr}"
+        );
+    }
+}
+
+/// 손으로 만든 스냅샷의 유령 항목(정점에 없는 root, 끝점이 정점에 없는 간선)은 버리고 그 수를 limitation으로
+/// 싣는다 — 예전에는 `dead --format json`의 `roots`와 `graph` 출력에 그대로 실렸다.
+#[test]
+fn snapshot_endpoints_outside_the_vertex_set_are_dropped_and_counted() {
+    let fixture = Fixture::new("dangling-graph");
+    let path = fixture.snapshot(Level::Symbol);
+    let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let vertex =
+        |id: &str| json!({"id": id, "kind": "fn", "crate": "c", "module": "c", "exported": false});
+    doc["vertices"] = json!([vertex("c::a"), vertex("c::b")]);
+    doc["roots"] = json!(["c::a", "c::ghost"]);
+    doc["edges"] = json!([
+        {"from": "c::a", "to": "c::b", "kind": "call"},
+        {"from": "c::a", "to": "c::nowhere", "kind": "call"},
+        {"from": "c::phantom", "to": "c::b", "kind": "call"},
+    ]);
+    std::fs::write(&path, serde_json::to_string(&doc).unwrap()).unwrap();
+    let loaded = export::load_file(&path).unwrap();
+    assert_eq!(loaded.roots, ["c::a"]);
+    assert_eq!(loaded.edges.len(), 1);
+    let note = "2 edges and 1 retention roots in the loaded document name vertices that are not in it; they were dropped";
+    assert!(
+        loaded.limitations.iter().any(|l| l == note),
+        "{:?}",
+        loaded.limitations
+    );
+    let report = analysis::dead(&loaded).unwrap();
+    assert_eq!(report.roots, ["c::a"]);
+    assert!(report.limitations.iter().any(|l| l == note));
+}
+
+/// `--wrappers`도 설정 파일처럼 상한까지만 읽는다 — 장치 경로(`/dev/zero`)를 주면 메모리를 다 쓰지 않고
+/// 종료 코드 2로 끝난다.
+#[cfg(unix)]
+#[test]
+fn wrapper_files_are_read_up_to_a_limit() {
+    let fixture = Fixture::new("wrappers-limit");
+    let output = Command::new(env!("CARGO_BIN_EXE_rustograph"))
+        .args([
+            "routes",
+            "--role",
+            "client",
+            "--wrappers",
+            "/dev/zero",
+            "--dir",
+        ])
+        .arg(&fixture.0)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cannot read --wrappers /dev/zero") && stderr.contains("larger than"),
+        "{stderr}"
+    );
+}

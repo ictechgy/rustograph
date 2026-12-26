@@ -271,6 +271,70 @@
   (`scripts/self-dead.expected`)과 대조한다(`scripts/verify-self-dead.sh`). 커버리지 잡의 `taiki-e/install-action`을
   v2.90.3(`cfdb7ed`)으로 올렸다(dependabot PR #55와 같은 핀).
 
+### 병렬 리뷰(2026-12-26) 수정
+
+네 모델 감사가 재현한 Critical·High와 합의된 P0/P1을 고친다. 공통 원칙은 둘이다: 증명하지 못한 것을 확정
+사실(`dynamic: false`, 확정 간선)로 내지 않고, 읽지 못한 것은 조용히 버리지 않고 limitation으로 센다. 같은 소스에서
+dead·cycles·rules·deps·schema·routes 결과가 바뀔 수 있다 — 항목마다 방향을 적었다.
+
+- **자식 프로세스·git**: change-impact와 reach·`graph --out`이 git 실행기를 하나(`gitexec`)로 쓴다. 저장소를 고르는
+  환경 변수(`GIT_DIR`·`GIT_INDEX_FILE`·`GIT_WORK_TREE`·`GIT_CONFIG_KEY_n` 등 `git rev-parse --local-env-vars` 목록)를
+  지우고, 시스템·사용자 설정과 모든 전송·lazy fetch를 끈다. 이전에는 pre-commit hook에서 돌린 change-impact가 사용자의
+  index에 base 트리를 써 건드리지 않은 파일이 base 내용으로 커밋됐고, 링크드 worktree의 HEAD가 detach됐다.
+  `--working-tree`는 index와 두 커밋 트리의 gitlink를 먼저 세어 서브모듈이 있으면 시작 전에 거부한다(이전에는 서브모듈의
+  filter 명령을 돌린 뒤에 거부했다). reach는 git이 고른 작업 트리가 `--dir`의 조상이 아니면 revision을 싣지 않고
+  `revision-unverified`로 알린다. 모든 자식(git·cargo·rustc·rustup·MCP 재실행)은 기한(`RUSTOGRAPH_SUBPROCESS_TIMEOUT_SECS`로
+  조정)과 표준 출력 256 MiB·표준 오류 1 MiB 상한 안에서 돌고, 넘으면 죽이고 회수한다 — FIFO를 가리키는
+  `include.path` 하나가 CLI와 MCP 서버를 무기한 세우지 못한다.
+- **`routes --role server`**: axum·actix 평가기가 블록마다 스코프를 쌓고 문장을 순서대로 걷는다. 서빙 지점에서 그
+  시점의 값을 기록하므로 서빙 뒤에 다시 묶은 라우터가 서빙된 것으로 나오지 않고, `if`·`match`·반복·`unsafe`·클로저·
+  `tokio::select!` 안의 등록을 가지마다 평가한다(값이 갈리면 `route-coverage:`). 함수 안의 `const`·`let`·매개변수·블록
+  `use`가 모듈의 같은 이름을 가린다. 테스트 전용 판정은 cfg를 평가한다 — `#[cfg(not(test))]` 운영 코드를 버리지 않고,
+  `#[cfg]`로 갈린 동명 상수·임포트·함수는 하나를 고르지 않는다. 평탄화 예산을 넘으면
+  `route-template-expansion-capped:`를 낸다.
+- **`routes --role client`**: 테스트 전용 상수는 버리고, `#[cfg]`로 값이 갈리거나 `static mut`인 상수는 접지 않고
+  `pathAnchor: base`와 limitation으로 남긴다. 지역 클로저·fn·매개변수·블록 `use`가 임포트한 API 이름을 가린다. 래퍼 메서드
+  호출은 실제로 가는 메서드를 먼저 정한다(고유 메서드 우선, 트레이트 구현이 여럿이면 세지 않고 limitation). 수정
+  추적은 읽기 전용 메서드 목록 밖의 모든 호출을 수정으로 본다. URL 파서가 거부하는 완전한 리터럴은 보낼 수 없는
+  요청으로 센다. 읽지 못한 매크로가 HTTP 클라이언트를 언급하면 센다.
+- **`schema`**: 문서 주석을 읽지 않고, 맥락 없는 리터럴은 SQL 문장 머리로 시작할 때만 받는다("Failed to delete file
+  from disk"가 테이블 `disk`를 만들었다). 보간 자리·이어 붙는 경계에 닿은 이름(`logs_{t}`)은 동적 사실이다. `WITH …
+  UPDATE`와 데이터 변경 CTE의 쓰기 대상을 낸다. `use sqlx::query`는 적힌 모듈·블록 안에서만 이름을 묶는다.
+  `#[sea_orm(ignore)]`·`#[sqlx(skip)]` 필드는 컬럼이 아니고, diesel `#[sql_name]`과 스키마 한정자가 실제 이름이다 —
+  **`table! { public.users .. }`를 가리키는 `users::table`의 채널이 `users`에서 `public.users`로 바뀐다.** `#[path]`로 여러
+  모듈이 싣는 파일은 사실을 소유 정점마다 낸다. 제어 문자·앞뒤 공백이 든 정적 이름은 동적으로 낮춘다. 공백뿐인
+  `--service`는 사용 오류(2)다. `limitationScopes`는 1,000개·원소 10,000개 안에서만 싣고 넘는 한계는 문서 전체에 건다.
+- **수확(harvest)**: 문장에 단 `#[cfg]`가 간선 조건에 실리고, 조건부 `let`은 `not (cfg)`로 바깥 아이템을 남긴다. 함수
+  본문 안의 `use`와 블록 지역 아이템이 모듈의 같은 이름을 가린다(거짓 순환과 unreachable이 사라진다). `Type::assoc()`는
+  고유 함수가 있으면 그것만 확정으로 잇고, 트레이트 impl이 여럿이면 추정으로 낮춘다. self 타입을 알아도 이은 간선이
+  없으면 이름 팬아웃으로 돌아간다(트레이트 기본 메서드·Deref 대상이 unreachable이었다). 2018 이후 에디션에서 `use`가
+  아닌 경로를 크레이트 루트로 넘기지 않는다(프렐류드 `Result`·`drop`이 루트의 같은 이름 아이템에 닿았다). `impl<T> Ext
+  for T`의 `T`를 같은 이름 구조체로 읽지 않는다. 식별자 패턴으로만 쓰인 const와 연관 상수 초기식에 간선을 둔다. 아이템
+  위치 매크로 호출은 펼치지 못하므로 건수를 limitation으로 센다.
+- **모듈 트리·deps**: 같은 부모가 같은 이름의 모듈을 `#[cfg]`로 갈라 두 번 선언하면 모든 선언의 합집합으로 싣는다 —
+  뒤의 선언이 앞의 것을 덮어써 `dead --exclude-tests`가 실제로 도는 함수를 unreachable로 냈다. 인라인과 파일 형태가
+  섞인 중복은 건수를 limitation으로 센다. 재노출을 제공한 직접 의존(`facade::ping()`)은 그 크레이트 루트로 참조 간선을
+  받아 `deps`가 unused로 보고하지 않는다.
+- **MCP·dead**: JSON 타입이 틀린 도구 인자와 객체가 아닌 `arguments`는 `isError: true`다(이전에는 `"retainPublic":
+  "true"`가 false로 읽혔다). `dead --format json`과 MCP `rustograph_dead`가 문서 단위 limitation을 판정 자신의 것 뒤에
+  싣는다 — 텍스트·JSON·MCP가 같은 집합을 낸다.
+- **스냅샷·래퍼 파일**: `--graph`는 512 MiB 이하의 정규 파일만 읽는다(FIFO에 무기한 멈추지 않는다). `--wrappers`는
+  64 MiB까지 읽는다. 스냅샷의 정점에 없는 root와 끝점이 정점에 없는 간선은 버리고 건수를 limitation으로 싣는다.
+- **`--semantic` 캐시·`--target`**: 캐시 키가 내용 해시다(크기가 같고 mtime이 보존된 편집에 적중하지 않는다). `.rs`가
+  아닌 `#[path]` 모듈 파일, 상위 디렉터리·`CARGO_HOME`의 `.cargo/config[.toml]`, `rust-toolchain(.toml)`,
+  `CARGO_BUILD_RUSTFLAGS`·`CARGO_BUILD_TARGET`·`CARGO_TARGET_*_RUSTFLAGS`, 워크스페이스 루트 밖 로컬 `path` 의존이 키에
+  들어간다. `--target`이 의미 엔진과 캐시 키에 닿는다 — 호스트의 해석이 다른 타깃의 확정 간선이 되지 않는다. 캐시는
+  심볼릭 링크를 따라 읽거나 쓰지 않고, 상한까지만 읽고, 같은 디렉터리의 임시 파일을 거쳐 쓰며, 새 `.rustograph/`에
+  `.gitignore`를 둔다. 키 형식이 바뀌어 이전 캐시는 한 번 빗나간다.
+- **스택 안전**: 깊게 중첩된 소스 파일 하나(괄호·단항·이항·메서드 사슬·`else if`·블록·제네릭·인라인 모듈 수만 겹)가
+  스택 오버플로(SIGABRT, 종료 134)로 CLI와 MCP 서버를 죽이지 않는다. 바이너리는 분석을 512 MiB 스택 스레드에서 돌리고
+  (`cli::run_process`), 구문 중첩이 분석 상한(비용 16,384)을 넘는 파일은 파싱하지 않는다 — 그런 모듈 파일 수를
+  limitation으로 세고, `schema`는 `unparsed-sources`로, `routes`는 `route-coverage:`·`route-call-coverage:`로 알리며(크기
+  상한을 넘은 파일도 이제 라우트 문서에 적는다 — 이전에는 조용히 빠졌다), `--out`은 기존 출력을 교체하지 않는다.
+  라이브러리를 직접 부르는 호출자는 상한만 적용받는다.
+- Rust 라이브러리 호출자: `source::Options`에 `target` 필드, `modtree::Module`에 `file_cfgs`, `modtree::ModTree`에
+  `mixed_duplicate_mods`가 생겼다. `sem::Engine::load`가 타깃 인자를 받는다.
+
 ## [0.7.0] - 2026-11-03
 
 v0.7.0의 아래 변경에는 Rust 라이브러리 호출자를 깨는 공개 구조체 필드 추가가 있다

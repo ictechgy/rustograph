@@ -18,7 +18,9 @@ mod axum;
 pub mod client;
 mod common;
 pub mod compose;
+mod flow;
 mod pattern;
+mod scope;
 pub mod template;
 pub mod validate;
 pub mod wrappers;
@@ -201,6 +203,18 @@ pub(crate) fn routes_with_inputs(
             let mut parts = crate::source::harvest_parts(dir, &meta, want_inputs)?;
             let inputs = parts.inputs.take();
             let ctx = Ctx::new(&parts, root.clone());
+            if parts.unread_files > 0 {
+                out.gap(
+                    "route-coverage:",
+                    format!(
+                        "{} module file(s) were not parsed (larger than {} MiB, or syntax nested \
+                         past the analysis limit); routes registered and handlers declared in them \
+                         are missing",
+                        parts.unread_files,
+                        crate::source::MAX_SOURCE_BYTES >> 20
+                    ),
+                );
+            }
             for u in uses.iter().filter(|u| u.framework == f) {
                 extract_use(&ctx, u, &mut out);
             }
@@ -543,6 +557,12 @@ fn fact_key(a: &RouteFact, b: &RouteFact) -> std::cmp::Ordering {
     key(a).cmp(&key(b))
 }
 
+/// isthmus가 받는 `limitationScopes` 항목 수 상한 — 넘으면 문서 전체를 거부한다.
+const MAX_LIMITATION_SCOPES: usize = 1_000;
+
+/// `limitationScopes` 전체의 원소(템플릿·접두사·접미사·메서드) 합계 상한.
+const MAX_LIMITATION_SCOPE_ITEMS: usize = 10_000;
+
 /// 공백을 한계 문장과 스코프로 바꾼다. 같은 문장·스코프는 하나로 합친다. 스코프가
 /// 계약 검사를 통과하지 못하면 스코프 없이(문서 전체 효과로) 남긴다.
 fn limitations(gaps: Vec<Gap>, meta_limits: &[String]) -> (Vec<String>, Vec<LimitationScope>) {
@@ -558,6 +578,7 @@ fn limitations(gaps: Vec<Gap>, meta_limits: &[String]) -> (Vec<String>, Vec<Limi
     ordered.sort();
     let mut lines: Vec<String> = Vec::new();
     let mut scopes: Vec<LimitationScope> = Vec::new();
+    let (mut scope_items, mut unscoped) = (0usize, 0usize);
     for (text, scope) in ordered {
         let index = lines.len();
         lines.push(text);
@@ -571,9 +592,27 @@ fn limitations(gaps: Vec<Gap>, meta_limits: &[String]) -> (Vec<String>, Vec<Limi
             };
             let value = serde_json::to_value(&entry).unwrap_or_default();
             if validate::scope_problem(&value).is_none() {
-                scopes.push(entry);
+                // 문서 전체 상한 — 넘는 스코프는 싣지 않는다. 스코프 없는 한계는 문서
+                // 전체에 걸리므로 덜 좁을 뿐 틀리지 않는다.
+                let items = entry.templates.len()
+                    + entry.template_prefixes.len()
+                    + entry.template_suffixes.len()
+                    + entry.methods.len();
+                if scopes.len() < MAX_LIMITATION_SCOPES
+                    && scope_items + items <= MAX_LIMITATION_SCOPE_ITEMS
+                {
+                    scope_items += items;
+                    scopes.push(entry);
+                } else {
+                    unscoped += 1;
+                }
             }
         }
+    }
+    if unscoped > 0 {
+        lines.push(format!(
+            "route-limitation-scopes-capped: {unscoped} limitation scope(s) exceed the exchange limits ({MAX_LIMITATION_SCOPES} scopes, {MAX_LIMITATION_SCOPE_ITEMS} scope items per document) and were dropped; those limitations apply document-wide"
+        ));
     }
     // cargo metadata 한계(resolve 없음 등)는 버전 판정의 근거가 약해진다는 뜻이다.
     for l in meta_limits {

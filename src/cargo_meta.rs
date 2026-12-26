@@ -13,6 +13,7 @@
 //! 작업 디렉터리에서 `--dir`로 분석해야 한다(README Security 절).
 //! Git 변경 캡처는 별도 [`CaptureContext`]에서 검증한 revision 내부 데이터 설정만 중립 CWD에 전달한다.
 
+use crate::subprocess::{self, Limits};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -171,11 +172,9 @@ pub fn normalize_name(name: &str) -> String {
 pub fn rustc_cfg_lines(triple: &str) -> Option<Vec<String>> {
     // 툴체인을 안전하게 정하지 못했으면 rustc를 띄우지 않는다 — rustc가 없을 때와 같은 None이라
     // 호출자가 트리플 추정으로 폴백한다(추정이 모르는 조건은 미지로 남아 limitation으로 센다).
-    let out = toolchain_command(Tool::Rustc)
-        .ok()?
-        .args(["--print", "cfg", "--target", triple])
-        .output()
-        .ok()?;
+    let mut command = toolchain_command(Tool::Rustc).ok()?;
+    command.args(["--print", "cfg", "--target", triple]);
+    let out = subprocess::run(&mut command, &Limits::toolchain()).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -192,11 +191,9 @@ pub fn rustc_cfg_lines(triple: &str) -> Option<Vec<String>> {
 /// 지문을 만들 수 없으니 캐시를 쓰지 않는다.
 pub fn rustc_version() -> Option<String> {
     // 툴체인을 정하지 못했으면 rustc가 없을 때처럼 None이다 — 캐시 없이 수확한다.
-    let out = toolchain_command(Tool::Rustc)
-        .ok()?
-        .arg("-vV")
-        .output()
-        .ok()?;
+    let mut command = toolchain_command(Tool::Rustc).ok()?;
+    command.arg("-vV");
+    let out = subprocess::run(&mut command, &Limits::toolchain()).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -231,13 +228,15 @@ pub fn load(dir: &Path) -> Result<Metadata, String> {
 /// [`load`]의 본체 — 정한 툴체인으로 `cargo metadata`를 돌린다. 툴체인을 인자로 받는 것은 단위 테스트가
 /// 가짜 rustup·cargo로 정한 툴체인을 줄 수 있게 하려는 것이다(프로세스 툴체인은 한 번만 정한다).
 fn load_with(dir: &Path, toolchain: &Toolchain) -> Result<Metadata, String> {
-    let out = toolchain
+    let mut command = toolchain
         .command_for(Tool::Cargo)
-        .map_err(|e| format!("failed to run cargo metadata: {e}"))?
-        .args(["metadata", "--format-version", "1", "--manifest-path"])
-        .arg(dir.join("Cargo.toml"))
-        .output()
         .map_err(|e| format!("failed to run cargo metadata: {e}"))?;
+    command
+        .args(["metadata", "--format-version", "1", "--manifest-path"])
+        .arg(dir.join("Cargo.toml"));
+    // 잠긴 패키지 캐시·응답 없는 레지스트리에 CLI와 MCP 서버가 무기한 서지 않게 기한 안에서 돈다.
+    let out = subprocess::run(&mut command, &Limits::cargo())
+        .map_err(|e| format!("failed to run cargo metadata: cargo {e}"))?;
     if !out.status.success() {
         return Err(metadata_failure(dir, &out.stderr, toolchain));
     }
@@ -508,9 +507,8 @@ fn rustup_command(rustup: &Path, dir: &Path) -> Command {
 fn rustup_stdout(mut command: Command, what: &str) -> Result<String, String> {
     let advice = "set RUSTUP_TOOLCHAIN (for example RUSTUP_TOOLCHAIN=stable) and RUSTC to the \
                   toolchain that rustograph should run";
-    let out = command
-        .output()
-        .map_err(|e| format!("failed to run `rustup {what}`: {e}; {advice}"))?;
+    let out = subprocess::run(&mut command, &Limits::toolchain())
+        .map_err(|e| format!("failed to run `rustup {what}`: rustup {e}; {advice}"))?;
     if !out.status.success() {
         return Err(format!(
             "`rustup {what}` failed: {}; {advice}",

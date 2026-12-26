@@ -703,6 +703,23 @@ impl Document {
             .filter(|l| l.contains(CAPPED_FAN_OUT_MARK))
     }
 
+    /// 정점에 없는 ID를 가리키는 간선과 보존 루트를 지우고 (지운 간선 수, 지운 루트 수)를 돌려준다. 밖에서 읽은
+    /// 문서에만 쓴다 — 수확은 그런 항목을 만들지 않는다(유령 정점 금지).
+    pub fn drop_dangling(&mut self) -> (usize, usize) {
+        let ids: std::collections::BTreeSet<&str> =
+            self.vertices.iter().map(|v| v.id.as_str()).collect();
+        let (edges, roots) = (self.edges.len(), self.roots.len());
+        let mut kept_edges = std::mem::take(&mut self.edges);
+        kept_edges.retain(|e| ids.contains(e.from.as_str()) && ids.contains(e.to.as_str()));
+        let mut kept_roots = std::mem::take(&mut self.roots);
+        kept_roots.retain(|r| ids.contains(r.as_str()));
+        drop(ids);
+        let dropped = (edges - kept_edges.len(), roots - kept_roots.len());
+        self.edges = kept_edges;
+        self.roots = kept_roots;
+        dropped
+    }
+
     /// `--exclude-tests` — `cfg(test)` 없이는 성립하지 않는 코드를 지운다.
     /// test=false 팩트로 평가해 확실히 거짓인 조건만 지운다 — 토큰 매칭이
     /// 아니라 평가라 `not(test)`·`any(test, unix)`·`feature = "test"`는

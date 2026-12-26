@@ -168,6 +168,13 @@ pub(crate) fn client_routes_with_inputs(
     }
     let collected = std::mem::take(&mut *sh.out.borrow_mut());
     let mut limitations = coverage(&members, &collected);
+    if parts.unread_files > 0 {
+        limitations.push(format!(
+            "route-call-coverage: {} module file(s) were not parsed (larger than {} MiB, or syntax nested past the analysis limit); requests made in them are not reported",
+            parts.unread_files,
+            crate::source::MAX_SOURCE_BYTES >> 20
+        ));
+    }
     limitations.extend(wrapper_gaps(&sh, &wrappers, &collected));
     let (facts, missing) = facts(&ctx, &collected.calls, &mut limitations)?;
     if missing > 0 {
@@ -298,6 +305,30 @@ fn coverage(members: &[Member], c: &Collected) -> Vec<String> {
         out.push(format!(
             "route-call-coverage: {} request-shaped call(s) are sent from a receiver that is not a proven reqwest::Client or ureq::Agent; they are not reported",
             c.unproven
+        ));
+    }
+    if !c.unstable_consts.is_empty() {
+        out.push(format!(
+            "route-call-coverage: {} constant(s) or static(s) used in a URL have cfg-dependent declarations or are `static mut` ({}); their value is not folded and the calls keep pathAnchor base",
+            c.unstable_consts.len(),
+            c.unstable_consts
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if c.unparsed_macros > 0 {
+        out.push(format!(
+            "route-call-coverage: {} macro invocation(s) that mention an HTTP client could not be parsed; requests inside them are not reported",
+            c.unparsed_macros
+        ));
+    }
+    if c.ambiguous_wrapper_calls > 0 {
+        out.push(format!(
+            "route-call-coverage: {} method call(s) match a declared wrapper name on a type with several trait implementations of that method; the callee is ambiguous and they are not reported",
+            c.ambiguous_wrapper_calls
         ));
     }
     if c.unrequestable > 0 {

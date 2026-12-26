@@ -1056,3 +1056,73 @@ fn name_fan_out_stays_within_the_calling_crates_dependencies() {
         d.limitations
     );
 }
+
+/// `--target`은 의미 해석에도 닿는다 — 호스트 설정으로 푼 본문을 다른 타깃의 확정 간선으로 쓰지 않는다.
+/// `#[cfg(unix)] use u::pick;`과 windows 쪽이 갈린 호출은 요청한 타깃의 대안에 붙는다. 예전에는 타깃을 주어도
+/// 호스트의 `pick` 하나만 조건 없이 확정했고, 두 함수가 모두 무조건부라 사후 타깃 필터로도 고쳐지지 않았다.
+#[test]
+fn semantic_resolution_follows_the_requested_target() {
+    let (other, wanted, host_pick) = if cfg!(windows) {
+        (
+            "x86_64-unknown-linux-gnu",
+            "semtarget::u::pick",
+            "semtarget::w::pick",
+        )
+    } else {
+        (
+            "x86_64-pc-windows-msvc",
+            "semtarget::w::pick",
+            "semtarget::u::pick",
+        )
+    };
+    let dir = std::env::temp_dir().join(format!("rustograph-sem-target-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    // 의미 엔진은 정규화된 경로로 본문을 맞춘다 — 링크를 거친 임시 경로(`/var` → `/private/var`)면 본문이
+    // syn 폴백으로 떨어져 이 검사가 엔진을 보지 못한다.
+    let dir = dir.canonicalize().unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname='semtarget'\nversion='0.1.0'\nedition='2021'\n[workspace]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/main.rs"),
+        "mod u { pub fn pick() {} }\nmod w { pub fn pick() {} }\n#[cfg(unix)]\nuse u::pick;\n#[cfg(windows)]\nuse w::pick;\nfn main() { pick() }\n",
+    )
+    .unwrap();
+    let load = |target: Option<&str>| {
+        source::load(
+            &dir,
+            &Options {
+                symbol_level: true,
+                semantic: true,
+                cache: false,
+                target: target.map(str::to_string),
+                ..Default::default()
+            },
+        )
+    };
+    let (host, cross) = (load(None), load(Some(other)));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (host, cross) = (host.unwrap(), cross.unwrap());
+    for doc in [&host, &cross] {
+        assert!(
+            doc.limitations
+                .iter()
+                .any(|l| l.starts_with("semantic analysis: 1 call/reference edges resolved")),
+            "the engine must resolve main's body: {:?}",
+            doc.limitations
+        );
+    }
+    assert!(call(&host, "semtarget::main", host_pick).is_some());
+    assert!(
+        call(&cross, "semtarget::main", wanted).is_some(),
+        "{:?}",
+        cross.edges
+    );
+    assert!(
+        call(&cross, "semtarget::main", host_pick).is_none(),
+        "the host alternative must not be a firm edge for {other}"
+    );
+}
