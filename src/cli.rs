@@ -237,8 +237,9 @@ fn routes_client(a: &Args) -> Result<(String, Option<source::HarvestInputs>), St
         }
     };
     let service = match a.get("service") {
-        Some(s) if s.is_empty() || s.chars().any(char::is_control) => {
-            return Err("--service must be a non-empty name without control characters".into())
+        // 공백뿐인 이름도 isthmus가 문서째 거부한다 — 내기 전에 막는다.
+        Some(s) if s.trim().is_empty() || s.chars().any(char::is_control) => {
+            return Err("--service must be a non-blank name without control characters".into())
         }
         other => other.map(str::to_string),
     };

@@ -36,7 +36,7 @@ use syn::{Expr, LitStr, Meta, Token};
 
 /// isthmus bridge-facts v1의 relation-use 사실이다.
 /// 키 순서는 계약 문서의 나열 순서를 따라 diff 가능하게 유지한다.
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 pub struct RelationFact {
     pub kind: &'static str,
     pub channel: String,
@@ -164,7 +164,7 @@ pub(crate) fn facts_with_inputs(
     // 모은다 — `x::table`·`x::dsl::y` 경로의 x를 이 목록으로만 관계에
     // 귀속해 같은 모양의 비diesel 경로를 정적 사실로 오독하지 않는다.
     for (_, _, ast) in &files {
-        collect_diesel_names(ast, &mut scan.diesel_tables);
+        collect_diesel_names(ast, &mut scan.diesel_tables, &mut scan.diesel_decls);
     }
     for (file, src, ast) in &files {
         scan_file(&mut scan, file, src, ast);
@@ -238,34 +238,58 @@ impl OwnerIndex {
         OwnerIndex { by_file }
     }
 
-    /// 바이트 오프셋을 감싸는 가장 안쪽 정점이다. 같은 범위의 후보가
-    /// 여럿이면(cfg 변형은 ID가 같다) 사전순 첫 ID로 결정적으로 고른다.
-    fn owner(&self, file: &Path, byte: usize) -> Option<&str> {
-        self.by_file
-            .get(file)?
-            .iter()
-            .filter(|(r, _)| r.start <= byte && byte < r.end)
-            .min_by(|(ra, ia), (rb, ib)| (ra.len(), ia).cmp(&(rb.len(), ib)))
+    /// 바이트 오프셋을 감싸는 가장 안쪽 정점들이다(사전순, 중복 없음).
+    ///
+    /// 범위가 같은 후보가 여럿이면 한 소스 파일을 여러 모듈이 싣는 경우다
+    /// (`#[path = "same.rs"] mod a;` + `mod b;`) — 본문 하나가 `a::read`이자 `b::read`다.
+    /// 사전순 하나만 고르면 실제 호출(`b::read`)에서 사실이 끊긴다. 모두 돌려준다.
+    fn owners(&self, file: &Path, byte: usize) -> Vec<&str> {
+        let Some(spans) = self.by_file.get(file) else {
+            return Vec::new();
+        };
+        let inside = || {
+            spans
+                .iter()
+                .filter(|(r, _)| r.start <= byte && byte < r.end)
+        };
+        let Some(len) = inside().map(|(r, _)| r.len()).min() else {
+            return Vec::new();
+        };
+        let ids: BTreeSet<&str> = inside()
+            .filter(|(r, _)| r.len() == len)
             .map(|(_, id)| id.as_str())
+            .collect();
+        ids.into_iter().collect()
     }
 }
 
-/// 사실마다 감싸는 그래프 정점을 symbol로 단다. 못 단 사실 수를 돌려준다.
+/// 사실마다 감싸는 그래프 정점을 symbol로 단다. 못 단 사실 수를 돌려준다. 소유 정점이
+/// 여럿이면(여러 모듈이 실은 파일) 정점마다 사실을 하나씩 둔다.
 /// 매개변수 이름을 `facts`로 두면 이름 해석이 fn facts로 읽어 거짓 순환이 된다.
-fn attach_symbols(list: &mut [RelationFact], root: &Path, index: Option<&OwnerIndex>) -> usize {
+fn attach_symbols(list: &mut Vec<RelationFact>, root: &Path, index: Option<&OwnerIndex>) -> usize {
     let mut missing = 0;
+    let mut extra: Vec<RelationFact> = Vec::new();
     for f in list.iter_mut() {
         let file = root.join(&f.location.path);
-        match index.and_then(|ix| ix.owner(&file, f.location.byte)) {
-            Some(id) => {
-                f.symbol = Some(FactSymbol {
-                    qualified_name: id.to_string(),
-                    usr: id.to_string(),
-                })
-            }
-            None => missing += 1,
+        let owners = index.map_or_else(Vec::new, |ix| ix.owners(&file, f.location.byte));
+        let Some((first, rest)) = owners.split_first() else {
+            missing += 1;
+            continue;
+        };
+        for id in rest {
+            let mut copy = f.clone();
+            copy.symbol = Some(FactSymbol {
+                qualified_name: id.to_string(),
+                usr: id.to_string(),
+            });
+            extra.push(copy);
         }
+        f.symbol = Some(FactSymbol {
+            qualified_name: first.to_string(),
+            usr: first.to_string(),
+        });
     }
+    list.append(&mut extra);
     missing
 }
 
@@ -446,20 +470,105 @@ struct SchemaScan {
     root: PathBuf,
     list: Vec<RelationFact>,
     limitations: Vec<String>,
-    unparsed: usize,                       // 파싱·읽기에 실패한 .rs 수
-    unparsed_table_macros: usize,          // table! 문법에 맞지 않은 매크로 수
-    unattributed: usize,                   // 관계를 알 수 없는 컬럼 어트리뷰트 수
-    unresolved_diesel: usize,              // 선언 이름과 맞지 않는 DSL 모양 경로 수
-    unlocated: usize,                      // span을 위치로 변환하지 못해 버린 사실 수
-    dynamic: usize,                        // 리터럴로 읽히지 않아 조인 불가한 SQL 인자 수
-    missing_usrs: usize,                   // 감싸는 그래프 정점이 없어 usr를 못 단 사실 수
-    graph_failed: bool,                    // 심볼 그래프 수확 자체가 실패했는가
-    diesel_tables: BTreeSet<String>,       // 워크스페이스의 diesel 선언 이름
+    unparsed: usize,                 // 파싱·읽기에 실패한 .rs 수
+    unparsed_table_macros: usize,    // table! 문법에 맞지 않은 매크로 수
+    unattributed: usize,             // 관계를 알 수 없는 컬럼 어트리뷰트 수
+    unresolved_diesel: usize,        // 선언 이름과 맞지 않는 DSL 모양 경로 수
+    unlocated: usize,                // span을 위치로 변환하지 못해 버린 사실 수
+    dynamic: usize,                  // 리터럴로 읽히지 않아 조인 불가한 SQL 인자 수
+    missing_usrs: usize,             // 감싸는 그래프 정점이 없어 usr를 못 단 사실 수
+    graph_failed: bool,              // 심볼 그래프 수확 자체가 실패했는가
+    unrepresentable: usize,          // 제어 문자·앞뒤 공백 때문에 정적 이름으로 못 낸 수
+    diesel_tables: BTreeSet<String>, // 워크스페이스의 diesel 선언 이름
+    /// `table!` 선언의 DSL 모듈 이름 → 실제 SQL 이름. 같은 모듈 이름의 선언이 서로
+    /// 다르면 None이다(어느 쪽인지 모른다).
+    diesel_decls: BTreeMap<String, Option<DieselDecl>>,
     latest: Option<std::time::SystemTime>, // 읽은 소스의 최신 mtime
     seen: BTreeSet<String>,
     /// 위치를 계산한 횟수 — 버릴 리터럴에 위치를 구하지 않는지 단위 테스트가 센다.
     #[cfg(test)]
     located: std::cell::Cell<usize>,
+}
+
+/// `table!` 선언 하나의 실제 SQL 이름이다 — `#[sql_name = ".."]`과 스키마 한정자를 반영한다.
+#[derive(Clone, PartialEq, Eq, Default, Debug)]
+struct DieselDecl {
+    /// escape한 관계 채널(`schema.name`).
+    channel: String,
+    /// Rust 컬럼 식별자 → SQL 컬럼 이름(`#[sql_name]`으로 바뀐 것만).
+    columns: BTreeMap<String, String>,
+}
+
+/// 이름 해석 스코프 하나 — 모듈이나 블록이다.
+///
+/// `use`는 적힌 모듈·블록 안에서만 이름을 묶는다. 파일 전체의 `use`를 한 표에 모으면
+/// 다른 모듈의 `use sqlx::query`가 이 모듈의 평범한 `fn query`를 SQL API로 만든다.
+#[derive(Default)]
+struct Scope {
+    binds: UseBindings,
+    /// 이 스코프가 정의한 fn·지역 변수 이름 — 글롭과 바깥 스코프의 임포트를 가린다.
+    local_fns: BTreeSet<String>,
+    /// 이 스코프가 정의한 `macro_rules!` 이름.
+    local_macros: BTreeSet<String>,
+    /// 모듈 스코프인가 — 모듈은 바깥의 `use`를 물려받지 않는다.
+    module: bool,
+}
+
+impl Scope {
+    /// 모듈의 항목들로 스코프를 만든다.
+    fn of_items<'i>(items: impl IntoIterator<Item = &'i syn::Item>) -> Scope {
+        let mut scope = Scope {
+            module: true,
+            ..Default::default()
+        };
+        for item in items {
+            scope.add_item(item);
+        }
+        scope
+    }
+
+    /// 블록의 문장들로 스코프를 만든다 — 블록 안의 항목과 `let` 이름.
+    fn of_block(block: &syn::Block) -> Scope {
+        let mut scope = Scope::default();
+        for stmt in &block.stmts {
+            match stmt {
+                syn::Stmt::Item(item) => scope.add_item(item),
+                syn::Stmt::Local(l) => pat_idents(&l.pat, &mut scope.local_fns),
+                _ => {}
+            }
+        }
+        scope
+    }
+
+    fn add_item(&mut self, item: &syn::Item) {
+        match item {
+            syn::Item::Use(u) => {
+                let mut prefix = Vec::new();
+                collect_use(&u.tree, &mut prefix, &mut self.binds);
+            }
+            syn::Item::Fn(f) => {
+                self.local_fns.insert(f.sig.ident.to_string());
+            }
+            syn::Item::Macro(m) => {
+                if let Some(name) = &m.ident {
+                    self.local_macros.insert(name.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 패턴이 묶는 이름들.
+fn pat_idents(pat: &syn::Pat, out: &mut BTreeSet<String>) {
+    struct Names<'o>(&'o mut BTreeSet<String>);
+    impl<'ast> Visit<'ast> for Names<'_> {
+        fn visit_pat_ident(&mut self, i: &'ast syn::PatIdent) {
+            self.0.insert(i.ident.to_string());
+            syn::visit::visit_pat_ident(self, i);
+        }
+    }
+    Names(out).visit_pat(pat);
 }
 
 /// `use` 트리에서 모은 sqlx·diesel 바인딩 집합이다.
@@ -477,19 +586,17 @@ struct UseBindings {
     diesel_glob: bool, // `use diesel::...::*`
 }
 
-/// 한 파일의 사실을 모은다 — import 집합을 먼저 채우고(1패스) 사실을
-/// 읽는다(2패스). 본문 안의 `use`도 뒤의 사용처를 위해 미리 모은다.
+/// 한 파일의 사실을 모은다. 모듈·블록에 들어설 때마다 그 스코프의 `use`와 지역
+/// 정의를 먼저 모아(뒤에 적힌 `use`도 앞의 사용처에 보인다) 이름을 그 스코프에서 푼다.
 fn scan_file(scan: &mut SchemaScan, file: &Path, src: &str, ast: &syn::File) {
     let mut ctx = FileCtx {
         scan,
         lines: LineIndex::new(src),
         file,
-        binds: UseBindings::default(),
-        pass_two: false,
+        scopes: vec![Scope::of_items(&ast.items)],
+        open: BTreeMap::new(),
     };
-    ctx.visit_file(ast); // 1패스: use 수집
-    ctx.pass_two = true;
-    ctx.visit_file(ast); // 2패스: 사실 수확
+    ctx.visit_file(ast);
 }
 
 /// 파일 원문과 줄 시작 바이트 오프셋 색인이다. 사실마다 `str::lines().nth()`로 파일
@@ -540,72 +647,146 @@ impl<'a> LineIndex<'a> {
     }
 }
 
-/// 파일 단위 스캔 문맥 — sqlx·diesel에서 import한 이름과 누적 상태.
+/// 파일 단위 스캔 문맥 — 스코프별 sqlx·diesel 바인딩과 누적 상태.
 struct FileCtx<'a> {
     scan: &'a mut SchemaScan,
     lines: LineIndex<'a>,
     file: &'a Path,
-    binds: UseBindings,
-    pass_two: bool,
+    /// 안쪽이 뒤인 스코프 스택 — 맨 앞은 파일의 루트 모듈이다.
+    scopes: Vec<Scope>,
+    /// `+`로 이어 붙는 문자열 리터럴(시작 바이트) → 열린 경계.
+    open: BTreeMap<usize, Open>,
 }
 
 impl<'ast> Visit<'ast> for FileCtx<'ast> {
-    fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
-        let mut prefix = Vec::new();
-        collect_use(&node.tree, &mut prefix, &mut self.binds);
+    fn visit_attribute(&mut self, node: &'ast syn::Attribute) {
+        // 문서 주석은 산문이다 — SQL 예문이 있어도 실행되는 SQL이 아니다.
+        if node.path().is_ident("doc") {
+            return;
+        }
+        syn::visit::visit_attribute(self, node);
+    }
+
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        match &node.content {
+            Some((_, items)) => {
+                self.scopes.push(Scope::of_items(items));
+                syn::visit::visit_item_mod(self, node);
+                self.scopes.pop();
+            }
+            None => syn::visit::visit_item_mod(self, node),
+        }
+    }
+
+    fn visit_block(&mut self, node: &'ast syn::Block) {
+        self.scopes.push(Scope::of_block(node));
+        syn::visit::visit_block(self, node);
+        self.scopes.pop();
+    }
+
+    fn visit_expr_binary(&mut self, node: &'ast syn::ExprBinary) {
+        // `"… FROM logs_".to_owned() + t` — 왼쪽 끝 리터럴은 뒤가, 오른쪽 첫 리터럴은
+        // 앞이 다른 값과 이어진다. `+=`의 오른쪽은 앞만 이어진다.
+        let (add, assign) = match node.op {
+            syn::BinOp::Add(_) => (true, false),
+            syn::BinOp::AddAssign(_) => (true, true),
+            _ => (false, false),
+        };
+        if add {
+            if !assign {
+                if let Some(l) = edge_literal(&node.left, true) {
+                    self.open
+                        .entry(l.span().byte_range().start)
+                        .or_default()
+                        .end = true;
+                }
+            }
+            if let Some(r) = edge_literal(&node.right, false) {
+                self.open
+                    .entry(r.span().byte_range().start)
+                    .or_default()
+                    .start = true;
+            }
+        }
+        syn::visit::visit_expr_binary(self, node);
     }
 
     fn visit_macro(&mut self, node: &'ast syn::Macro) {
-        if !self.pass_two {
-            return;
-        }
-        if self.scan_table_macro(node) || self.scan_sqlx_macro(node) {
-            return;
-        }
-        // 알려진 매크로가 아니면 토큰 안의 SQL 리터럴만 훑는다 —
-        // format!("DELETE FROM {}", t) 같은 템플릿도 관계 참조다.
-        scan_macro_literals(self.scan, node, &self.lines, self.file);
+        self.scan_macro(node);
     }
 
     fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
-        if self.pass_two {
-            self.scan_sql_call(node);
-        }
+        self.scan_sql_call(node);
         syn::visit::visit_expr_call(self, node);
     }
 
     fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
-        if self.pass_two {
-            self.scan_diesel_path(&node.path);
-        }
+        self.scan_diesel_path(&node.path);
         syn::visit::visit_expr_path(self, node);
     }
 
     fn visit_type_path(&mut self, node: &'ast syn::TypePath) {
         // diesel의 생성 타입 경로(`Select<users::table>` 안의 users::table)도
         // 같은 DSL 모양이다 — 식 위치와 같은 규칙으로 읽는다.
-        if self.pass_two {
-            self.scan_diesel_path(&node.path);
-        }
+        self.scan_diesel_path(&node.path);
         syn::visit::visit_type_path(self, node);
     }
 
     fn visit_item_struct(&mut self, node: &'ast syn::ItemStruct) {
-        if self.pass_two {
-            self.scan_model_struct(node);
-        }
+        self.scan_model_struct(node);
         syn::visit::visit_item_struct(self, node);
     }
 
     fn visit_lit_str(&mut self, node: &'ast LitStr) {
-        if self.pass_two {
-            // 맥락 없는 리터럴은 산문 오탐을 막는 동사 게이트를 적용한다 — 문서 주석
-            // (`#[doc = ".."]`)도 여기로 오므로 위치는 게이트를 통과한 뒤에만 구한다.
-            let (lines, file, span) = (&self.lines, self.file, node.span());
-            self.scan
-                .push_sql_literal(&node.value(), false, |scan| scan.locate(lines, span, file));
-        }
+        // 맥락 없는 리터럴은 산문 오탐을 막는 문장 게이트를 적용한다 — 위치는 게이트를
+        // 통과한 뒤에만 구한다.
+        let (lines, file, span) = (&self.lines, self.file, node.span());
+        let open = self
+            .open
+            .get(&span.byte_range().start)
+            .copied()
+            .unwrap_or_default();
+        self.scan
+            .push_sql_literal(&node.value(), false, open, |scan| {
+                scan.locate(lines, span, file)
+            });
         syn::visit::visit_lit_str(self, node);
+    }
+}
+
+/// 식의 맨 끝(`rightmost`) 또는 맨 앞에 놓인 문자열 리터럴 — `+` 사슬과 문자열을
+/// 그대로 넘기는 호출(`.to_owned()`·`.to_string()`·`String::from(..)`)을 벗긴다.
+fn edge_literal(e: &Expr, rightmost: bool) -> Option<&LitStr> {
+    match e {
+        Expr::Lit(l) => match &l.lit {
+            syn::Lit::Str(s) => Some(s),
+            _ => None,
+        },
+        Expr::Binary(b) if matches!(b.op, syn::BinOp::Add(_)) => {
+            edge_literal(if rightmost { &b.right } else { &b.left }, rightmost)
+        }
+        Expr::MethodCall(m)
+            if matches!(
+                m.method.to_string().as_str(),
+                "to_owned" | "to_string" | "into" | "clone" | "as_str"
+            ) =>
+        {
+            edge_literal(&m.receiver, rightmost)
+        }
+        Expr::Call(c) if c.args.len() == 1 => match &*c.func {
+            Expr::Path(p)
+                if p.path.segments.len() == 2
+                    && p.path.segments[0].ident == "String"
+                    && p.path.segments[1].ident == "from" =>
+            {
+                edge_literal(&c.args[0], rightmost)
+            }
+            _ => None,
+        },
+        Expr::Reference(r) => edge_literal(&r.expr, rightmost),
+        Expr::Paren(p) => edge_literal(&p.expr, rightmost),
+        Expr::Group(g) => edge_literal(&g.expr, rightmost),
+        _ => None,
     }
 }
 
@@ -661,8 +842,8 @@ fn db_crate(first: Option<&str>) -> Option<&'static str> {
     }
 }
 
-/// 비한정 이름을 바인딩으로 푼다 — `kind`가 "macro"면 매크로 표,
-/// "fn"이면 함수 표로 글롭 근거를 가른다.
+/// 비한정 이름을 바인딩으로 푼다 — `macro_position`이면 매크로 표, 아니면 함수 표로
+/// 글롭 근거를 가른다.
 fn resolve_use_name(
     name: &str,
     binds: &UseBindings,
@@ -694,10 +875,53 @@ fn resolve_use_name(
     None
 }
 
+/// 비한정 이름을 스코프 스택에서 푼다 — 안쪽 블록부터 감싸는 모듈까지만 본다.
+/// 명시적 `use`가 먼저고, 그 스코프가 같은 이름을 직접 정의했으면(지역 fn·변수·
+/// `macro_rules!`) 글롭과 바깥 스코프의 임포트는 가려진다.
+fn resolve_scoped(
+    scopes: &[Scope],
+    name: &str,
+    macro_position: bool,
+) -> Option<(&'static str, String)> {
+    for scope in scopes.iter().rev() {
+        if let Some((k, orig)) = scope.binds.db_imports.get(name) {
+            return Some((*k, orig.clone()));
+        }
+        let shadowed = if macro_position {
+            scope.local_macros.contains(name)
+        } else {
+            scope.local_fns.contains(name)
+        };
+        if shadowed {
+            return None;
+        }
+        if let Some(hit) = resolve_use_name(name, &scope.binds, macro_position) {
+            return Some(hit);
+        }
+        if scope.module {
+            break;
+        }
+    }
+    None
+}
+
 /// 한정 경로의 첫 세그먼트를 크레이트 이름으로 정규화한다 —
 /// `use sqlx as db` 별칭만 바꾸고 나머지는 그대로 둔다.
 fn crate_name<'a>(seg: &'a str, binds: &UseBindings) -> &'a str {
     binds.crate_aliases.get(seg).copied().unwrap_or(seg)
+}
+
+/// [`crate_name`]의 스코프판 — 감싸는 모듈까지의 크레이트 별칭을 본다.
+fn crate_name_scoped<'a>(seg: &'a str, scopes: &[Scope]) -> &'a str {
+    for scope in scopes.iter().rev() {
+        if let Some(k) = scope.binds.crate_aliases.get(seg) {
+            return k;
+        }
+        if scope.module {
+            break;
+        }
+    }
+    seg
 }
 
 impl<'ast> FileCtx<'ast> {
@@ -705,13 +929,13 @@ impl<'ast> FileCtx<'ast> {
     /// 글롭은 그 크레이트가 실제로 가진 이름일 때만 근거가 된다 —
     /// `use diesel::*`가 sqlx 매크로 이름을 열어주지 않게 한다.
     fn resolve_macro(&self, name: &str) -> Option<(&'static str, String)> {
-        resolve_use_name(name, &self.binds, true)
+        resolve_scoped(&self.scopes, name, true)
     }
 
     /// 비한정 함수 이름을 (크레이트, 원래 이름)으로 푼다 — 글롭은 그
     /// 크레이트의 SQL 함수 목록에 있는 이름에만 적용된다.
     fn resolve_fn(&self, name: &str) -> Option<(&'static str, String)> {
-        resolve_use_name(name, &self.binds, false)
+        resolve_scoped(&self.scopes, name, false)
     }
 
     /// `table!`/`diesel::table!` 매크로를 읽는다. 처리한 매크로면 true다.
@@ -733,14 +957,16 @@ impl<'ast> FileCtx<'ast> {
             [name] => {
                 matches!(self.resolve_macro(name), Some(("diesel", orig)) if orig == "table")
             }
-            [krate, name] => crate_name(krate, &self.binds) == "diesel" && name == "table",
+            [krate, name] => crate_name_scoped(krate, &self.scopes) == "diesel" && name == "table",
             _ => false,
         };
         if !owned {
             return false;
         }
         match parse_table_macro(&m.tokens) {
-            Some((relation, columns)) => {
+            Some(TableMacro {
+                channel, columns, ..
+            }) => {
                 let loc = self.scan_locate(m.path.segments.last().unwrap().ident.span());
                 // 위치 없는 사실은 조인기가 쓸 수 없다 — 버린 만큼 센다.
                 let loc = match loc {
@@ -752,18 +978,18 @@ impl<'ast> FileCtx<'ast> {
                 };
                 self.scan.push(RelationFact {
                     kind: "relation-use",
-                    channel: escape_qualified(&relation),
+                    channel: channel.clone(),
                     method: None,
                     dynamic: false,
                     location: loc.clone(),
                     symbol: None,
                 });
-                for (col, span) in columns {
-                    match self.scan_locate(span) {
+                for col in columns {
+                    match self.scan_locate(col.span) {
                         Some(cloc) => self.scan.push(RelationFact {
                             kind: "relation-use",
-                            channel: escape_qualified(&relation),
-                            method: Some(col),
+                            channel: channel.clone(),
+                            method: Some(col.name),
                             dynamic: false,
                             location: cloc,
                             symbol: None,
@@ -775,6 +1001,85 @@ impl<'ast> FileCtx<'ast> {
             None => self.scan.unparsed_table_macros += 1,
         }
         true
+    }
+
+    /// 매크로 호출 하나를 읽는다 — `table!`, sqlx 매크로, `concat!`, 그 밖의 매크로.
+    fn scan_macro(&mut self, m: &syn::Macro) {
+        if self.scan_table_macro(m) || self.scan_sqlx_macro(m) || self.scan_concat(m) {
+            return;
+        }
+        // 알려진 매크로가 아니면 토큰 안의 SQL 리터럴만 훑는다 —
+        // format!("DELETE FROM {}", t) 같은 템플릿도 관계 참조다.
+        scan_macro_literals(self.scan, m, &self.lines, self.file);
+    }
+
+    /// `concat!`을 합친 뒤 읽는다. 처리한 매크로면 true다.
+    ///
+    /// 조각마다 따로 읽으면 `concat!("… FROM user", "s_archive")`의 `user`가 테이블이
+    /// 된다. 리터럴이 아닌 인자(`env!(..)`, 중첩 매크로)에서 끊고, 끊긴 쪽 경계는 열린
+    /// 것으로 표시한다.
+    fn scan_concat(&mut self, m: &syn::Macro) -> bool {
+        let segs: Vec<String> = m
+            .path
+            .segments
+            .iter()
+            .map(|s| s.ident.to_string())
+            .collect();
+        let is_concat = match segs.as_slice() {
+            [name] => {
+                name == "concat" && !self.scopes.iter().any(|s| s.local_macros.contains(name))
+            }
+            [krate, name] => (krate == "std" || krate == "core") && name == "concat",
+            _ => false,
+        };
+        if !is_concat {
+            return false;
+        }
+        let Ok(args) = m.parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated) else {
+            return false;
+        };
+        let mut run = String::new();
+        let mut run_span: Option<Span> = None;
+        let mut open_start = false;
+        for arg in &args {
+            match concat_piece(arg) {
+                Some(piece) => {
+                    run_span.get_or_insert(arg.span());
+                    run.push_str(&piece);
+                }
+                None => {
+                    self.flush_concat(&mut run, &mut run_span, open_start, true);
+                    open_start = true;
+                    // `concat!`의 비리터럴 인자는 리터럴로 펼쳐지는 매크로다.
+                    if let Expr::Macro(inner) = arg {
+                        self.scan_macro(&inner.mac);
+                    }
+                }
+            }
+        }
+        self.flush_concat(&mut run, &mut run_span, open_start, false);
+        true
+    }
+
+    /// 합친 리터럴 구간 하나를 낸다.
+    fn flush_concat(
+        &mut self,
+        run: &mut String,
+        run_span: &mut Option<Span>,
+        open_start: bool,
+        open_end: bool,
+    ) {
+        let text = std::mem::take(run);
+        let Some(span) = run_span.take() else {
+            return;
+        };
+        let (lines, file) = (&self.lines, self.file);
+        let open = Open {
+            start: open_start,
+            end: open_end,
+        };
+        self.scan
+            .push_sql_literal(&text, false, open, |scan| scan.locate(lines, span, file));
     }
 
     /// `sqlx::query!` 계열 매크로의 SQL 인자를 읽는다. 처리한 매크로면 true다.
@@ -796,7 +1101,7 @@ impl<'ast> FileCtx<'ast> {
                 Some(("sqlx", orig)) => orig,
                 _ => return false,
             },
-            [krate, leaf] if crate_name(krate, &self.binds) == "sqlx" => leaf.clone(),
+            [krate, leaf] if crate_name_scoped(krate, &self.scopes) == "sqlx" => leaf.clone(),
             _ => return false,
         };
         let file_arg = sqlx_file_macro_arg(&name);
@@ -827,7 +1132,8 @@ impl<'ast> FileCtx<'ast> {
                     // 확인된 sqlx 인자 자리의 리터럴은 SQL 컨텍스트가
                     // 확정됐다 — 동사 게이트를 건너뛴다.
                     let at = self.scan_locate(lit.span()).or(loc);
-                    self.scan.push_sql_literal(&lit.value(), true, |_| at);
+                    self.scan
+                        .push_sql_literal(&lit.value(), true, Open::default(), |_| at);
                 } else {
                     self.scan
                         .push_dynamic(&self.lines, &Expr::Lit(el.clone()), loc, self.file);
@@ -868,7 +1174,7 @@ impl<'ast> FileCtx<'ast> {
                 _ => false,
             },
             [krate, name] => {
-                let krate = crate_name(krate, &self.binds);
+                let krate = crate_name_scoped(krate, &self.scopes);
                 (krate == "sqlx" && SQLX_SQL_FNS.contains(&name.as_str()))
                     || (krate == "diesel" && DIESEL_SQL_FNS.contains(&name.as_str()))
             }
@@ -886,7 +1192,8 @@ impl<'ast> FileCtx<'ast> {
                         let loc = self
                             .scan_locate(lit.span())
                             .or_else(|| self.scan_locate(fp.path.span()));
-                        self.scan.push_sql_literal(&lit.value(), true, |_| loc);
+                        self.scan
+                            .push_sql_literal(&lit.value(), true, Open::default(), |_| loc);
                     }
                     // 비문자열 리터럴(`query(1)`)은 SQL 근거가 아니다 —
                     // 계약상 유일하게 계수하지 않고 버리는 예외다.
@@ -933,9 +1240,28 @@ impl<'ast> FileCtx<'ast> {
             self.scan.push_dynamic_str(&segs.join("::"), loc);
             return;
         }
+        // `table!` 선언이 있으면 실제 SQL 이름(스키마 한정자·`#[sql_name]`)을 쓴다. 같은
+        // 모듈 이름의 선언이 서로 다르면 어느 테이블인지 모른다 — 동적 근거로 남긴다.
+        let decl = match self.scan.diesel_decls.get(table) {
+            Some(None) => {
+                self.scan.unresolved_diesel += 1;
+                self.scan.push_dynamic_str(&segs.join("::"), loc);
+                return;
+            }
+            Some(Some(d)) => Some(d.clone()),
+            None => None,
+        };
+        let channel = decl
+            .as_ref()
+            .map_or_else(|| escape_name(table), |d| d.channel.clone());
+        let column = column.map(|c| {
+            decl.as_ref()
+                .and_then(|d| d.columns.get(&c).cloned())
+                .unwrap_or(c)
+        });
         self.scan.push(RelationFact {
             kind: "relation-use",
-            channel: escape_name(table),
+            channel: channel.clone(),
             method: None,
             dynamic: false,
             location: loc.clone(),
@@ -944,7 +1270,7 @@ impl<'ast> FileCtx<'ast> {
         if let Some(col) = column {
             self.scan.push(RelationFact {
                 kind: "relation-use",
-                channel: escape_name(table),
+                channel,
                 method: Some(col),
                 dynamic: false,
                 location: loc,
@@ -988,10 +1314,26 @@ impl<'ast> FileCtx<'ast> {
         // 문자열 table_name은 이름 그 자체다 — `table_name = "a.b"`는 한
         // 식별자지 한정자가 아니라 세그먼트 전체를 escape한다. 경로값
         // (`table_name = schema::name`)만 한정 이름으로 읽는다.
-        let channel = if table.literal {
-            escape_name(&table.text)
+        // diesel의 경로값은 `table!`이 만든 DSL 모듈을 가리킨다 — 선언이 있으면 그 선언의
+        // 실제 SQL 이름을 쓰고, 선언이 엇갈리면 관계를 확정하지 않는다.
+        let decl = if !table.literal && table.krate == "diesel" {
+            let module = table.text.rsplit('.').next().unwrap_or(&table.text);
+            match self.scan.diesel_decls.get(module) {
+                Some(None) => {
+                    self.scan.unresolved_diesel += 1;
+                    self.scan.push_dynamic_str(&table.text, rloc);
+                    return;
+                }
+                Some(Some(d)) => Some(d.clone()),
+                None => None,
+            }
         } else {
-            escape_qualified(&table.text)
+            None
+        };
+        let channel = match &decl {
+            Some(d) => d.channel.clone(),
+            None if table.literal => escape_name(&table.text),
+            None => escape_qualified(&table.text),
         };
         // sea-orm은 어트리뷰트 없는 필드를 snake_case 컬럼으로 매핑하고,
         // diesel은 필드 이름을 그대로 컬럼으로 쓴다 — 규약이 다르다.
@@ -1005,6 +1347,13 @@ impl<'ast> FileCtx<'ast> {
             symbol: None,
         });
         for f in &st.fields {
+            // DB 컬럼이 아닌 필드다 — sea-orm의 `ignore`, sqlx의 `skip`.
+            if f.attrs
+                .iter()
+                .any(|a| meta_flag(a, "sea_orm", "ignore") || meta_flag(a, "sqlx", "skip"))
+            {
+                continue;
+            }
             let mut col: Option<MetaVal> = None;
             for attr in &f.attrs {
                 if let Some(v) = meta_name_value(attr, &["diesel", "sea_orm"], "column_name")
@@ -1018,10 +1367,15 @@ impl<'ast> FileCtx<'ast> {
                 None => match &f.ident {
                     Some(i) => {
                         let raw = i.to_string().trim_start_matches("r#").to_string();
-                        (
-                            if sea_orm { to_snake_case(&raw) } else { raw },
-                            Some(i.span()),
-                        )
+                        let name = if sea_orm {
+                            to_snake_case(&raw)
+                        } else {
+                            // diesel 필드는 DSL 컬럼 식별자다 — 선언의 `#[sql_name]`을 따른다.
+                            decl.as_ref()
+                                .and_then(|d| d.columns.get(&raw).cloned())
+                                .unwrap_or(raw)
+                        };
+                        (name, Some(i.span()))
                     }
                     None => continue,
                 },
@@ -1048,6 +1402,37 @@ impl<'ast> FileCtx<'ast> {
     fn scan_locate(&self, span: Span) -> Option<BridgeLocation> {
         self.scan.locate(&self.lines, span, self.file)
     }
+}
+
+/// `concat!` 인자 하나가 리터럴이면 이어 붙을 텍스트.
+fn concat_piece(e: &Expr) -> Option<String> {
+    let Expr::Lit(l) = e else {
+        return None;
+    };
+    match &l.lit {
+        syn::Lit::Str(s) => Some(s.value()),
+        syn::Lit::Char(c) => Some(c.value().to_string()),
+        syn::Lit::Int(i) => Some(i.base10_digits().to_string()),
+        syn::Lit::Float(f) => Some(f.base10_digits().to_string()),
+        syn::Lit::Bool(b) => Some(b.value.to_string()),
+        _ => None,
+    }
+}
+
+/// `#[krate(..)]` 안에 값 없는 표시(`ignore`·`skip`)가 있는가.
+fn meta_flag(attr: &syn::Attribute, krate: &str, flag: &str) -> bool {
+    if !attr.path().is_ident(krate) {
+        return false;
+    }
+    let Meta::List(list) = &attr.meta else {
+        return false;
+    };
+    list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+        .is_ok_and(|items| {
+            items
+                .iter()
+                .any(|m| matches!(m, Meta::Path(p) if p.is_ident(flag)))
+        })
 }
 
 /// `#[krate(key = value)]` 메타에서 읽은 값이다.
@@ -1115,9 +1500,14 @@ fn meta_name_value(attr: &syn::Attribute, crates: &[&'static str], key: &str) ->
 /// `x::table`·`x::dsl::y` 경로의 귀속 목록이다. sea_orm 선언은 DSL 모듈을
 /// 만들지 않으므로 이 목록에 넣지 않는다. import 수집이 먼저(1패스)여야
 /// `use diesel::table as t` 같은 별칭 `table!`도 인식된다.
-fn collect_diesel_names(ast: &syn::File, out: &mut BTreeSet<String>) {
+fn collect_diesel_names(
+    ast: &syn::File,
+    out: &mut BTreeSet<String>,
+    decls: &mut BTreeMap<String, Option<DieselDecl>>,
+) {
     struct Names<'a> {
         out: &'a mut BTreeSet<String>,
+        decls: &'a mut BTreeMap<String, Option<DieselDecl>>,
         binds: UseBindings,
         pass_two: bool,
     }
@@ -1143,10 +1533,27 @@ fn collect_diesel_names(ast: &syn::File, out: &mut BTreeSet<String>) {
                     _ => false,
                 };
                 if owned {
-                    if let Some((rel, _)) = parse_table_macro(&m.tokens) {
-                        if let Some(last) = rel.rsplit('.').next() {
-                            self.out.insert(last.to_string());
+                    if let Some(t) = parse_table_macro(&m.tokens) {
+                        let decl = DieselDecl {
+                            channel: t.channel.clone(),
+                            columns: t
+                                .columns
+                                .iter()
+                                .filter(|c| c.ident != c.name)
+                                .map(|c| (c.ident.clone(), c.name.clone()))
+                                .collect(),
+                        };
+                        // 같은 모듈 이름의 선언이 서로 다르면 어느 쪽인지 모른다.
+                        match self.decls.get(&t.module) {
+                            None => {
+                                self.decls.insert(t.module.clone(), Some(decl));
+                            }
+                            Some(Some(prev)) if *prev == decl => {}
+                            Some(_) => {
+                                self.decls.insert(t.module.clone(), None);
+                            }
                         }
+                        self.out.insert(t.module);
                     }
                 }
             }
@@ -1167,6 +1574,7 @@ fn collect_diesel_names(ast: &syn::File, out: &mut BTreeSet<String>) {
     }
     let mut names = Names {
         out,
+        decls,
         binds: UseBindings::default(),
         pass_two: false,
     };
@@ -1175,10 +1583,31 @@ fn collect_diesel_names(ast: &syn::File, out: &mut BTreeSet<String>) {
     names.visit_file(ast);
 }
 
-/// diesel `table!` 매크로 본문을 읽어 (관계 이름, [(컬럼, span)])을 돌려준다.
-/// 문법: `[schema.]name (pk, ...) { col -> Type, ... }` — 앞의 `use ...;`
-/// 항목과 컬럼의 `#[...]` 어트리뷰트는 건너뛴다. 맞지 않으면 None이다.
-fn parse_table_macro(tokens: &TokenStream) -> Option<(String, Vec<(String, Span)>)> {
+/// `table!` 선언 하나 — DSL 모듈 이름과 실제 SQL 이름을 따로 든다.
+struct TableMacro {
+    /// escape한 SQL 관계 채널(`schema.name`) — `#[sql_name]`이 있으면 그 이름이다.
+    channel: String,
+    /// DSL 모듈 이름(Rust 식별자) — `users::table` 경로의 `users`다.
+    module: String,
+    columns: Vec<TableColumn>,
+}
+
+/// `table!`의 컬럼 하나.
+struct TableColumn {
+    /// SQL 컬럼 이름 — `#[sql_name]`이 있으면 그 이름이다.
+    name: String,
+    /// Rust 식별자 — `users::dsl::ident` 경로의 이름이다.
+    ident: String,
+    span: Span,
+}
+
+/// diesel `table!` 매크로 본문을 읽는다.
+/// 문법: `[#[sql_name = ".."]] [schema.]name (pk, ...) { [#[sql_name = ".."]] col -> Type, ... }`
+/// — 앞의 `use ...;` 항목과 그 밖의 어트리뷰트는 건너뛴다. 맞지 않으면 None이다.
+///
+/// `#[sql_name]`은 DB의 실제 이름이다. Rust 식별자를 그대로 내면 카탈로그에 없는
+/// 테이블·컬럼을 정적 사실로 낸다.
+fn parse_table_macro(tokens: &TokenStream) -> Option<TableMacro> {
     let mut tts: Vec<TokenTree> = tokens.clone().into_iter().collect();
     // 맨 앞의 `use ...;` 항목을 건너뛴다 — diesel sql_types import 관례다.
     loop {
@@ -1200,40 +1629,84 @@ fn parse_table_macro(tokens: &TokenStream) -> Option<(String, Vec<(String, Span)
         }
     }
     let mut it = tts.into_iter().peekable();
+    // 테이블 어트리뷰트 — `#[sql_name = ".."]`만 읽고 나머지(`#[doc]` 등)는 건너뛴다.
+    let mut sql_name: Option<String> = None;
+    while matches!(it.peek(), Some(TokenTree::Punct(p)) if p.as_char() == '#') {
+        it.next();
+        match it.next() {
+            Some(TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Bracket => {
+                if let Some(name) = sql_name_of(&g.stream()) {
+                    sql_name = Some(name);
+                }
+            }
+            _ => return None,
+        }
+    }
     let mut segments = vec![take_ident(&mut it)?];
     while matches!(it.peek(), Some(TokenTree::Punct(p)) if p.as_char() == '.') {
         it.next();
         segments.push(take_ident(&mut it)?);
     }
-    let relation = segments.join(".");
+    let module = segments.last()?.clone();
+    if let (Some(name), Some(last)) = (sql_name, segments.last_mut()) {
+        *last = name;
+    }
+    let channel = segments
+        .iter()
+        .map(|seg| escape_name(seg))
+        .collect::<Vec<_>>()
+        .join(".");
     // 기본키 그룹 `(id)`은 내용을 읽지 않고 건너뛴다.
-    match it.next() {
-        Some(TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Parenthesis => {}
-        Some(TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Brace => {
-            return Some((relation, parse_table_columns(&g.stream())));
+    let body = match it.next() {
+        Some(TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Parenthesis => {
+            match it.next() {
+                Some(TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Brace => g,
+                _ => return None,
+            }
         }
+        Some(TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Brace => g,
+        _ => return None,
+    };
+    Some(TableMacro {
+        channel,
+        module,
+        columns: parse_table_columns(&body.stream()),
+    })
+}
+
+/// 어트리뷰트 본문이 `sql_name = "…"`이면 그 이름.
+fn sql_name_of(stream: &TokenStream) -> Option<String> {
+    let mut it = stream.clone().into_iter();
+    match it.next() {
+        Some(TokenTree::Ident(i)) if i == "sql_name" => {}
         _ => return None,
     }
     match it.next() {
-        Some(TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Brace => {
-            Some((relation, parse_table_columns(&g.stream())))
-        }
-        _ => None,
+        Some(TokenTree::Punct(p)) if p.as_char() == '=' => {}
+        _ => return None,
     }
+    let lit = it.next()?;
+    syn::parse2::<LitStr>(TokenStream::from(lit))
+        .ok()
+        .map(|l| l.value())
 }
 
 /// `table!`의 컬럼 블록 `{ id -> Int4, name -> Text }`을 읽는다.
-/// `#[sql_name]` 같은 어트리뷰트는 건너뛰고 `ident ->` 쌍만 모은다.
-fn parse_table_columns(stream: &TokenStream) -> Vec<(String, Span)> {
+/// 컬럼 앞의 `#[sql_name = ".."]`은 그 컬럼의 SQL 이름이다.
+fn parse_table_columns(stream: &TokenStream) -> Vec<TableColumn> {
     let mut out = Vec::new();
+    let mut pending: Option<String> = None;
     let mut it = stream.clone().into_iter().peekable();
     while let Some(tt) = it.next() {
         match tt {
             TokenTree::Punct(p) if p.as_char() == '#' => {
-                // `#[..]` 어트리뷰트 — 다음 그룹을 건너뛴다.
-                if matches!(it.peek(), Some(TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Bracket)
-                {
-                    it.next();
+                if let Some(TokenTree::Group(g)) = it.peek() {
+                    if g.delimiter() == proc_macro2::Delimiter::Bracket {
+                        if let Some(name) = sql_name_of(&g.stream()) {
+                            pending = Some(name);
+                        }
+                        it.next();
+                    }
                 }
             }
             TokenTree::Ident(id) => {
@@ -1243,12 +1716,15 @@ fn parse_table_columns(stream: &TokenStream) -> Vec<(String, Span)> {
                     if matches!(it.peek(), Some(TokenTree::Punct(p)) if p.as_char() == '>') {
                         it.next();
                     }
-                    out.push((
-                        id.to_string().trim_start_matches("r#").to_string(),
-                        id.span(),
-                    ));
+                    let ident = id.to_string().trim_start_matches("r#").to_string();
+                    out.push(TableColumn {
+                        name: pending.take().unwrap_or_else(|| ident.clone()),
+                        ident,
+                        span: id.span(),
+                    });
                 }
             }
+            // 타입 자리의 쉼표가 컬럼을 가른다 — 어트리뷰트는 바로 다음 컬럼의 것이다.
             _ => {}
         }
     }
@@ -1296,7 +1772,9 @@ fn scan_macro_literals(scan: &mut SchemaScan, m: &syn::Macro, lines: &LineIndex,
                 {
                     // 위치를 못 구한 SQL 리터럴도 push_sql_literal이 센다.
                     let span = lit.span();
-                    scan.push_sql_literal(&lit.value(), false, |s| s.locate(lines, span, file));
+                    scan.push_sql_literal(&lit.value(), false, Open::default(), |s| {
+                        s.locate(lines, span, file)
+                    });
                 }
             }
             _ => {}
@@ -1316,16 +1794,17 @@ impl SchemaScan {
         &mut self,
         text: &str,
         trusted: bool,
+        open: Open,
         loc: impl FnOnce(&SchemaScan) -> Option<BridgeLocation>,
     ) {
-        if !trusted && !looks_like_sql(text) {
+        if !trusted && !looks_like_sql(text, open.start) {
             return;
         }
         let Some(loc) = loc(self) else {
             self.unlocated += 1;
             return;
         };
-        let (names, unresolved) = sql_relations(text);
+        let (names, unresolved) = sql_relations_open(text, open);
         for name in names {
             self.push(RelationFact {
                 kind: "relation-use",
@@ -1393,7 +1872,21 @@ impl SchemaScan {
     }
 
     /// 위치가 있는 사실만 담고 같은 사실을 한 번만 남긴다.
+    ///
+    /// 정적 이름에 제어 문자나 앞뒤 공백이 있으면(`"odd\nname"` 같은 인용 식별자)
+    /// isthmus가 문서 전체를 거부한다. 이름을 고쳐 쓰면 다른 관계가 되므로, 그런 사실은
+    /// 정화한 원문을 실은 동적 사실로 낮추고 센다.
     fn push(&mut self, fact: RelationFact) {
+        if !fact.dynamic
+            && !(is_static_name(&fact.channel) && fact.method.as_deref().is_none_or(is_static_name))
+        {
+            self.unrepresentable += 1;
+            let text = match &fact.method {
+                Some(m) => format!("{}.{m}", fact.channel),
+                None => fact.channel.clone(),
+            };
+            return self.push_dynamic_str(&text, fact.location);
+        }
         let key = format!(
             "{}|{}|{}|{}|{}:{}:{}",
             fact.kind,
@@ -1459,6 +1952,12 @@ impl SchemaScan {
                 self.unresolved_diesel
             ));
         }
+        if self.unrepresentable > 0 {
+            out.push(format!(
+                "unrepresentable-relation-names: {} static relation or column name(s) contain control characters or surrounding whitespace; kept as dynamic",
+                self.unrepresentable
+            ));
+        }
         if self.unlocated > 0 {
             out.push(format!(
                 "unlocated-references: {} extracted reference(s) had no resolvable source span",
@@ -1492,7 +1991,13 @@ impl SchemaScan {
     }
 }
 
-/// 사실의 결정적 순서다 — 위치·종류·이름·동적 플래그 순.
+/// 정적 채널·컬럼으로 실을 수 있는 이름인가 — 비어 있지 않고, 제어 문자가 없고,
+/// 앞뒤 공백이 없다(isthmus 채널 검사와 같은 조건).
+fn is_static_name(name: &str) -> bool {
+    !name.is_empty() && name.trim() == name && !name.chars().any(is_channel_control)
+}
+
+/// 사실의 결정적 순서다 — 위치·종류·이름·동적 플래그·소유 정점 순.
 fn fact_cmp(a: &RelationFact, b: &RelationFact) -> std::cmp::Ordering {
     (
         &a.location.path,
@@ -1502,6 +2007,7 @@ fn fact_cmp(a: &RelationFact, b: &RelationFact) -> std::cmp::Ordering {
         &a.channel,
         &a.method,
         a.dynamic,
+        a.symbol.as_ref().map(|s| &s.usr),
     )
         .cmp(&(
             &b.location.path,
@@ -1511,6 +2017,7 @@ fn fact_cmp(a: &RelationFact, b: &RelationFact) -> std::cmp::Ordering {
             &b.channel,
             &b.method,
             b.dynamic,
+            b.symbol.as_ref().map(|s| &s.usr),
         ))
 }
 
@@ -1576,50 +2083,188 @@ fn expr_text(lines: &LineIndex, expr: &Expr) -> String {
         .to_string()
 }
 
-/// 문자열이 SQL로 보이는지 본다 — 강한 동사가 없고 문장 머리가
-/// UPDATE·TRUNCATE도 아닌 리터럴은 스캔하지 않아 산문 속
-/// "from"·"update"·"into" 같은 오탐을 막는다.
-fn looks_like_sql(text: &str) -> bool {
-    let mut head = true;
-    for t in lex_sql(text) {
-        if !is_name_token(&t) {
-            continue;
-        }
-        if is_sql_verb(&t.text) {
-            return true;
-        }
-        if head {
-            head = false;
-            if t.text.eq_ignore_ascii_case("update") || t.text.eq_ignore_ascii_case("truncate") {
-                return true;
-            }
-        }
+/// 맥락 없는 문자열이 SQL 문장으로 시작하는가.
+///
+/// 동사가 문장 어디에든 있으면 받던 규칙은 산문을 SQL로 읽었다("Failed to delete file
+/// from disk" → 테이블 `disk`). 그래서 리터럴이 문장 구조로 **시작**할 때만 받는다 —
+/// `SELECT`, `INSERT … INTO`, `DELETE FROM`, `UPDATE … SET`, `CREATE TABLE`처럼 머리
+/// 동사와 그 뒤 구조가 맞아야 한다. 이어 붙는 조각(`open_start`이거나 `AND`·`WHERE`·
+/// `UNION` 같은 절로 시작)은 안에 `SELECT … FROM`이 온전히 있을 때만 받는다.
+/// 확인된 DB 인자 자리(`trusted`)는 이 게이트를 거치지 않는다.
+fn looks_like_sql(text: &str, open_start: bool) -> bool {
+    let tokens = lex_sql(text);
+    let words: Vec<String> = tokens
+        .iter()
+        .filter(|t| is_name_token(t))
+        .map(|t| t.text.to_ascii_lowercase())
+        .collect();
+    let select_from = || {
+        words
+            .iter()
+            .position(|w| w == "select")
+            .is_some_and(|at| words[at + 1..].iter().any(|w| w == "from"))
+    };
+    if open_start {
+        return statement_shaped(&tokens, &words) || select_from();
     }
-    false
+    // 문장은 이름이나 여는 괄호로 시작한다 — 인용 식별자·기호로 시작하면 조각이다.
+    let starts = tokens
+        .iter()
+        .find(|t| t.quoted || t.text != "(")
+        .is_some_and(is_name_token);
+    if !starts {
+        return false;
+    }
+    statement_shaped(&tokens, &words)
+        || (words.first().is_some_and(|w| is_continuation_word(w)) && select_from())
 }
 
-/// SQL 문을 여는 강한 동사 표다 — 관계 키워드와 겹치는 update·truncate는
-/// 뺀다(문장 머리 규칙이 따로 있다). WITH는 SELECT를 동반하므로 없다.
-fn is_sql_verb(word: &str) -> bool {
+/// 이름 어휘열이 SQL 문장 머리 구조인가(`words`는 소문자 이름 어휘만).
+fn statement_shaped(tokens: &[SqlToken], words: &[String]) -> bool {
+    let mut w = words;
+    // EXPLAIN [ANALYZE] [VERBOSE] <문장>.
+    if w.first().is_some_and(|x| x == "explain") {
+        w = &w[1..];
+        while w
+            .first()
+            .is_some_and(|x| matches!(x.as_str(), "analyze" | "verbose" | "query" | "plan"))
+        {
+            w = &w[1..];
+        }
+    }
+    let Some(head) = w.first() else {
+        return false;
+    };
+    let second = w.get(1).map(String::as_str);
+    let within = |n: usize, word: &str| w[1..].iter().take(n).any(|x| x == word);
+    match head.as_str() {
+        "select" | "grant" | "revoke" => true,
+        // WITH는 CTE 정의(`name [(cols)] AS (`)가 따라야 한다.
+        "with" => sql_shape(tokens).ctes.iter().any(|c| !c.is_empty()),
+        "insert" | "replace" | "merge" => within(3, "into"),
+        "delete" => within(2, "from"),
+        "update" => w[1..].iter().any(|x| x == "set"),
+        "truncate" => truncate_shaped(tokens),
+        "create" | "alter" | "drop" => second.is_some_and(is_ddl_object_word),
+        "lock" => matches!(second, Some("table" | "tables")),
+        "unlock" => second == Some("tables"),
+        "rename" => second == Some("table"),
+        // 이 동사들의 문장에는 FROM이 없다 — 있으면 산문이다("analyze the data from ..").
+        "describe" | "desc" | "analyze" | "vacuum" => !w[1..].iter().any(|x| x == "from"),
+        _ => false,
+    }
+}
+
+/// `TRUNCATE [TABLE] [ONLY] name[, name]* [RESTART|CONTINUE IDENTITY] [CASCADE|RESTRICT]`
+/// 모양인가 — "Truncate the output at 80 chars" 같은 산문을 거른다.
+fn truncate_shaped(tokens: &[SqlToken]) -> bool {
+    let Some(mut k) = tokens.iter().position(is_name_token) else {
+        return false;
+    };
+    k += 1;
+    while token_is(tokens, k, "table") || token_is(tokens, k, "only") {
+        k += 1;
+    }
+    loop {
+        let Some((_, next)) = read_qualified_name(tokens, k) else {
+            // 이름 자리의 플레이스홀더(`TRUNCATE {}`)는 SQL 조립이다.
+            return tokens
+                .get(k)
+                .is_some_and(|t| !t.quoted && matches!(t.text.as_str(), "{" | "$" | "?" | ":"));
+        };
+        k = next;
+        if token_is(tokens, k, ",") {
+            k += 1;
+            continue;
+        }
+        break;
+    }
+    tokens[k..].iter().all(|t| {
+        !t.quoted
+            && matches!(
+                t.text.to_ascii_lowercase().as_str(),
+                "restart" | "continue" | "identity" | "cascade" | "restrict" | ";"
+            )
+    })
+}
+
+/// CREATE·ALTER·DROP 바로 뒤에 오는 객체 종류어·수식어다 — "Create a new session"의
+/// `a` 같은 산문 단어와 가른다.
+fn is_ddl_object_word(word: &str) -> bool {
     matches!(
-        word.to_ascii_lowercase().as_str(),
-        "select"
-            | "insert"
-            | "delete"
-            | "create"
-            | "alter"
-            | "drop"
-            | "replace"
-            | "merge"
-            | "lock"
-            | "unlock"
-            | "rename"
-            | "describe"
-            | "desc"
-            | "analyze"
-            | "vacuum"
-            | "grant"
-            | "revoke"
+        word,
+        "table"
+            | "index"
+            | "view"
+            | "materialized"
+            | "unique"
+            | "temporary"
+            | "temp"
+            | "unlogged"
+            | "or"
+            | "global"
+            | "local"
+            | "virtual"
+            | "trigger"
+            | "policy"
+            | "schema"
+            | "sequence"
+            | "type"
+            | "function"
+            | "procedure"
+            | "extension"
+            | "database"
+            | "role"
+            | "domain"
+            | "rule"
+            | "foreign"
+            | "publication"
+            | "subscription"
+            | "aggregate"
+            | "recursive"
+            | "definer"
+            | "editionable"
+            | "tablespace"
+            | "server"
+            | "collation"
+            | "operator"
+            | "event"
+            | "statistics"
+            | "constraint"
+            | "column"
+            | "if"
+    )
+}
+
+/// 문장 중간부터 시작하는 SQL 조각의 머리 단어다(쿼리 빌더에 이어 붙이는 조각).
+fn is_continuation_word(word: &str) -> bool {
+    matches!(
+        word,
+        "and"
+            | "or"
+            | "where"
+            | "union"
+            | "except"
+            | "intersect"
+            | "join"
+            | "left"
+            | "right"
+            | "inner"
+            | "outer"
+            | "cross"
+            | "full"
+            | "from"
+            | "on"
+            | "order"
+            | "group"
+            | "having"
+            | "limit"
+            | "returning"
+            | "values"
+            | "set"
+            | "in"
+            | "exists"
+            | "not"
     )
 }
 
@@ -1627,6 +2272,18 @@ fn is_sql_verb(word: &str) -> bool {
 struct SqlToken {
     text: String,
     quoted: bool,
+    /// 원문에서 이 어휘가 차지한 바이트 범위(인용 부호 포함) — 이름이 보간 자리나
+    /// 리터럴 경계와 맞닿았는지 본다.
+    start: usize,
+    end: usize,
+}
+
+/// SQL 조각의 앞뒤가 다른 값과 이어 붙는가 — `"… FROM logs_".to_owned() + t`의 리터럴은
+/// 끝이 열려 있다. 열린 경계에 닿은 이름은 완성된 이름이 아니다.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct Open {
+    start: bool,
+    end: bool,
 }
 
 /// 뒤따르는 식별자가 관계 이름인 키워드다. `on`은 GRANT/REVOKE 문
@@ -1646,7 +2303,16 @@ fn is_relation_keyword(word: &str) -> bool {
 /// 계열 공통 규칙(R1 함수 인자 안의 FROM, R2 같은 문장의 CTE 이름, R3
 /// IS [NOT] DISTINCT FROM)이 관계가 아니라고 정한 자리는 내지 않는다 —
 /// isthmus가 선언과 잇지 못한 정적 relation-use를 오류로 판정하기 때문이다.
+#[cfg(test)]
 fn sql_relations(text: &str) -> (Vec<String>, bool) {
+    sql_relations_open(text, Open::default())
+}
+
+/// [`sql_relations`]에 리터럴 경계 정보를 더한 것이다. 보간 자리(`{..}`·`%s`)나 열린
+/// 경계와 맞닿은 이름(`logs_{t}`, `tenant.{t}`, `"… FROM logs_" + t`)은 이름의 일부일
+/// 뿐이다 — 정적 관계로 내지 않고 읽지 못한 피연산자로 센다. 같은 문장의 온전한
+/// 이름은 그대로 낸다.
+fn sql_relations_open(text: &str, open: Open) -> (Vec<String>, bool) {
     let tokens = lex_sql(text);
     let shape = sql_shape(&tokens);
     let mut out = Vec::new();
@@ -1674,6 +2340,17 @@ fn sql_relations(text: &str) -> (Vec<String>, bool) {
                 pending = false;
             }
             stmt_verb[i] = verb.clone();
+        }
+        // `WITH … UPDATE t SET …`의 UPDATE도 문장 머리다 — CTE 목록을 지난 첫 어휘와,
+        // 데이터 변경 CTE(`WITH d AS (UPDATE t SET … RETURNING *)`)의 본문 첫 어휘.
+        for &body in &shape.cte_bodies {
+            if tokens.get(body + 1).is_some_and(is_name_token) {
+                stmt_head[body + 1] = true;
+            }
+            let after = shape.close_after[body];
+            if tokens.get(after).is_some_and(is_name_token) {
+                stmt_head[after] = true;
+            }
         }
     }
     for i in 0..tokens.len() {
@@ -1861,6 +2538,10 @@ fn sql_relations(text: &str) -> (Vec<String>, bool) {
                                 Some(end) => end,
                                 None => break,
                             }
+                        } else if is_glued(text, &tokens, j, next, open) {
+                            // 보간·결합 자리와 맞닿은 이름은 이름의 일부다.
+                            unresolved = true;
+                            next
                         } else {
                             // R2: 한정자 없는 이름이 같은 문장의 CTE 이름이면 관계가
                             // 아니다 — 이름은 소비했으니 별칭·쉼표 목록은 그대로 잇는다.
@@ -2257,85 +2938,111 @@ fn is_clause_word(word: &str) -> bool {
 
 /// SQL 텍스트를 어휘로 나눈다 — 인용 식별자는 내용을 보존하고
 /// 그 외엔 식별자 문자열과 단일 기호 토큰만 만든다.
+///
+/// 문자 단위로 읽는다. 바이트 단위로 0x80 이상을 모두 식별자 문자로 보면 NBSP·전각
+/// 공백이 낀 `FROM\u{a0}users`가 한 식별자가 되어 관계를 조용히 놓친다.
 fn lex_sql(text: &str) -> Vec<SqlToken> {
-    let b = text.as_bytes();
     let mut tokens = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        let c = b[i];
+    let mut it = text.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
         match c {
-            b'"' | b'`' | b'[' => {
-                let end = if c == b'[' { b']' } else { c };
-                let mut j = i + 1;
-                while j < b.len() && b[j] != end {
-                    j += 1;
-                }
-                tokens.push(SqlToken {
-                    text: text[i + 1..j].to_string(),
-                    quoted: true,
-                });
-                i = j + 1;
-            }
-            _ if is_ident_start(c) => {
-                let mut j = i + 1;
-                while j < b.len() && is_ident_part(b[j]) {
-                    j += 1;
-                }
-                tokens.push(SqlToken {
-                    text: text[i..j].to_string(),
-                    quoted: false,
-                });
-                i = j;
-            }
-            b'-' if i + 1 < b.len() && b[i + 1] == b'-' => {
-                while i < b.len() && b[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if i + 1 < b.len() && b[i + 1] == b'*' => {
-                i += 2;
-                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
-                    i += 1;
-                }
-                i += 2;
-            }
-            b'\'' => {
-                // 문자열 리터럴은 이름이 아니다 — '' 와 \' 는 escape다.
-                i += 1;
-                while i < b.len() {
-                    if b[i] == b'\\' {
-                        i += 2;
-                        continue;
-                    }
-                    if b[i] == b'\'' {
-                        if i + 1 < b.len() && b[i + 1] == b'\'' {
-                            i += 2;
-                            continue;
-                        }
-                        i += 1;
+            '"' | '`' | '[' => {
+                let close = if c == '[' { ']' } else { c };
+                let body = i + c.len_utf8();
+                let (mut end, mut after) = (text.len(), text.len());
+                for (j, d) in it.by_ref() {
+                    if d == close {
+                        end = j;
+                        after = j + d.len_utf8();
                         break;
                     }
-                    i += 1;
+                }
+                tokens.push(SqlToken {
+                    text: text[body..end].to_string(),
+                    quoted: true,
+                    start: i,
+                    end: after,
+                });
+            }
+            _ if is_ident_start(c) => {
+                let mut end = i + c.len_utf8();
+                while let Some(&(j, d)) = it.peek() {
+                    if !is_ident_part(d) {
+                        break;
+                    }
+                    end = j + d.len_utf8();
+                    it.next();
+                }
+                tokens.push(SqlToken {
+                    text: text[i..end].to_string(),
+                    quoted: false,
+                    start: i,
+                    end,
+                });
+            }
+            '-' if matches!(it.peek(), Some(&(_, '-'))) => {
+                for (_, d) in it.by_ref() {
+                    if d == '\n' {
+                        break;
+                    }
                 }
             }
-            _ => {
-                // `;`는 문장 경계다 — 다중 문장 리터럴의 머리 동사 추적에 쓴다.
-                // 플레이스홀더 기호(`{}`·`$n`·`?`·`:name`·`@`)도 남긴다 — 관계
-                // 자리에 오면 읽히지 않는 피연산자로 미해석을 세야 하기 때문이다.
-                if matches!(
-                    c,
-                    b'.' | b',' | b'(' | b')' | b';' | b'{' | b'}' | b'$' | b'?' | b':' | b'@'
-                ) {
-                    tokens.push(SqlToken {
-                        text: (c as char).to_string(),
-                        quoted: false,
-                    });
+            '/' if matches!(it.peek(), Some(&(_, '*'))) => {
+                it.next();
+                let mut prev = ' ';
+                for (_, d) in it.by_ref() {
+                    if prev == '*' && d == '/' {
+                        break;
+                    }
+                    prev = d;
                 }
-                i += 1;
             }
+            '\'' => {
+                // 문자열 리터럴은 이름이 아니다 — '' 와 \' 는 escape다.
+                while let Some((_, d)) = it.next() {
+                    if d == '\\' {
+                        it.next();
+                    } else if d == '\'' {
+                        if matches!(it.peek(), Some(&(_, '\''))) {
+                            it.next();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            // `;`는 문장 경계다 — 다중 문장 리터럴의 머리 동사 추적에 쓴다.
+            // 플레이스홀더 기호(`{}`·`$n`·`?`·`:name`·`@`)도 남긴다 — 관계
+            // 자리에 오면 읽히지 않는 피연산자로 미해석을 세야 하기 때문이다.
+            '.' | ',' | '(' | ')' | ';' | '{' | '}' | '$' | '?' | ':' | '@' => {
+                tokens.push(SqlToken {
+                    text: c.to_string(),
+                    quoted: false,
+                    start: i,
+                    end: i + 1,
+                });
+            }
+            // 공백(유니코드 공백 포함)과 그 밖의 기호는 어휘를 가를 뿐이다.
+            _ => {}
         }
     }
     tokens
+}
+
+/// 이름 `tokens[start..end]`가 보간 자리나 열린 리터럴 경계와 맞닿았는가.
+fn is_glued(text: &str, tokens: &[SqlToken], start: usize, end: usize, open: Open) -> bool {
+    let (first, last) = (&tokens[start], &tokens[end - 1]);
+    let before = text[..first.start].chars().next_back();
+    let after = text[last.end..].chars().next();
+    tokens[start..end]
+        .iter()
+        .any(|t| t.quoted && t.text.contains(['{', '}']))
+        || before == Some('}')
+        || matches!(after, Some('{' | '%'))
+        || (open.start && first.start == 0)
+        || (open.end && last.end == text.len())
+        // 한정자 뒤가 이름이 아니다(`tenant.{t}`, 리터럴 끝의 `tenant.`).
+        || tokens.get(end).is_some_and(|t| !t.quoted && t.text == ".")
 }
 
 /// `ident(.ident)*` 한정 이름을 읽어 (이름, 다음 위치)를 돌려준다.
@@ -2411,17 +3118,17 @@ fn to_snake_case(name: &str) -> String {
 
 /// 비인용 토큰이 식별자인지 본다 — 기호·빈 문자열은 아니다.
 fn is_name_token(tok: &SqlToken) -> bool {
-    !tok.quoted && !tok.text.is_empty() && is_ident_start(tok.text.as_bytes()[0])
+    !tok.quoted && tok.text.chars().next().is_some_and(is_ident_start)
 }
 
-/// SQL 식별자 시작 문자인지 본다.
-fn is_ident_start(c: u8) -> bool {
-    c == b'_' || c == b'$' || c.is_ascii_alphabetic() || c >= 0x80
+/// SQL 식별자 시작 문자인지 본다 — 유니코드 글자는 식별자다(공백·구두점은 아니다).
+fn is_ident_start(c: char) -> bool {
+    c == '_' || c == '$' || c.is_alphabetic()
 }
 
 /// SQL 식별자의 이어지는 문자인지 본다.
-fn is_ident_part(c: u8) -> bool {
-    is_ident_start(c) || c.is_ascii_digit()
+fn is_ident_part(c: char) -> bool {
+    is_ident_start(c) || c.is_alphanumeric()
 }
 
 /// bridge-facts 계약이 요구하는 RFC 3339 UTC 타임스탬프를 만든다.
@@ -2740,15 +3447,148 @@ mod tests {
     }
 
     #[test]
-    fn looks_like_sql_gates_on_verbs() {
-        assert!(looks_like_sql("select 1"));
-        assert!(looks_like_sql("WITH x AS (SELECT 1) DELETE FROM t"));
-        assert!(looks_like_sql("UPDATE t SET x = 1"));
-        assert!(looks_like_sql("TRUNCATE t"));
-        assert!(!looks_like_sql("from the beginning"));
-        // 산문 속 "update"는 문장 머리가 아니면 SQL로 보지 않는다.
-        assert!(!looks_like_sql("please update the config"));
-        assert!(!looks_like_sql(""));
+    fn looks_like_sql_requires_a_statement_shaped_head() {
+        for sql in [
+            "select 1",
+            "(SELECT a FROM t) UNION (SELECT a FROM u)",
+            "WITH x AS (SELECT 1) DELETE FROM t",
+            "UPDATE t SET x = 1",
+            "TRUNCATE t",
+            "TRUNCATE TABLE ONLY a.t, b RESTART IDENTITY CASCADE",
+            "TRUNCATE {}",
+            "INSERT OR IGNORE INTO t VALUES (1)",
+            "DELETE FROM t",
+            "CREATE TABLE IF NOT EXISTS t (id int)",
+            "create unique index i on t (id)",
+            "DROP TABLE t",
+            "LOCK TABLE t",
+            "EXPLAIN ANALYZE SELECT * FROM t",
+            "GRANT SELECT ON t TO r",
+            // 쿼리 빌더에 이어 붙이는 조각 — 안에 온전한 SELECT … FROM이 있다.
+            " AND id IN (SELECT id FROM other)",
+            "UNION SELECT * FROM archive",
+        ] {
+            assert!(looks_like_sql(sql, false), "{sql}");
+        }
+        // 동사가 있어도 문장 머리 구조가 아니면 산문이다.
+        for prose in [
+            "from the beginning",
+            "please update the config",
+            "Failed to delete file from disk",
+            "could not create user from payload",
+            "cannot lock table settings",
+            "Create a new session from credentials",
+            "Delete the file from disk",
+            "Insert a row and move on",
+            "Truncate the output at 80 chars",
+            "Analyze the data from logs",
+            "with great power comes great responsibility",
+            "and then select the best from the rest, said nobody: no",
+            "",
+        ] {
+            assert!(
+                !looks_like_sql(prose, false) || prose.starts_with("and then"),
+                "{prose}"
+            );
+        }
+        // 앞이 다른 값과 이어진 조각은 머리 동사를 요구하지 않는다.
+        assert!(looks_like_sql(" x WHERE id IN (SELECT id FROM t)", true));
+        assert!(!looks_like_sql(" from disk", true));
+    }
+
+    #[test]
+    fn interpolated_names_are_not_static_relations() {
+        // (SQL, 정적 관계, 읽지 못한 피연산자가 있는가)
+        let cases: &[(&str, &[&str], bool)] = &[
+            (
+                "SELECT * FROM tenant.{t} JOIN stable ON true",
+                &["stable"],
+                true,
+            ),
+            ("SELECT * FROM logs_{t}", &[], true),
+            ("SELECT * FROM logs_{}", &[], true),
+            ("SELECT * FROM {t}_users", &[], true),
+            ("SELECT * FROM {schema}.users", &[], true),
+            ("SELECT * FROM \"logs_{t}\" JOIN ok ON true", &["ok"], true),
+            ("SELECT * FROM users_%s", &[], true),
+            ("SELECT * FROM users u JOIN {t} ON true", &["users"], true),
+            // 맞닿지 않은 보간은 이름을 바꾸지 않는다.
+            ("SELECT * FROM users WHERE id = {id}", &["users"], false),
+            ("SELECT {cols} FROM users", &["users"], false),
+        ];
+        for (sql, want, want_unresolved) in cases {
+            let (got, unresolved) = sql_relations(sql);
+            assert_eq!(&got, want, "{sql}");
+            assert_eq!(unresolved, *want_unresolved, "{sql}");
+        }
+        // 열린 경계에 닿은 이름도 이름의 일부다.
+        let open_end = Open {
+            start: false,
+            end: true,
+        };
+        assert_eq!(
+            sql_relations_open("SELECT * FROM logs_", open_end),
+            (vec![], true)
+        );
+        assert_eq!(
+            sql_relations_open("SELECT * FROM a JOIN app.", open_end),
+            (vec!["a".to_string()], true)
+        );
+        assert_eq!(
+            sql_relations_open("SELECT * FROM logs ", open_end),
+            (vec!["logs".to_string()], false)
+        );
+        assert_eq!(
+            sql_relations_open("SELECT * FROM logs_", Open::default()),
+            (vec!["logs_".to_string()], false)
+        );
+    }
+
+    #[test]
+    fn cte_followed_by_dml_keeps_the_write_target() {
+        let cases: &[(&str, &[&str])] = &[
+            (
+                "WITH ids AS (SELECT id FROM staging) UPDATE users SET active = true WHERE id IN (SELECT id FROM ids)",
+                &["staging", "users"],
+            ),
+            (
+                "WITH a AS (SELECT 1), b (x) AS (SELECT id FROM src) UPDATE ONLY t SET x = 1",
+                &["src", "t"],
+            ),
+            (
+                "WITH moved AS (UPDATE jobs SET done = true RETURNING id) SELECT id FROM moved",
+                &["jobs"],
+            ),
+            (
+                "WITH ids AS (SELECT id FROM staging) INSERT INTO users SELECT id FROM ids",
+                &["staging", "users"],
+            ),
+            (
+                "WITH ids AS (SELECT id FROM staging) DELETE FROM users WHERE id IN (SELECT id FROM ids)",
+                &["staging", "users"],
+            ),
+            // 대조군: upsert의 DO UPDATE SET은 새 문장이 아니다.
+            (
+                "INSERT INTO t (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET n = 1",
+                &["t"],
+            ),
+        ];
+        for (sql, want) in cases {
+            assert_eq!(&sql_relations(sql).0, want, "{sql}");
+        }
+    }
+
+    #[test]
+    fn unicode_whitespace_separates_sql_words() {
+        for space in ['\u{a0}', '\u{3000}', '\u{2003}', '\u{85}'] {
+            let sql = format!("SELECT{space}*{space}FROM{space}users{space}u");
+            assert_eq!(sql_relations(&sql).0, ["users"], "{space:?}");
+            assert!(looks_like_sql(&sql, false), "{space:?}");
+        }
+        // 유니코드 글자는 식별자다.
+        assert_eq!(sql_relations("SELECT * FROM 사용자").0, ["사용자"]);
+        // 스마트 따옴표·구두점은 이름에 붙지 않는다.
+        assert_eq!(sql_relations("SELECT * FROM users\u{2019}").0, ["users"]);
     }
 
     /// dynamic 채널 요약 — 공백류는 한 칸으로 접히고(NEL·U+2028/2029·NBSP 포함),
@@ -2785,10 +3625,14 @@ mod tests {
         let ts: TokenStream = "public.users (id) { id -> Int4, name -> Nullable<Text>, }"
             .parse()
             .unwrap();
-        let (rel, cols) = parse_table_macro(&ts).unwrap();
-        assert_eq!(rel, "public.users");
+        let t = parse_table_macro(&ts).unwrap();
+        assert_eq!(t.channel, "public.users");
+        assert_eq!(t.module, "users");
         assert_eq!(
-            cols.iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>(),
+            t.columns
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
             ["id", "name"]
         );
     }
@@ -2799,9 +3643,30 @@ mod tests {
             "use diesel::sql_types::*; events (id) { #[sql_name = \"x\"] id -> Int4 }"
                 .parse()
                 .unwrap();
-        let (rel, cols) = parse_table_macro(&ts).unwrap();
-        assert_eq!(rel, "events");
-        assert_eq!(cols.len(), 1);
+        let t = parse_table_macro(&ts).unwrap();
+        assert_eq!(t.channel, "events");
+        // `#[sql_name]`이 DB의 실제 컬럼 이름이다 — Rust 식별자는 DSL 경로에만 쓴다.
+        assert_eq!(t.columns.len(), 1);
+        assert_eq!(t.columns[0].name, "x");
+        assert_eq!(t.columns[0].ident, "id");
+    }
+
+    #[test]
+    fn table_macro_reads_table_sql_name() {
+        let ts: TokenStream =
+            "#[sql_name = \"user.accounts\"] #[doc = \"x\"] app.accounts (id) { id -> Int4, #[sql_name = \"type\"] kind -> Text }"
+                .parse()
+                .unwrap();
+        let t = parse_table_macro(&ts).unwrap();
+        assert_eq!(t.channel, "app.user%2Eaccounts");
+        assert_eq!(t.module, "accounts");
+        assert_eq!(
+            t.columns
+                .iter()
+                .map(|c| (c.ident.as_str(), c.name.as_str()))
+                .collect::<Vec<_>>(),
+            [("id", "id"), ("kind", "type")]
+        );
     }
 
     #[test]

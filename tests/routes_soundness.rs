@@ -827,3 +827,72 @@ fn actix_repeated_scopes_are_capped() {
         "route-template-expansion-capped: service expansion stopped",
     );
 }
+
+/// 스코프가 1,000개를 넘거나 원소 합계가 10,000개를 넘는 문서는 isthmus가 문서째
+/// 거부한다 — 넘는 스코프는 싣지 않고(그 한계는 문서 전체에 걸린다) 그 수를 적는다.
+#[test]
+fn limitation_scopes_stay_within_the_exchange_caps() {
+    let mut src = String::from("use axum::{routing::get, Router};\nasync fn h() {}\n");
+    for i in 0..1_100 {
+        src.push_str(&format!(
+            "pub fn r{i}() -> Router {{ Router::new().route(\"/한글{i}\", get(h)) }}\n"
+        ));
+    }
+    let doc = axum("scope-cap", &src);
+    let lines = doc["limitations"].as_array().unwrap().len();
+    let scopes = doc["limitationScopes"].as_array().unwrap();
+    assert_eq!(scopes.len(), 1_000, "{lines} limitation lines");
+    let items: usize = scopes
+        .iter()
+        .map(|s| {
+            [
+                "templates",
+                "templatePrefixes",
+                "templateSuffixes",
+                "methods",
+            ]
+            .iter()
+            .map(|k| s[*k].as_array().map_or(0, Vec::len))
+            .sum::<usize>()
+        })
+        .sum();
+    assert!(items <= 10_000, "{items}");
+    // 스코프의 한계 번호는 여전히 실제 한계 문장을 가리킨다.
+    for s in scopes {
+        assert!((s["limitationIndex"].as_u64().unwrap() as usize) < lines);
+    }
+    limited(
+        &doc,
+        "route-limitation-scopes-capped: 100 limitation scope(s)",
+    );
+}
+
+/// 공백뿐인 `--service`는 isthmus가 문서째 거부한다 — 내기 전에 사용 오류(2)로 막는다.
+#[test]
+fn blank_client_service_is_a_usage_error() {
+    let dir = temp_crate("blank-service", &[("reqwest", "0.13.5")], "pub fn f() {}\n");
+    for blank in ["   ", "\u{a0}", ""] {
+        let argv: Vec<String> = [
+            "routes",
+            "--role",
+            "client",
+            "--service",
+            blank,
+            "--dir",
+            dir.to_str().unwrap(),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = rustograph::cli::run(&argv, &mut out, &mut err);
+        assert_eq!(code, 2, "{blank:?}");
+        assert!(out.is_empty(), "{blank:?}");
+        assert!(
+            String::from_utf8_lossy(&err).contains("--service must be a non-blank name"),
+            "{blank:?}: {}",
+            String::from_utf8_lossy(&err)
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
