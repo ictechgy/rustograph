@@ -243,6 +243,14 @@ impl Val {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// [`Scanner::method_ty`]가 푼 고리 수 — 사슬 길이에 비례하는지 단위 테스트가 센다(테스트 스레드마다 따로).
+    static METHOD_TYPE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// [`mutations`]가 뿌리 이름을 찾으며 내려간 식 수.
+    static ROOT_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// 찾은 호출 하나.
 #[derive(Clone, Debug)]
 pub(super) struct CallSite {
@@ -396,6 +404,10 @@ pub(super) fn scan_crate(sh: &Shared, krate: &str, libs: &Libs, mode: Mode) {
             self_ty: None,
             env: Env::default(),
             mutated: BTreeSet::new(),
+            touched: BTreeSet::new(),
+            ref_params: BTreeMap::new(),
+            chain_types: RefCell::new(BTreeMap::new()),
+            chain_depth: 0,
             in_wrapper: false,
         };
         for item in items {
@@ -505,6 +517,15 @@ struct Scanner<'s, 'a> {
     env: Env,
     /// 지금 함수에서 제자리 수정되는 지역 변수 이름.
     mutated: BTreeSet<String>,
+    /// 지금 함수에서 수정일 수 있는 쓰임(읽기 전용으로 알려지지 않은 메서드의 수신자 등)이 있는 이름 —
+    /// `mut` 선언 여부와 무관하다. `&mut` 참조를 패턴으로 푼 이름은 `mut` 없이도 가리키는 필드를 바꾼다.
+    touched: BTreeSet<String>,
+    /// 지금 함수가 참조로 받은 이름 — `&self`·`&mut self`의 `self`와 `x: &mut T` 매개변수.
+    ref_params: BTreeMap<String, Borrow>,
+    /// 걷고 있는 메서드 사슬의 고리(메서드 이름의 바이트 범위)마다 푼 타입([`Scanner::chain_ty`]).
+    chain_types: RefCell<BTreeMap<(usize, usize), Option<String>>>,
+    /// 지금 안에 있는 메서드 호출 방문의 겹 수 — 0으로 돌아오면 `chain_types`를 비운다.
+    chain_depth: usize,
     /// 지금 함수가 선언된 래퍼 본문인가 — 그 안의 dynamic 호출은 래퍼 호출 사실이 대신한다.
     in_wrapper: bool,
 }
@@ -564,7 +585,12 @@ impl Scanner<'_, '_> {
     fn scan_fn(&mut self, self_ty: Option<String>, sig: &syn::Signature, block: &syn::Block) {
         let saved_env = std::mem::take(&mut self.env);
         let saved_ty = std::mem::replace(&mut self.self_ty, self_ty);
-        let saved_mut = std::mem::replace(&mut self.mutated, mutations(sig, block));
+        let (mutated, touched) = mutations(sig, block);
+        let saved_mut = (
+            std::mem::replace(&mut self.mutated, mutated),
+            std::mem::replace(&mut self.touched, touched),
+            std::mem::replace(&mut self.ref_params, ref_params(sig)),
+        );
         let saved_wrapper = self.in_wrapper;
         let own = Loc {
             file: self.file.clone(),
@@ -592,8 +618,29 @@ impl Scanner<'_, '_> {
         self.visit_block(block);
         self.env = saved_env;
         self.self_ty = saved_ty;
-        self.mutated = saved_mut;
+        (self.mutated, self.touched, self.ref_params) = saved_mut;
         self.in_wrapper = saved_wrapper;
+    }
+
+    /// 패턴이 맞춰 보는 식의 빌림 — 명시적 `&`·`&mut` 말고도, 참조로 받은 이름 그대로면 그 빌림을 따른다.
+    /// `self`는 다시 묶을 수 없으니 `&self`면 공유 참조가 확실하다. 다른 이름의 공유 참조는 같은 이름의 지역
+    /// 변수에 가려졌을 수 있어 모르는 것으로 둔다.
+    fn scrutinee_borrow(&self, e: &syn::Expr) -> Borrow {
+        let explicit = borrow_of_expr(e);
+        if explicit != Borrow::Unknown {
+            return explicit;
+        }
+        let syn::Expr::Path(p) = strip(e) else {
+            return Borrow::Unknown;
+        };
+        let Some(name) = p.path.get_ident().map(ToString::to_string) else {
+            return Borrow::Unknown;
+        };
+        match self.ref_params.get(&name) {
+            Some(Borrow::Mutable) => Borrow::MutableBinding,
+            Some(Borrow::Shared) if name == "self" => Borrow::Shared,
+            _ => Borrow::Unknown,
+        }
     }
 
     fn resolve_type(&self, ty: &syn::Type) -> Option<String> {
@@ -676,7 +723,7 @@ impl Scanner<'_, '_> {
             syn::Expr::Await(a) => self.ty(&a.base),
             syn::Expr::Struct(s) => self.resolve_path(&crate::harvest::path_segments(&s.path)),
             syn::Expr::Call(c) => self.call_ty(c),
-            syn::Expr::MethodCall(m) => self.method_ty(m),
+            syn::Expr::MethodCall(m) => self.chain_ty(m),
             _ => None,
         }
     }
@@ -766,7 +813,32 @@ impl Scanner<'_, '_> {
     }
 
     /// 메서드 호출식의 타입.
+    /// 메서드 호출의 타입 — 메서드 사슬을 걷는 동안에는 고리마다 한 번만 푼다.
+    ///
+    /// 방문자는 사슬의 고리마다 수신자 타입을 묻고, 수신자 타입은 사슬의 뿌리까지 내려가야 나온다 — 그대로면
+    /// 고리 수의 제곱이다(12,000고리에 100초). 가장 바깥 고리에서 한 번 내려가며 고리마다의 답을 적어 두고
+    /// 안쪽 고리는 그것을 읽는다. 답은 그 사슬을 걷는 동안만 둔다(바깥 고리의 방문이 끝나면 비운다) — 고리는
+    /// 메서드 이름의 스팬으로 가린다(식 전체의 스팬은 재는 데 식 크기만큼 든다).
+    fn chain_ty(&self, m: &syn::ExprMethodCall) -> Option<String> {
+        let range = m.method.span().byte_range();
+        let keyed = self.chain_depth > 0 && range.start < range.end;
+        if keyed {
+            if let Some(known) = self.chain_types.borrow().get(&(range.start, range.end)) {
+                return known.clone();
+            }
+        }
+        let ty = self.method_ty(m);
+        if keyed {
+            self.chain_types
+                .borrow_mut()
+                .insert((range.start, range.end), ty.clone());
+        }
+        ty
+    }
+
     fn method_ty(&self, m: &syn::ExprMethodCall) -> Option<String> {
+        #[cfg(test)]
+        METHOD_TYPE_STEPS.with(|c| c.set(c.get() + 1));
         let name = m.method.to_string();
         let recv = self.ty(&m.receiver);
         let pass = PASS_THROUGH.contains(&name.as_str())
@@ -931,6 +1003,10 @@ impl Scanner<'_, '_> {
             self_ty: c.self_ty.clone(),
             env: Env::default(),
             mutated: BTreeSet::new(),
+            touched: BTreeSet::new(),
+            ref_params: BTreeMap::new(),
+            chain_types: RefCell::new(BTreeMap::new()),
+            chain_depth: 0,
             in_wrapper: false,
         };
         let v = scanner.eval_depth(c.expr, depth);
@@ -1283,19 +1359,20 @@ impl Scanner<'_, '_> {
         let full = self.expand(&segs);
         let parts: Vec<&str> = full.iter().map(String::as_str).collect();
         let args: Vec<&syn::Expr> = c.args.iter().collect();
-        let span = c.span();
+        // 식의 스팬은 요청으로 판정된 자리에서만 잰다 — `span()`은 식 전체를 토큰으로 다시 펴므로 중첩된
+        // 호출마다 재면 깊이의 제곱이 든다.
         if let Some(lib) = self.libs.reqwest.clone() {
             match (parts.as_slice(), args.as_slice()) {
                 ([l, "get"] | [l, "blocking", "get"], [url]) if *l == lib => {
                     let v = self.eval(url);
-                    self.record(span, Some("GET".into()), &v, Client::Reqwest, false);
+                    self.record(c.span(), Some("GET".into()), &v, Client::Reqwest, false);
                 }
                 ([l, "Request", "new"] | [l, "blocking", "Request", "new"], [m, url])
                     if *l == lib =>
                 {
                     let method = self.library_method(m);
                     let v = self.eval(url);
-                    self.record(span, method, &v, Client::Reqwest, self.is_param(m));
+                    self.record(c.span(), method, &v, Client::Reqwest, self.is_param(m));
                 }
                 _ => {}
             }
@@ -1305,7 +1382,7 @@ impl Scanner<'_, '_> {
                 ([l, verb], [url]) if *l == lib && is_verb_method(Client::Ureq, verb) => {
                     let v = self.eval(url);
                     self.record(
-                        span,
+                        c.span(),
                         Some(verb.to_ascii_uppercase()),
                         &v,
                         Client::Ureq,
@@ -1315,7 +1392,7 @@ impl Scanner<'_, '_> {
                 ([l, "request" | "request_url"], [m, url]) if *l == lib => {
                     let method = self.literal_method(m);
                     let v = self.eval(url);
-                    self.record(span, method, &v, Client::Ureq, self.is_param(m));
+                    self.record(c.span(), method, &v, Client::Ureq, self.is_param(m));
                 }
                 _ => {}
             }
@@ -1329,11 +1406,10 @@ impl Scanner<'_, '_> {
         let recv_ty = self.ty(&m.receiver);
         let client = self.client_of(recv_ty.as_deref());
         let args: Vec<&syn::Expr> = m.args.iter().collect();
-        let span = m.span();
         match (client, name.as_str(), args.as_slice()) {
             (Some(k), verb, [url]) if is_verb_method(k, verb) => {
                 let v = self.eval(url);
-                self.record(span, Some(verb.to_ascii_uppercase()), &v, k, false);
+                self.record(m.span(), Some(verb.to_ascii_uppercase()), &v, k, false);
                 return;
             }
             (Some(k), "request", [method_expr, url]) => {
@@ -1342,7 +1418,7 @@ impl Scanner<'_, '_> {
                     Client::Ureq => self.literal_method(method_expr),
                 };
                 let v = self.eval(url);
-                self.record(span, method, &v, k, self.is_param(method_expr));
+                self.record(m.span(), method, &v, k, self.is_param(method_expr));
                 return;
             }
             _ => {}
@@ -1379,7 +1455,9 @@ impl Scanner<'_, '_> {
         if self.sh.fn_wrappers.is_empty() {
             return;
         }
-        let vertex = self.sh.ctx.resolve_vertex(&self.module, segs).unwrap_or(id);
+        // 처음 해석한 ID를 끝까지 쓴다 — 짧은 이름을 모듈 기준으로 다시 찾으면 블록 안의 `use`가 가리킨
+        // 함수 대신 모듈의 같은 이름(선언된 래퍼)이 잡힌다.
+        let vertex = self.sh.ctx.vertex_of(&id).unwrap_or(id);
         let Some(&i) = self.sh.fn_wrappers.get(&vertex) else {
             return;
         };
@@ -1590,7 +1668,7 @@ impl Scanner<'_, '_> {
         match cond {
             syn::Expr::Let(l) => {
                 self.visit_expr(&l.expr);
-                self.poison_pat(&l.pat, borrow_of_expr(&l.expr));
+                self.poison_pat(&l.pat, self.scrutinee_borrow(&l.expr));
                 self.bind_pat(&l.pat, Val::unknown(), None);
             }
             syn::Expr::Binary(b) if matches!(b.op, syn::BinOp::And(_)) => {
@@ -1699,7 +1777,7 @@ impl<'ast> Visit<'ast> for Scanner<'_, '_> {
             if let Some((_, div)) = &init.diverge {
                 self.visit_expr(div);
             }
-            self.poison_pat(&l.pat, borrow_of_expr(&init.expr));
+            self.poison_pat(&l.pat, self.scrutinee_borrow(&init.expr));
         }
         let (val, ty) = match &l.init {
             Some(init) if init.diverge.is_none() => {
@@ -1737,7 +1815,7 @@ impl<'ast> Visit<'ast> for Scanner<'_, '_> {
     }
 
     fn visit_expr_match(&mut self, e: &'ast syn::ExprMatch) {
-        let borrow = borrow_of_expr(&e.expr);
+        let borrow = self.scrutinee_borrow(&e.expr);
         for arm in &e.arms {
             self.poison_pat(&arm.pat, borrow);
         }
@@ -1831,11 +1909,16 @@ impl<'ast> Visit<'ast> for Scanner<'_, '_> {
     }
 
     fn visit_expr_method_call(&mut self, m: &'ast syn::ExprMethodCall) {
+        self.chain_depth += 1;
         if !READ_ONLY.contains(&m.method.to_string().as_str()) {
             self.poison_field(&m.receiver);
         }
         self.check_method(m);
         syn::visit::visit_expr_method_call(self, m);
+        self.chain_depth -= 1;
+        if self.chain_depth == 0 {
+            self.chain_types.borrow_mut().clear();
+        }
     }
 
     fn visit_expr_struct(&mut self, s: &'ast syn::ExprStruct) {
@@ -1934,6 +2017,10 @@ impl Scanner<'_, '_> {
     /// 식(`s.base`)을 거치지 않고 필드를 바꾼다. `&mut`로 빌린 값의 패턴은 적힌 필드
     /// 전부를, 공유 참조(`&s`)는 아무것도, 그 밖(값·`self`)은 `ref mut`이거나 꺼낸 이름이
     /// 이 함수에서 바뀌는 필드를 표시한다.
+    ///
+    /// `&mut self`나 `&mut T` 매개변수를 그대로 패턴에 맞추면(`let Api { base } = self;`) 꺼낸 이름은 `mut` 없이도
+    /// 필드를 가리키는 가변 참조다 — `base.pop()`이 필드를 바꾼다. 그런 이름은 수정일 수 있는 쓰임이 하나라도
+    /// 있으면 표시한다. `&self`에서 꺼낸 이름은 공유 참조라 표시하지 않는다.
     fn poison_pat(&self, pat: &syn::Pat, borrow: Borrow) {
         if self.mode != Mode::Collect || borrow == Borrow::Shared {
             return;
@@ -1947,7 +2034,10 @@ impl Scanner<'_, '_> {
                     };
                     let touched = borrow == Borrow::Mutable
                         || has_ref_mut(&f.pat)
-                        || pat_names(&f.pat).iter().any(|n| self.mutated.contains(n));
+                        || pat_names(&f.pat).iter().any(|n| {
+                            self.mutated.contains(n)
+                                || (borrow == Borrow::MutableBinding && self.touched.contains(n))
+                        });
                     if touched {
                         self.sh
                             .poisoned
@@ -1988,8 +2078,31 @@ enum Borrow {
     Shared,
     /// `&mut expr`·`&mut T`.
     Mutable,
-    /// 값이거나 알 수 없다(`self`는 `&mut self`일 수 있다).
+    /// `&mut` 참조로 받은 이름을 그대로 맞춘다(`let Api { base } = self;`, `&mut self`) — 꺼낸 이름이 `mut`
+    /// 없이도 필드를 가리키는 가변 참조다. 적힌 필드 전부가 아니라 수정일 수 있는 쓰임이 있는 이름만 본다.
+    MutableBinding,
+    /// 값이거나 알 수 없다.
     Unknown,
+}
+
+/// 함수가 참조로 받은 이름과 그 빌림 — `self` 수신자와 이름 하나로 받은 참조 매개변수.
+fn ref_params(sig: &syn::Signature) -> BTreeMap<String, Borrow> {
+    let mut out = BTreeMap::new();
+    for input in &sig.inputs {
+        let (name, borrow) = match input {
+            syn::FnArg::Receiver(r) => ("self".to_string(), borrow_of_type(&r.ty)),
+            syn::FnArg::Typed(t) => match &*t.pat {
+                syn::Pat::Ident(i) if i.subpat.is_none() => {
+                    (i.ident.to_string(), borrow_of_type(&t.ty))
+                }
+                _ => continue,
+            },
+        };
+        if borrow != Borrow::Unknown {
+            out.insert(name, borrow);
+        }
+    }
+    out
 }
 
 /// 식이 명시적으로 빌린 참조인가.
@@ -2176,7 +2289,10 @@ fn pat_names(p: &syn::Pat) -> Vec<String> {
 /// `mut`로 선언된 이름이 읽기 전용으로 알려지지 않은 메서드의 수신자가 되거나 읽지 못한
 /// 매크로에 나오면 그것도 수정으로 본다 — 수정 메서드를 나열하는 대신 읽기 메서드를
 /// 나열해, 목록에 없는 `pop`·`clone_from` 같은 수정을 놓치지 않는다.
-fn mutations(sig: &syn::Signature, block: &syn::Block) -> BTreeSet<String> {
+///
+/// 둘째 값은 `mut` 선언과 무관하게 수정일 수 있는 쓰임이 있는 이름 전부다 — `&mut` 참조를 패턴으로 푼 이름의
+/// 판정에 쓴다([`Scanner::poison_pat`]).
+fn mutations(sig: &syn::Signature, block: &syn::Block) -> (BTreeSet<String>, BTreeSet<String>) {
     #[derive(Default)]
     struct Finder {
         /// 확실히 수정되는 이름.
@@ -2185,38 +2301,57 @@ fn mutations(sig: &syn::Signature, block: &syn::Block) -> BTreeSet<String> {
         soft: BTreeSet<String>,
         /// `mut`·`ref mut`로 선언된 이름.
         mutable: BTreeSet<String>,
-    }
-    /// 수정 대상 식의 뿌리 이름들(`*x`, `x.f`, `x[i]`, `(a, b)`, `S { f: a }`).
-    fn roots(e: &syn::Expr, out: &mut Vec<String>) {
-        match e {
-            syn::Expr::Path(p) => {
-                if let Some(id) = p.path.get_ident() {
-                    out.push(id.to_string());
-                }
-            }
-            syn::Expr::Paren(p) => roots(&p.expr, out),
-            syn::Expr::Group(g) => roots(&g.expr, out),
-            syn::Expr::Reference(r) => roots(&r.expr, out),
-            syn::Expr::Unary(u) => roots(&u.expr, out),
-            syn::Expr::Field(f) => roots(&f.base, out),
-            syn::Expr::Index(i) => roots(&i.expr, out),
-            syn::Expr::Tuple(t) => t.elems.iter().for_each(|x| roots(x, out)),
-            syn::Expr::Array(a) => a.elems.iter().for_each(|x| roots(x, out)),
-            syn::Expr::Struct(s) => s.fields.iter().for_each(|x| roots(&x.expr, out)),
-            syn::Expr::Call(c) => c.args.iter().for_each(|x| roots(x, out)),
-            syn::Expr::MethodCall(m) => roots(&m.receiver, out),
-            _ => {}
-        }
+        /// 메서드 호출(메서드 이름의 바이트 범위)마다 그 수신자의 뿌리 이름 — 사슬의 고리마다 뿌리까지 다시
+        /// 내려가면 고리 수의 제곱이 든다.
+        chains: BTreeMap<(usize, usize), Vec<String>>,
     }
     impl Finder {
+        /// 수정 대상 식의 뿌리 이름들(`*x`, `x.f`, `x[i]`, `(a, b)`, `S { f: a }`).
+        fn roots(&mut self, e: &syn::Expr, out: &mut Vec<String>) {
+            #[cfg(test)]
+            ROOT_STEPS.with(|c| c.set(c.get() + 1));
+            match e {
+                syn::Expr::Path(p) => {
+                    if let Some(id) = p.path.get_ident() {
+                        out.push(id.to_string());
+                    }
+                }
+                syn::Expr::Paren(p) => self.roots(&p.expr, out),
+                syn::Expr::Group(g) => self.roots(&g.expr, out),
+                syn::Expr::Reference(r) => self.roots(&r.expr, out),
+                syn::Expr::Unary(u) => self.roots(&u.expr, out),
+                syn::Expr::Field(f) => self.roots(&f.base, out),
+                syn::Expr::Index(i) => self.roots(&i.expr, out),
+                syn::Expr::Tuple(t) => t.elems.iter().for_each(|x| self.roots(x, out)),
+                syn::Expr::Array(a) => a.elems.iter().for_each(|x| self.roots(x, out)),
+                syn::Expr::Struct(s) => s.fields.iter().for_each(|x| self.roots(&x.expr, out)),
+                syn::Expr::Call(c) => c.args.iter().for_each(|x| self.roots(x, out)),
+                syn::Expr::MethodCall(m) => {
+                    let range = m.method.span().byte_range();
+                    let key = (range.start, range.end);
+                    let keyed = range.start < range.end;
+                    if let Some(known) = self.chains.get(&key).filter(|_| keyed) {
+                        out.extend(known.iter().cloned());
+                        return;
+                    }
+                    let mut found = Vec::new();
+                    self.roots(&m.receiver, &mut found);
+                    out.extend(found.iter().cloned());
+                    if keyed {
+                        self.chains.insert(key, found);
+                    }
+                }
+                _ => {}
+            }
+        }
         fn hard(&mut self, e: &syn::Expr) {
             let mut names = Vec::new();
-            roots(e, &mut names);
+            self.roots(e, &mut names);
             self.hard.extend(names);
         }
         fn soft(&mut self, e: &syn::Expr) {
             let mut names = Vec::new();
-            roots(e, &mut names);
+            self.roots(e, &mut names);
             self.soft.extend(names);
         }
     }
@@ -2310,9 +2445,11 @@ fn mutations(sig: &syn::Signature, block: &syn::Block) -> BTreeSet<String> {
         mut hard,
         soft,
         mutable,
+        ..
     } = f;
+    let touched: BTreeSet<String> = hard.union(&soft).cloned().collect();
     hard.extend(soft.into_iter().filter(|n| mutable.contains(n)));
-    hard
+    (hard, touched)
 }
 
 /// `if`/`match` 식의 가지 끝 식들과, 그 가지에서 패턴이 묶은 이름들. 끝 식이 없는 가지가
@@ -2513,4 +2650,90 @@ fn parse_format(fmt: &str) -> Option<Vec<FmtSeg>> {
         out.push(FmtSeg::Lit(lit));
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 뿌리 이름 찾기는 메서드 사슬 길이에 비례한다 — 고리마다 뿌리까지 다시 내려가면 제곱이다. 사슬이 필드·
+    /// 괄호·색인으로 끊겨 있어도 같고, 결과(수정되는 이름)는 그대로다.
+    #[test]
+    fn mutation_roots_are_linear_in_the_chain_length() {
+        let steps = |links: usize| {
+            let chain = ".push(1).0[0]".repeat(links);
+            let source = format!("fn f(mut s: S, t: T) {{ (s{chain}).done(); t.len(); }}");
+            let item: syn::ItemFn = syn::parse_str(&source).unwrap();
+            let before = ROOT_STEPS.with(std::cell::Cell::get);
+            let (mutated, touched) = mutations(&item.sig, &item.block);
+            assert_eq!(mutated, BTreeSet::from(["s".to_string()]), "{links}");
+            assert_eq!(touched, BTreeSet::from(["s".to_string()]), "{links}");
+            ROOT_STEPS.with(std::cell::Cell::get) - before
+        };
+        let (short, long) = (steps(200), steps(400));
+        assert!(
+            long <= short * 2 + 16,
+            "{short} steps for 200 links, {long} for 400"
+        );
+        assert!(short <= 200 * 8, "{short} steps for 200 links");
+    }
+
+    /// 의존 `reqwest` 스텁을 둔 임시 워크스페이스에서 클라이언트 추출을 돌리고, 그동안 푼 메서드 타입 고리 수를
+    /// 돌려준다.
+    fn method_type_steps(tag: &str, lib_rs: &str) -> (usize, usize) {
+        let dir =
+            std::env::temp_dir().join(format!("rg-client-chain-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (path, text) in [
+            (
+                "ws/Cargo.toml",
+                "[workspace]\nmembers = [\"app\"]\nresolver = \"2\"\n",
+            ),
+            (
+                "ws/app/Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nreqwest = { path = \"../../stub-reqwest\" }\n",
+            ),
+            ("ws/app/src/lib.rs", lib_rs),
+            (
+                "stub-reqwest/Cargo.toml",
+                "[package]\nname = \"reqwest\"\nversion = \"0.13.5\"\nedition = \"2021\"\n",
+            ),
+            ("stub-reqwest/src/lib.rs", ""),
+        ] {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let before = METHOD_TYPE_STEPS.with(std::cell::Cell::get);
+        let doc = super::super::client_routes(
+            &dir.join("ws"),
+            "test",
+            &super::super::ClientOptions::default(),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let facts = doc.expect("client extraction").facts.len();
+        (METHOD_TYPE_STEPS.with(std::cell::Cell::get) - before, facts)
+    }
+
+    /// 수신자 타입 풀기도 사슬 길이에 비례한다. 방문자가 고리마다 수신자 타입을 묻는데, 답이 사슬의 뿌리까지
+    /// 내려가야 나와 고리 수의 제곱이었다(12,000고리에 100초). 사슬 끝의 요청은 그대로 사실이 된다.
+    #[test]
+    fn receiver_types_are_linear_in_the_chain_length() {
+        let run = |links: usize| {
+            let chain = ".header(\"a\", \"b\")".repeat(links);
+            method_type_steps(
+                &format!("links{links}"),
+                &format!(
+                    "pub async fn f(c: reqwest::Client) {{ let _ = c.get(\"http://h.test/x\"){chain}.send().await; }}\n"
+                ),
+            )
+        };
+        let ((short, short_facts), (long, long_facts)) = (run(200), run(400));
+        assert_eq!((short_facts, long_facts), (1, 1));
+        assert!(
+            long <= short * 2 + 16,
+            "{short} steps for 200 links, {long} for 400"
+        );
+        assert!(short <= 200 * 8, "{short} steps for 200 links");
+    }
 }

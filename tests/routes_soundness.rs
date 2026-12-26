@@ -806,6 +806,47 @@ pub fn assigned() {{
     has(&d, "GET /s/x root strict app::h");
 }
 
+/// 가지마다 다른 App이어도 뒤따르는 공통 등록은 어느 쪽에든 붙는다 — 예전에는 서로 다른 App을 합치지 못해
+/// `/always`가 사실도 한계도 없이 사라졌다. 가지 안의 등록은 조건부로 남고, 선언 순서(대입·식)와 무관하다.
+#[test]
+fn actix_conditional_app_values_keep_later_registrations() {
+    let d = actix(
+        "actixapps",
+        &format!(
+            r#"{ACTIX_HEAD}
+pub fn reassigned(debug: bool) {{
+    let mut app = App::new();
+    if debug {{
+        app = App::new().route("/dbg", web::get().to(h));
+    }}
+    let app = app.route("/always", web::get().to(h));
+    drop(app);
+}}
+pub fn chosen(debug: bool) {{
+    let app = if debug {{
+        App::new().route("/left", web::get().to(h))
+    }} else {{
+        App::new().route("/right", web::get().to(h))
+    }};
+    let app = app.route("/both", web::get().to(h));
+    drop(app);
+}}
+"#
+        ),
+    );
+    has(&d, "GET /always root strict app::h");
+    has(&d, "GET /dbg root strict app::h");
+    assert_eq!(group_of(&d, "/always"), group_of(&d, "/dbg"));
+    for channel in ["/left", "/right", "/both"] {
+        has(&d, &format!("GET {channel} root strict app::h"));
+    }
+    assert_eq!(group_of(&d, "/left"), group_of(&d, "/both"));
+    assert_eq!(group_of(&d, "/right"), group_of(&d, "/both"));
+    assert_ne!(group_of(&d, "/always"), group_of(&d, "/both"));
+    assert_eq!(rows(&d).len(), 5, "{:#?}", rows(&d));
+    limited(&d, "a conditional or repeated registration");
+}
+
 /// `ServiceConfig`는 넘긴 인자 위치의 매개변수로 따라가고, 설정 함수 본문의 `let`·
 /// `unsafe`·`loop`·별칭을 읽는다(Astra M04, Opus H4).
 #[test]

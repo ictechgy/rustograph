@@ -404,10 +404,10 @@ impl Flow for Eval<'_> {
         let present: Vec<&Val> = branches.iter().filter_map(|b| *b).collect();
         // 손잡이는 값이 아니라 누적기를 가리킨다 — 조건부 등록은 누적기에 이미 표시됐다.
         if let Some(handle @ (Val::App(_) | Val::Config(_))) = present.first().copied().or(pre) {
-            return present
-                .iter()
-                .all(|v| v.same(handle))
-                .then(|| handle.clone());
+            if present.iter().all(|v| v.same(handle)) {
+                return Some(handle.clone());
+            }
+            return self.merge_apps(&present, at);
         }
         let first = *present.first()?;
         if present.len() == branches.len() && present.iter().all(|v| v.same(first)) {
@@ -599,6 +599,63 @@ impl<'a> Eval<'a> {
             ..Acc::default()
         });
         self.accs.len() - 1
+    }
+
+    /// 가지마다 다른 App(`let mut app = App::new(); if debug { app = App::new(); }`) — 어느 쪽이 남든 뒤따르는
+    /// 등록을 받는다. 후보들의 등록을 모은 새 누적기로 잇고 한계를 남긴다. 예전에는 값을 버려 뒤의
+    /// `app.route("/always", ..)`가 사실도 한계도 없이 사라졌다. App이 아닌 손잡이가 섞이면 합치지 못한다 —
+    /// 그 자리를 `route-coverage:`로 남긴다.
+    fn merge_apps(&mut self, present: &[&Val], at: Span) -> Option<Val> {
+        let mut candidates: Vec<usize> = Vec::new();
+        for value in present {
+            match value {
+                Val::App(k) if !candidates.contains(k) => candidates.push(*k),
+                Val::App(_) => {}
+                _ => {
+                    let at = self.at(&self.loc(at));
+                    self.out_gaps.push(super::common::Gap {
+                        prefix: "route-coverage:",
+                        text: format!(
+                            "a ServiceConfig or App at {at} is one of several conditional values; registrations made through it after that point are not extracted"
+                        ),
+                        scope: None,
+                    });
+                    return None;
+                }
+            }
+        }
+        let merged = self.new_acc(Some(at));
+        for (i, &k) in candidates.iter().enumerate() {
+            // 후보는 합친 App으로 이어진다 — 따로 내면 같은 등록이 두 App의 것이 된다.
+            self.accs[k].instantiated = true;
+            let (services, defaults, normalize) = (
+                self.accs[k].services.clone(),
+                self.accs[k].defaults.clone(),
+                self.accs[k].normalize,
+            );
+            let acc = &mut self.accs[merged];
+            for service in services {
+                if !acc.services.iter().any(|s| Rc::ptr_eq(s, &service)) {
+                    acc.services.push(service);
+                }
+            }
+            for default in defaults {
+                if !acc.defaults.contains(&default) {
+                    acc.defaults.push(default);
+                }
+            }
+            if i == 0 {
+                acc.normalize = normalize;
+            } else if acc.normalize != normalize {
+                acc.normalize = Normalize::Unknown;
+            }
+        }
+        let loc = self.loc(at);
+        self.accs[merged].services.push(Rc::new(Svc::Unknown {
+            loc,
+            what: "a conditional or repeated registration".to_string(),
+        }));
+        Some(Val::App(merged))
     }
 
     /// 팩토리 함수가 돌려준 App을 호출 지점의 App으로 복사한다 — 호출 지점마다 이어지는

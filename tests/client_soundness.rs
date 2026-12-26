@@ -430,6 +430,47 @@ pub fn ambiguous(t: &Two) { t.call("/ambiguous"); }
     );
 }
 
+/// 함수 래퍼는 호출이 실제로 가리키는 함수로 맞춘다. 루트의 `send`만 래퍼로 선언했는데 블록 안에서
+/// `use crate::other::send;`로 들인 다른 `send`의 호출까지 POST로 나왔다 — 처음 해석한 `other::send`를 짧은
+/// 이름으로 모듈에서 다시 찾아 루트의 `send`로 바뀌었기 때문이다.
+#[test]
+fn function_wrappers_follow_the_resolved_callee() {
+    let src = r#"
+pub fn send(_path: &str) {}
+pub mod other {
+    pub fn send(_path: &str) {}
+}
+pub fn direct() { send("/root"); }
+pub fn block_use() {
+    use crate::other::send;
+    send("/local");
+}
+pub fn late_block_use() {
+    send("/late-local");
+    use crate::other::send;
+}
+pub mod sub {
+    pub fn module_use() {
+        use crate::send as post;
+        post("/aliased");
+    }
+    pub fn qualified() { crate::other::send("/qualified"); }
+}
+"#;
+    let wrappers = r#"{"format":"http-wrappers","version":1,"wrappers":[
+        {"language":"rust","kind":"function","owner":"app","name":"send","pathArg":{"index":0},"defaultMethod":"POST","pathAnchor":"root"}
+    ]}"#;
+    let c = Crate::new("wrapper-resolved", src);
+    let doc = c.doc(Some(wrappers));
+    let r = rows(&doc);
+    assert!(has(&r, "direct", "POST", "/root", "root"), "{r:#?}");
+    assert!(has(&r, "module_use", "POST", "/aliased", "root"), "{r:#?}");
+    for name in ["block_use", "late_block_use", "qualified"] {
+        assert!(of(&r, name).is_empty(), "{name} calls other::send: {r:#?}");
+    }
+    assert_eq!(r.len(), 2, "{r:#?}");
+}
+
 #[test]
 fn mutated_locals_are_not_folded() {
     let src = r#"
@@ -466,6 +507,68 @@ pub fn plain() { let u = String::from("https://h.test/plain"); let _ = u.len(); 
     // 바뀌지 않는 값은 계속 확정한다.
     assert!(has(&r, "plain", "GET", "/plain", "root"), "{r:#?}");
     assert!(has(&r, "untouched", "GET", "/ok", "root"), "{r:#?}");
+}
+
+/// `&mut self`를 그대로 패턴에 맞춰 꺼낸 이름은 `mut` 없이도 필드를 가리키는 가변 참조다 —
+/// `let Api { base } = self; base.pop();` 뒤의 요청은 `/ol/x`인데 `/old/x`가 확정으로 나왔다. `&mut T`
+/// 매개변수와 `match`도 같다. `&self`에서 꺼낸 이름과, `&mut self`여도 읽기만 한 이름은 필드를 바꾸지 않는다.
+#[test]
+fn fields_changed_through_destructured_mutable_references_are_not_folded() {
+    let src = r#"
+use reqwest::get;
+
+pub struct Api { base: String }
+impl Api {
+    pub fn new() -> Api { Api { base: "https://h.test/old-api".to_owned() } }
+    pub fn trim(&mut self) { let Api { base } = self; base.pop(); }
+    pub fn call(&self) { let _ = get(&format!("{}/x", self.base)); }
+}
+
+pub struct ByParam { base: String }
+impl ByParam {
+    pub fn new() -> ByParam { ByParam { base: "https://h.test/old-param".to_owned() } }
+    pub fn call(&self) { let _ = get(&format!("{}/x", self.base)); }
+}
+pub fn trim_param(p: &mut ByParam) { let ByParam { base } = p; base.truncate(3); }
+
+pub struct ByMatch { base: String }
+impl ByMatch {
+    pub fn new() -> ByMatch { ByMatch { base: "https://h.test/old-match".to_owned() } }
+    pub fn trim(&mut self) { match self { ByMatch { base } => base.clear() } }
+    pub fn call(&self) { let _ = get(&format!("{}/x", self.base)); }
+}
+
+pub struct Shared { base: String }
+impl Shared {
+    pub fn new() -> Shared { Shared { base: "https://h.test/shared".to_owned() } }
+    pub fn peek(&self) -> usize { let Shared { base } = self; base.len() }
+    pub fn join(&self) -> String { let Shared { base } = self; base.replace("a", "b") }
+    pub fn call(&self) { let _ = get(&format!("{}/x", self.base)); }
+}
+
+pub struct ReadOnly { base: String, hits: u32 }
+impl ReadOnly {
+    pub fn new() -> ReadOnly { ReadOnly { base: "https://h.test/read-only".to_owned(), hits: 0 } }
+    pub fn count(&mut self) -> usize { let ReadOnly { base, hits } = self; *hits += 1; base.len() }
+    pub fn call(&self) { let _ = get(&format!("{}/x", self.base)); }
+}
+"#;
+    let c = Crate::new("destructured", src);
+    let doc = c.doc(None);
+    let r = rows(&doc);
+    assert!(!r.iter().any(|x| x.2.contains("old")), "{r:#?}");
+    let calls = of(&r, "call");
+    assert_eq!(calls.len(), 5, "{r:#?}");
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|x| x.2 == "/x" && x.3 == "base")
+            .count(),
+        3,
+        "the three changed fields keep only the suffix: {r:#?}"
+    );
+    assert!(has(&r, "call", "GET", "/shared/x", "root"), "{r:#?}");
+    assert!(has(&r, "call", "GET", "/read-only/x", "root"), "{r:#?}");
 }
 
 #[test]
@@ -610,6 +713,8 @@ fn authorities_the_url_parser_rejects_are_unrequestable() {
     let src = r#"
 pub async fn bad_port() { let _ = reqwest::get("https://api.test:99999/x").await; }
 pub async fn bad_ipv6() { let _ = reqwest::get("http://[::1]random/y").await; }
+pub async fn not_ipv6() { let _ = reqwest::get("https://[1]/bad").await; }
+pub async fn port_zero() { let _ = reqwest::get("http://h.test:0/zero").await; }
 pub async fn good() { let _ = reqwest::get("http://[::1]:3000/z").await; }
 "#;
     let c = Crate::new("authority", src);
@@ -617,11 +722,14 @@ pub async fn good() { let _ = reqwest::get("http://[::1]:3000/z").await; }
     let r = rows(&doc);
     assert!(of(&r, "bad_port").is_empty(), "{r:#?}");
     assert!(of(&r, "bad_ipv6").is_empty(), "{r:#?}");
+    // 괄호 안이 IPv6 주소가 아니거나 포트가 0이면 보낼 수 없는 요청이다 — 정적 사실로 내지 않는다.
+    assert!(of(&r, "not_ipv6").is_empty(), "{r:#?}");
+    assert!(of(&r, "port_zero").is_empty(), "{r:#?}");
     assert!(has(&r, "good", "GET", "/z", "root"), "{r:#?}");
     let l = limitations(&doc);
     assert!(
         l.iter()
-            .any(|x| x.starts_with("route-call-coverage:") && x.contains("2 ")),
+            .any(|x| x.starts_with("route-call-coverage:") && x.contains("4 ")),
         "{l:#?}"
     );
 }

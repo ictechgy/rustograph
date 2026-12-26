@@ -187,15 +187,8 @@ fn deep_nesting_inside_the_limit_is_analyzed() {
     ));
     let dead = outcome(&rustograph(&dir, &["dead"]));
     let schema = outcome(&rustograph(&dir, &["schema"]));
-    let _ = std::fs::remove_dir_all(&dir);
-    // 클라이언트 추출기는 메서드 사슬의 고리마다 수신자 타입을 뿌리부터 다시 풀어 사슬 길이의 제곱
-    // 시간이 든다(12,000고리에 디버그 빌드로 100초 — 스택이 아니라 시간 문제다). 그래서 사슬만 뺀다.
-    let without_chain: Vec<(&str, usize)> = kinds
-        .iter()
-        .copied()
-        .filter(|(kind, _)| *kind != "methods")
-        .collect();
-    let dir = deep_crate("under-client", &without_chain, &[]);
+    // 클라이언트 추출기도 12,000고리 메서드 사슬을 그대로 읽는다 — 고리마다 수신자 타입을 뿌리부터 다시 풀던
+    // 때는 사슬 길이의 제곱 시간(디버그 빌드로 100초)이라 이 실행에서 사슬을 빼야 했다.
     let client = outcome(&rustograph(&dir, &["routes", "--role", "client"]));
     let _ = std::fs::remove_dir_all(&dir);
 

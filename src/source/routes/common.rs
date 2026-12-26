@@ -385,6 +385,23 @@ impl<'a> Ctx<'a> {
             return None;
         }
         let ty = self.resolve_unique(module, head, |_| true)?;
+        self.assoc_vertex(&ty, name)
+    }
+
+    /// 이미 해석한 항목 ID의 그래프 정점 — ID가 정점이면 그대로, 연관 함수면 [`Ctx::assoc_vertex`]다.
+    /// 경로를 다시 해석하지 않는다: 블록 안의 `use crate::other::send;`로 푼 `other::send`를 짧은 이름
+    /// `send`로 다시 찾으면 모듈의 다른 `send`가 된다.
+    pub fn vertex_of(&self, id: &str) -> Option<String> {
+        if self.ids.contains(id) {
+            return Some(id.to_string());
+        }
+        let (ty, name) = id.rsplit_once("::")?;
+        self.assoc_vertex(ty, name)
+    }
+
+    /// 타입 `ty`의 연관 함수 `name`의 정점 — 고유 구현이면 `ty::name`, 아니면 하나뿐인 트레이트 구현의
+    /// `ty::<Trait>::name`이다.
+    fn assoc_vertex(&self, ty: &str, name: &str) -> Option<String> {
         let inherent = format!("{ty}::{name}");
         if self.ids.contains(inherent.as_str()) {
             return Some(inherent);

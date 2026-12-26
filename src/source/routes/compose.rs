@@ -519,7 +519,7 @@ fn split_scheme(text: &str) -> Option<(String, &str)> {
 }
 
 /// 리터럴 authority에서 userinfo를 떼고 소문자 `host[:port]`만 남긴다. 계약이
-/// 받는 모양(ASCII host 문자, IPv6 괄호, 숫자 port)이 아니면 싣지 않는다.
+/// 받는 모양(ASCII host 문자, 괄호 안의 IPv6 주소, 1–65535의 port)이 아니면 싣지 않는다.
 fn authority_of(raw: &str) -> Option<String> {
     let host_port = raw.rsplit_once('@').map_or(raw, |(_, h)| h);
     let lower = host_port.to_ascii_lowercase();
@@ -536,28 +536,36 @@ fn authority_of(raw: &str) -> Option<String> {
     // WHATWG: 빈 포트(`h:`)는 포트 없음이다(url 2.5.8 실행 확인).
     let port = port.filter(|p| !p.is_empty());
     let host_ok = if host.starts_with('[') {
-        host[1..host.len() - 1]
-            .chars()
-            .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+        is_ipv6_literal(&host[1..host.len() - 1])
     } else {
         !host.is_empty()
             && host
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
     };
-    let port_ok = port.is_none_or(|p| p.chars().all(|c| c.is_ascii_digit()));
+    let port_ok = port.is_none_or(is_port);
     (host_ok && port_ok).then(|| match port {
         Some(p) => format!("{host}:{p}"),
         None => host.to_string(),
     })
 }
 
-/// 완전한 리터럴 authority를 URL 파서가 거부하는가 — 그런 요청은 보내기 전에 실패한다.
+/// 괄호 안이 IPv6 주소인가 — 글자 집합만 보면 `[1]`·`[::::]`처럼 주소가 아닌 것도 통과한다.
+fn is_ipv6_literal(inner: &str) -> bool {
+    inner.parse::<std::net::Ipv6Addr>().is_ok()
+}
+
+/// 요청을 보낼 수 있는 포트(1–65535)인가 — 0번은 연결할 수 없고 계약도 받지 않는다.
+fn is_port(port: &str) -> bool {
+    port.chars().all(|c| c.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|p| p != 0)
+}
+
+/// 완전한 리터럴 authority로는 요청을 보낼 수 없는가 — 그런 요청은 보내기 전에 실패한다.
 ///
 /// `authority_of`가 `None`인 것만으로는 부족하다: 계약이 싣지 않을 뿐 보낼 수 있는
-/// host(IDNA 등)도 `None`이다. 여기서는 `url::Url::parse`가 확실히 거부하는 모양만
-/// 고른다 — 범위 밖·숫자 아닌 포트(`h:99999`), 닫히지 않았거나 뒤에 다른 글자가 붙은
-/// IPv6 괄호(`[::1]random`), 빈 host, host에 올 수 없는 ASCII 문자.
+/// host(IDNA 등)도 `None`이다. 여기서는 확실히 실패하는 모양만 고른다 — 범위 밖·0번·숫자 아닌
+/// 포트(`h:99999`, `h:0`), 닫히지 않았거나 뒤에 다른 글자가 붙었거나 주소가 아닌 IPv6 괄호
+/// (`[::1]random`, `[1]`), 빈 host, host에 올 수 없는 ASCII 문자.
 fn authority_is_invalid(raw: &str) -> bool {
     let host_port = raw.rsplit_once('@').map_or(raw, |(_, h)| h);
     let (host, port) = if host_port.starts_with('[') {
@@ -570,12 +578,7 @@ fn authority_is_invalid(raw: &str) -> bool {
             None if rest.is_empty() => None,
             None => return true,
         };
-        let inner = &host_port[1..close];
-        if inner.is_empty()
-            || !inner
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
-        {
+        if !is_ipv6_literal(&host_port[1..close]) {
             return true;
         }
         (&host_port[..=close], port)
@@ -597,7 +600,7 @@ fn authority_is_invalid(raw: &str) -> bool {
     }
     match port {
         None | Some("") => false,
-        Some(p) => !p.chars().all(|c| c.is_ascii_digit()) || p.parse::<u16>().is_err(),
+        Some(p) => !is_port(p),
     }
 }
 
@@ -1058,6 +1061,18 @@ mod tests {
         assert_eq!(authority_of("My_Api.test").as_deref(), Some("my_api.test"));
         assert_eq!(authority_of("h:").as_deref(), Some("h"));
         assert_eq!(authority_of("h:x1"), None);
+        // 괄호 안은 IPv6 주소여야 하고 포트는 1–65535다.
+        assert_eq!(authority_of("[1]"), None);
+        assert_eq!(
+            authority_of("[::ffff:1.2.3.4]:8080").as_deref(),
+            Some("[::ffff:1.2.3.4]:8080")
+        );
+        assert_eq!(authority_of("h.test:0"), None);
+        assert_eq!(authority_of("h.test:65536"), None);
+        assert_eq!(
+            authority_of("h.test:65535").as_deref(),
+            Some("h.test:65535")
+        );
         // 파서가 거부하는 완전한 리터럴 authority는 요청이 될 수 없다.
         for bad in [
             "https://api.test:99999/x",
@@ -1066,6 +1081,12 @@ mod tests {
             "http://h:x1/z",
             "http://:80/z",
             "http://a b/z",
+            "https://[1]/bad",
+            "https://[::::]/bad",
+            "https://[]/bad",
+            "http://h.test:0/zero",
+            "http://u:p@h:0",
+            "http://[::1]:0/zero",
         ] {
             let v = UrlVal::parse(&[lit(bad)], true);
             assert_eq!(v.outcome(), Outcome::Unrequestable, "{bad}");
@@ -1074,7 +1095,8 @@ mod tests {
             "https://api.test:65535/x",
             "http://[::1]:3000/y",
             "http://h:/z",
-            "http://u:p@h:0",
+            "http://u:p@h:1",
+            "http://[::ffff:1.2.3.4]/v4",
         ] {
             let v = UrlVal::parse(&[lit(good)], true);
             assert_ne!(v.outcome(), Outcome::Unrequestable, "{good}");
