@@ -511,8 +511,15 @@ struct DieselDecl {
 #[derive(Default)]
 struct Scope {
     binds: UseBindings,
-    /// 이 스코프가 정의한 fn·지역 변수 이름 — 글롭과 바깥 스코프의 임포트를 가린다.
+    /// 이 스코프가 정의한 fn 이름 — 글롭과 바깥 스코프의 임포트를 가린다. 아이템이라 블록 어디에
+    /// 적혀도 블록 전체에서 보인다.
     local_fns: BTreeSet<String>,
+    /// 이 스코프에서 **지금까지** 묶인 값 이름 — 함수·클로저 매개변수, 패턴 바인딩, 이미 지나온
+    /// `let`. 아이템과 달리 적힌 자리 뒤에서만 보이고, 같은 스코프의 `use`·fn보다 먼저다(`use
+    /// sqlx::query; let query = other;` 뒤의 `query(..)`는 지역 값이다).
+    values: BTreeSet<String>,
+    /// 함수 아이템의 매개변수 스코프인가 — 중첩 fn은 바깥 함수의 지역 값을 보지 못한다(아이템은 본다).
+    fn_boundary: bool,
     /// 이 스코프가 정의한 `macro_rules!` 이름.
     local_macros: BTreeSet<String>,
     /// 모듈 스코프인가 — 모듈은 바깥의 `use`를 물려받지 않는다.
@@ -532,17 +539,34 @@ impl Scope {
         scope
     }
 
-    /// 블록의 문장들로 스코프를 만든다 — 블록 안의 항목과 `let` 이름.
+    /// 블록의 문장들로 스코프를 만든다 — 블록 안의 항목만 미리 모은다. `let` 이름은 그 문장을
+    /// 지날 때 더한다([`FileCtx::visit_local`]): 미리 모으면 `query("…"); let query = other;`의 앞
+    /// 호출까지 가려져 실제 SQL 호출이 사라진다.
     fn of_block(block: &syn::Block) -> Scope {
         let mut scope = Scope::default();
         for stmt in &block.stmts {
-            match stmt {
-                syn::Stmt::Item(item) => scope.add_item(item),
-                syn::Stmt::Local(l) => pat_idents(&l.pat, &mut scope.local_fns),
-                _ => {}
+            if let syn::Stmt::Item(item) = stmt {
+                scope.add_item(item);
             }
         }
         scope
+    }
+
+    /// 값 이름만 묶는 스코프 — 클로저 매개변수, match 팔·`if let`·`for`의 패턴.
+    fn of_values(values: BTreeSet<String>) -> Scope {
+        Scope {
+            values,
+            ..Default::default()
+        }
+    }
+
+    /// 함수 아이템의 매개변수 스코프 — 바깥 함수의 지역 값을 끊는 경계다.
+    fn of_signature(sig: &syn::Signature) -> Scope {
+        Scope {
+            values: signature_values(sig),
+            fn_boundary: true,
+            ..Default::default()
+        }
     }
 
     fn add_item(&mut self, item: &syn::Item) {
@@ -562,6 +586,34 @@ impl Scope {
             _ => {}
         }
     }
+}
+
+/// 함수 시그니처의 매개변수가 묶는 이름들.
+fn signature_values(sig: &syn::Signature) -> BTreeSet<String> {
+    let mut values = BTreeSet::new();
+    for input in &sig.inputs {
+        if let syn::FnArg::Typed(typed) = input {
+            pat_idents(&typed.pat, &mut values);
+        }
+    }
+    values
+}
+
+/// 조건식의 `let` 패턴(`if let`·let 체인)이 묶는 이름들.
+fn condition_values(cond: &Expr) -> BTreeSet<String> {
+    struct Lets(BTreeSet<String>);
+    impl<'ast> Visit<'ast> for Lets {
+        fn visit_expr_let(&mut self, l: &'ast syn::ExprLet) {
+            pat_idents(&l.pat, &mut self.0);
+            syn::visit::visit_expr_let(self, l);
+        }
+        // 조건 안의 블록·클로저가 묶는 이름은 그 안에서만 보인다.
+        fn visit_block(&mut self, _: &'ast syn::Block) {}
+        fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
+    }
+    let mut lets = Lets(BTreeSet::new());
+    lets.visit_expr(cond);
+    lets.0
 }
 
 /// 패턴이 묶는 이름들.
@@ -600,6 +652,7 @@ fn scan_file(scan: &mut SchemaScan, file: &Path, src: &str, ast: &syn::File) {
         file,
         scopes: vec![Scope::of_items(&ast.items)],
         open: BTreeMap::new(),
+        open_macros: BTreeMap::new(),
     };
     ctx.visit_file(ast);
 }
@@ -661,6 +714,10 @@ struct FileCtx<'a> {
     scopes: Vec<Scope>,
     /// `+`로 이어 붙는 문자열 리터럴(시작 바이트) → 열린 경계.
     open: BTreeMap<usize, Open>,
+    /// `+`로 이어 붙는 문자열 매크로(`concat!`·`format!`, 경로 시작 바이트) → 열린 경계. 매크로를
+    /// 접은 결과도 리터럴처럼 바깥 값과 맞닿는다 — `concat!("… FROM logs_", "day").to_owned() + t`의
+    /// `logs_day`는 완성된 이름이 아니다.
+    open_macros: BTreeMap<usize, Open>,
 }
 
 impl<'ast> Visit<'ast> for FileCtx<'ast> {
@@ -689,6 +746,81 @@ impl<'ast> Visit<'ast> for FileCtx<'ast> {
         self.scopes.pop();
     }
 
+    fn visit_local(&mut self, node: &'ast syn::Local) {
+        // 초기식은 이 `let`이 묶기 전의 이름으로 읽는다(`let query = query("…");`의 호출은 바깥
+        // `query`다). 이름은 그 뒤 문장부터 보인다.
+        syn::visit::visit_local(self, node);
+        if let Some(scope) = self.scopes.last_mut() {
+            pat_idents(&node.pat, &mut scope.values);
+        }
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        self.scopes.push(Scope::of_signature(&node.sig));
+        syn::visit::visit_item_fn(self, node);
+        self.scopes.pop();
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        self.scopes.push(Scope::of_signature(&node.sig));
+        syn::visit::visit_impl_item_fn(self, node);
+        self.scopes.pop();
+    }
+
+    fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
+        self.scopes.push(Scope::of_signature(&node.sig));
+        syn::visit::visit_trait_item_fn(self, node);
+        self.scopes.pop();
+    }
+
+    fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
+        let mut values = BTreeSet::new();
+        for input in &node.inputs {
+            pat_idents(input, &mut values);
+        }
+        self.scopes.push(Scope::of_values(values));
+        syn::visit::visit_expr_closure(self, node);
+        self.scopes.pop();
+    }
+
+    fn visit_arm(&mut self, node: &'ast syn::Arm) {
+        let mut values = BTreeSet::new();
+        pat_idents(&node.pat, &mut values);
+        self.scopes.push(Scope::of_values(values));
+        syn::visit::visit_arm(self, node);
+        self.scopes.pop();
+    }
+
+    fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {
+        // 반복 대상 식은 패턴이 묶기 전이다.
+        self.visit_expr(&node.expr);
+        let mut values = BTreeSet::new();
+        pat_idents(&node.pat, &mut values);
+        self.scopes.push(Scope::of_values(values));
+        self.visit_block(&node.body);
+        self.scopes.pop();
+    }
+
+    fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
+        // `if let PAT = e { .. }` — 패턴 이름은 then 블록에서만 보인다(else에서는 안 보인다).
+        self.visit_expr(&node.cond);
+        self.scopes
+            .push(Scope::of_values(condition_values(&node.cond)));
+        self.visit_block(&node.then_branch);
+        self.scopes.pop();
+        if let Some((_, otherwise)) = &node.else_branch {
+            self.visit_expr(otherwise);
+        }
+    }
+
+    fn visit_expr_while(&mut self, node: &'ast syn::ExprWhile) {
+        self.visit_expr(&node.cond);
+        self.scopes
+            .push(Scope::of_values(condition_values(&node.cond)));
+        self.visit_block(&node.body);
+        self.scopes.pop();
+    }
+
     fn visit_expr_binary(&mut self, node: &'ast syn::ExprBinary) {
         // `"… FROM logs_".to_owned() + t` — 왼쪽 끝 리터럴은 뒤가, 오른쪽 첫 리터럴은
         // 앞이 다른 값과 이어진다. `+=`의 오른쪽은 앞만 이어진다.
@@ -699,18 +831,30 @@ impl<'ast> Visit<'ast> for FileCtx<'ast> {
         };
         if add {
             if !assign {
-                if let Some(l) = edge_literal(&node.left, true) {
-                    self.open
-                        .entry(l.span().byte_range().start)
-                        .or_default()
-                        .end = true;
+                match edge_text(&node.left, true) {
+                    Some(Edge::Literal(l)) => {
+                        self.open
+                            .entry(l.span().byte_range().start)
+                            .or_default()
+                            .end = true;
+                    }
+                    Some(Edge::Macro(m)) => {
+                        self.open_macros.entry(macro_key(m)).or_default().end = true;
+                    }
+                    None => {}
                 }
             }
-            if let Some(r) = edge_literal(&node.right, false) {
-                self.open
-                    .entry(r.span().byte_range().start)
-                    .or_default()
-                    .start = true;
+            match edge_text(&node.right, false) {
+                Some(Edge::Literal(r)) => {
+                    self.open
+                        .entry(r.span().byte_range().start)
+                        .or_default()
+                        .start = true;
+                }
+                Some(Edge::Macro(m)) => {
+                    self.open_macros.entry(macro_key(m)).or_default().start = true;
+                }
+                None => {}
             }
         }
         syn::visit::visit_expr_binary(self, node);
@@ -759,16 +903,28 @@ impl<'ast> Visit<'ast> for FileCtx<'ast> {
     }
 }
 
-/// 식의 맨 끝(`rightmost`) 또는 맨 앞에 놓인 문자열 리터럴 — `+` 사슬과 문자열을
+/// `+` 사슬의 끝에 놓인 문자열 조각 — 리터럴이거나 문자열을 만드는 매크로 호출이다.
+enum Edge<'e> {
+    Literal(&'e LitStr),
+    Macro(&'e syn::Macro),
+}
+
+/// 매크로 호출을 가리키는 키 — 경로의 시작 바이트.
+fn macro_key(m: &syn::Macro) -> usize {
+    m.path.span().byte_range().start
+}
+
+/// 식의 맨 끝(`rightmost`) 또는 맨 앞에 놓인 문자열 조각 — `+` 사슬과 문자열을
 /// 그대로 넘기는 호출(`.to_owned()`·`.to_string()`·`String::from(..)`)을 벗긴다.
-fn edge_literal(e: &Expr, rightmost: bool) -> Option<&LitStr> {
+fn edge_text(e: &Expr, rightmost: bool) -> Option<Edge<'_>> {
     match e {
         Expr::Lit(l) => match &l.lit {
-            syn::Lit::Str(s) => Some(s),
+            syn::Lit::Str(s) => Some(Edge::Literal(s)),
             _ => None,
         },
+        Expr::Macro(m) => Some(Edge::Macro(&m.mac)),
         Expr::Binary(b) if matches!(b.op, syn::BinOp::Add(_)) => {
-            edge_literal(if rightmost { &b.right } else { &b.left }, rightmost)
+            edge_text(if rightmost { &b.right } else { &b.left }, rightmost)
         }
         Expr::MethodCall(m)
             if matches!(
@@ -776,7 +932,7 @@ fn edge_literal(e: &Expr, rightmost: bool) -> Option<&LitStr> {
                 "to_owned" | "to_string" | "into" | "clone" | "as_str"
             ) =>
         {
-            edge_literal(&m.receiver, rightmost)
+            edge_text(&m.receiver, rightmost)
         }
         Expr::Call(c) if c.args.len() == 1 => match &*c.func {
             Expr::Path(p)
@@ -784,13 +940,13 @@ fn edge_literal(e: &Expr, rightmost: bool) -> Option<&LitStr> {
                     && p.path.segments[0].ident == "String"
                     && p.path.segments[1].ident == "from" =>
             {
-                edge_literal(&c.args[0], rightmost)
+                edge_text(&c.args[0], rightmost)
             }
             _ => None,
         },
-        Expr::Reference(r) => edge_literal(&r.expr, rightmost),
-        Expr::Paren(p) => edge_literal(&p.expr, rightmost),
-        Expr::Group(g) => edge_literal(&g.expr, rightmost),
+        Expr::Reference(r) => edge_text(&r.expr, rightmost),
+        Expr::Paren(p) => edge_text(&p.expr, rightmost),
+        Expr::Group(g) => edge_text(&g.expr, rightmost),
         _ => None,
     }
 }
@@ -888,7 +1044,14 @@ fn resolve_scoped(
     name: &str,
     macro_position: bool,
 ) -> Option<(&'static str, String)> {
+    // 함수 아이템 경계를 넘으면 바깥의 지역 값은 보이지 않는다 — `use`와 fn 아이템만 보인다.
+    let mut values_visible = true;
     for scope in scopes.iter().rev() {
+        // 지역 값(매개변수·지나온 `let`)은 같은 스코프의 `use`보다 먼저다 — 매크로 이름공간은 가리지 않는다.
+        if !macro_position && values_visible && scope.values.contains(name) {
+            return None;
+        }
+        values_visible &= !scope.fn_boundary;
         if let Some((k, orig)) = scope.binds.db_imports.get(name) {
             return Some((*k, orig.clone()));
         }
@@ -1015,7 +1178,16 @@ impl<'ast> FileCtx<'ast> {
         }
         // 알려진 매크로가 아니면 토큰 안의 SQL 리터럴만 훑는다 —
         // format!("DELETE FROM {}", t) 같은 템플릿도 관계 참조다.
-        scan_macro_literals(self.scan, m, &self.lines, self.file);
+        // `format!("… FROM prefix_") + t` — 형식 문자열이 결과의 처음과 끝이라 바깥 결합이 그대로 닿는다.
+        let outer = if is_format_macro(m) {
+            self.open_macros
+                .get(&macro_key(m))
+                .copied()
+                .unwrap_or_default()
+        } else {
+            Open::default()
+        };
+        scan_macro_literals(self.scan, m, &self.lines, self.file, outer);
     }
 
     /// `concat!`을 합친 뒤 읽는다. 처리한 매크로면 true다.
@@ -1043,9 +1215,15 @@ impl<'ast> FileCtx<'ast> {
         let Ok(args) = m.parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated) else {
             return false;
         };
+        // 바깥에서 `+`로 이어 붙으면 합친 결과의 처음·끝도 열린 경계다.
+        let outer = self
+            .open_macros
+            .get(&macro_key(m))
+            .copied()
+            .unwrap_or_default();
         let mut run = String::new();
         let mut run_span: Option<Span> = None;
-        let mut open_start = false;
+        let mut open_start = outer.start;
         for arg in &args {
             match concat_piece(arg) {
                 Some(piece) => {
@@ -1062,7 +1240,7 @@ impl<'ast> FileCtx<'ast> {
                 }
             }
         }
-        self.flush_concat(&mut run, &mut run_span, open_start, false);
+        self.flush_concat(&mut run, &mut run_span, open_start, outer.end);
         true
     }
 
@@ -1744,6 +1922,21 @@ fn take_ident(it: &mut std::iter::Peekable<std::vec::IntoIter<TokenTree>>) -> Op
     }
 }
 
+/// `format!` 계열인가 — 첫 인자(형식 문자열)가 결과 문자열의 처음과 끝이 되는 매크로다.
+fn is_format_macro(m: &syn::Macro) -> bool {
+    let segs: Vec<String> = m
+        .path
+        .segments
+        .iter()
+        .map(|s| s.ident.to_string())
+        .collect();
+    match segs.as_slice() {
+        [name] => name == "format",
+        [krate, name] => matches!(krate.as_str(), "std" | "alloc") && name == "format",
+        _ => false,
+    }
+}
+
 /// 매크로 호출 인자를 최상위 쉼표로 나눈다 — 그룹 안의 쉼표는 세지 않는다.
 fn split_top_level_commas(tokens: &TokenStream) -> Vec<TokenStream> {
     let mut out = Vec::new();
@@ -1766,8 +1959,18 @@ fn split_top_level_commas(tokens: &TokenStream) -> Vec<TokenStream> {
 
 /// 알려지지 않은 매크로의 토큰 안에서 SQL 리터럴을 찾는다 —
 /// format!·const concat 같은 템플릿 속 SQL도 관계 참조다.
-fn scan_macro_literals(scan: &mut SchemaScan, m: &syn::Macro, lines: &LineIndex, file: &Path) {
+///
+/// `head`는 첫 토큰이 문자열 리터럴일 때 그 리터럴의 열린 경계다 — `format!`의 형식 문자열이 바깥
+/// `+`와 맞닿은 경우다.
+fn scan_macro_literals(
+    scan: &mut SchemaScan,
+    m: &syn::Macro,
+    lines: &LineIndex,
+    file: &Path,
+    head: Open,
+) {
     let mut stack: Vec<TokenTree> = m.tokens.clone().into_iter().collect();
+    let first = stack.first().map(|tt| tt.span().byte_range().start);
     while let Some(tt) = stack.pop() {
         match tt {
             TokenTree::Group(g) => stack.extend(g.stream()),
@@ -1777,7 +1980,12 @@ fn scan_macro_literals(scan: &mut SchemaScan, m: &syn::Macro, lines: &LineIndex,
                 {
                     // 위치를 못 구한 SQL 리터럴도 push_sql_literal이 센다.
                     let span = lit.span();
-                    scan.push_sql_literal(&lit.value(), false, Open::default(), |s| {
+                    let open = if first == Some(span.byte_range().start) {
+                        head
+                    } else {
+                        Open::default()
+                    };
+                    scan.push_sql_literal(&lit.value(), false, open, |s| {
                         s.locate(lines, span, file)
                     });
                 }
@@ -2109,6 +2317,10 @@ fn looks_like_sql(text: &str, open_start: bool) -> bool {
             .position(|w| w == "select")
             .is_some_and(|at| words[at + 1..].iter().any(|w| w == "from"))
     };
+    // 관계 자리에 관사가 오면 산문이다 — 이어 붙는 조각에도 같다.
+    if article_in_relation_position(&tokens) {
+        return false;
+    }
     if open_start {
         return statement_shaped(&tokens, &words) || select_from();
     }
@@ -2120,8 +2332,77 @@ fn looks_like_sql(text: &str, open_start: bool) -> bool {
     if !starts {
         return false;
     }
-    statement_shaped(&tokens, &words)
+    (statement_shaped(&tokens, &words) && !prose_shaped(text, &tokens))
         || (words.first().is_some_and(|w| is_continuation_word(w)) && select_from())
+}
+
+/// 관계 이름 자리(`FROM`·`INTO`·`JOIN`·`UPDATE`·`TABLE` 바로 뒤)에 영어 관사 `the`·`an`이 오는가 —
+/// "Select an item from the list", "Insert the key into the lock" 같은 산문이다. `a`는 흔한 테이블
+/// 별칭·예제 이름이라 보지 않는다.
+fn article_in_relation_position(tokens: &[SqlToken]) -> bool {
+    tokens.windows(2).any(|pair| {
+        is_name_token(&pair[0])
+            && matches!(
+                pair[0].text.to_ascii_lowercase().as_str(),
+                "from" | "into" | "join" | "update" | "table"
+            )
+            && is_name_token(&pair[1])
+            && matches!(pair[1].text.to_ascii_lowercase().as_str(), "the" | "an")
+    })
+}
+
+/// 머리 동사와 구조는 맞지만 SQL 문법으로는 읽히지 않는 산문인가 — 맥락 없는 리터럴에만 묻는다.
+///
+/// - `SELECT a b FROM …`: 선택 목록이 기호(`*`·`,`·`(`·`.`)·인용 식별자·`AS` 없이 낱말 둘 이상이다
+///   ("Select an item from the list"). SQL의 암묵 별칭(`SELECT id name FROM t`)과 구문이 같아 그것도
+///   함께 버린다 — 확인된 SQL 인자 자리는 이 게이트를 거치지 않는다.
+/// - `DELETE x FROM …`: 다중 테이블 삭제의 `x`는 `FROM` 뒤에 테이블이나 별칭으로 다시 나온다. 다시
+///   나오지 않으면 "Delete file from disk"다.
+fn prose_shaped(text: &str, tokens: &[SqlToken]) -> bool {
+    let Some(head) = tokens.iter().position(is_name_token) else {
+        return false;
+    };
+    let word = |k: usize| {
+        tokens
+            .get(k)
+            .filter(|t| is_name_token(t))
+            .map(|t| t.text.to_ascii_lowercase())
+    };
+    match word(head).as_deref() {
+        Some("select") => {
+            let Some(from) = (head + 1..tokens.len()).find(|&k| token_is(tokens, k, "from")) else {
+                return false;
+            };
+            // 어휘 분석기는 `*`·숫자·연산자·문자열을 버리므로 선택 목록은 원문으로 본다.
+            let list = &text[tokens[head].end..tokens[from].start];
+            if list
+                .chars()
+                .any(|c| !(c.is_alphanumeric() || c == '_' || c.is_whitespace()))
+            {
+                return false;
+            }
+            let mut words: Vec<&str> = list.split_whitespace().collect();
+            while words.first().is_some_and(|w| {
+                w.eq_ignore_ascii_case("distinct") || w.eq_ignore_ascii_case("all")
+            }) {
+                words.remove(0);
+            }
+            words.len() != 1 && !words.iter().any(|w| w.eq_ignore_ascii_case("as"))
+        }
+        Some("delete") => {
+            if token_is(tokens, head + 1, "from") {
+                return false;
+            }
+            let Some(alias) = word(head + 1) else {
+                return false;
+            };
+            let Some(from) = (head + 2..tokens.len()).find(|&k| token_is(tokens, k, "from")) else {
+                return false;
+            };
+            !(from + 1..tokens.len()).any(|k| word(k).as_deref() == Some(alias.as_str()))
+        }
+        _ => false,
+    }
 }
 
 /// 이름 어휘열이 SQL 문장 머리 구조인가(`words`는 소문자 이름 어휘만).

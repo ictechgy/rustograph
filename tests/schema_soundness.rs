@@ -323,3 +323,144 @@ pub fn f() {
     let d = doc_of("unicode", lib);
     assert_eq!(statics(&d), set(&["nbsp_users", "wide_users"]), "{d:#}");
 }
+
+/// 머리 동사와 `FROM`만 맞는 영어 문장은 SQL이 아니다 — 선택 목록이 기호·`AS` 없이 낱말 둘 이상이거나,
+/// 관계 자리에 관사가 오거나, `DELETE x FROM`의 `x`가 `FROM` 뒤에 다시 나오지 않는다. 같은 모양의 실제
+/// SQL(선택 목록 하나, `*`·쉼표·한정 이름, 다중 테이블 삭제)은 그대로 읽는다.
+#[test]
+fn english_sentences_with_sql_verbs_are_not_sql() {
+    let lib = r#"
+pub const PROSE: &[&str] = &[
+    "Select an item from the list",
+    "Delete file from disk",
+    "Select item from the list",
+    "Delete from the list",
+    "Insert the key into the lock",
+    "SELECT AN ITEM FROM THE LIST",
+    "select a b from c d",
+];
+pub const SQL: &[&str] = &[
+    "select id from one_word",
+    "SELECT * FROM star_t",
+    "select a, b from comma_t",
+    "select u.id from qualified_t u",
+    "select name as n from alias_t",
+    "select distinct name from distinct_t",
+    "select count(*) from count_t",
+    "delete from plain_delete where id = 1",
+    "DELETE md FROM multi_delete md JOIN joined_t j ON j.id = md.id",
+    "select 1 from numbered_t",
+];
+"#;
+    assert_eq!(
+        statics(&doc_of("prose-verbs", lib)),
+        set(&[
+            "one_word",
+            "star_t",
+            "comma_t",
+            "qualified_t",
+            "alias_t",
+            "distinct_t",
+            "count_t",
+            "plain_delete",
+            "multi_delete",
+            "joined_t",
+            "numbered_t",
+        ])
+    );
+}
+
+/// 문자열 매크로를 접은 결과도 바깥 `+`와 맞닿는다 — `concat!("… FROM logs_", "day").to_owned() + t`의
+/// `logs_day`와 `format!("… FROM prefix_") + t`의 `prefix_`는 완성된 이름이 아니라 동적 사실이다. 같은
+/// 문장에서 이미 끝난 이름(`stable`)과 바깥 결합이 없는 매크로는 그대로 정적이다.
+#[test]
+fn folded_macros_keep_the_outer_concatenation_boundary() {
+    let lib = r#"
+pub fn concat_then_suffix(t: &str) -> String {
+    concat!("SELECT * FROM stable_a JOIN logs_", "day").to_owned() + t
+}
+pub fn format_then_suffix(t: &str) -> String {
+    format!("SELECT * FROM stable_b JOIN prefix_") + t
+}
+pub fn prefix_then_concat(p: &str) -> String {
+    p.to_owned() + concat!("_tail WHERE x IN (SELECT id FROM", " stable_c)")
+}
+pub fn whole() -> String {
+    let a = concat!("SELECT * FROM whole_", "concat").to_owned();
+    let b = format!("SELECT * FROM whole_format");
+    a + ";" + &b
+}
+"#;
+    let doc = doc_of("macro-edges", lib);
+    assert_eq!(
+        statics(&doc),
+        set(&[
+            "stable_a",
+            "stable_b",
+            "stable_c",
+            "whole_concat",
+            "whole_format"
+        ]),
+        "{doc:#}"
+    );
+    assert_eq!(dynamics(&doc), 2, "{doc:#}");
+}
+
+/// SQL API 이름은 가장 가까운 유효 바인딩으로 푼다. 매개변수·클로저 인자·패턴 바인딩은 바깥 `use`를
+/// 가리고, `let`은 초기식을 지난 뒤부터 가린다 — 앞의 호출과 초기식 안의 호출은 여전히 SQL API다.
+/// 블록 안의 `use`는 바깥 매개변수를 가리고, 중첩 fn은 바깥 함수의 지역 값을 보지 못한다.
+#[test]
+fn sql_api_names_follow_lexical_and_temporal_scoping() {
+    let lib = r#"
+use sqlx::query;
+
+pub fn parameter(query: fn(&str)) { query("from ghost_param"); }
+pub fn closure_arg() { let f = |query: fn(&str)| query("from ghost_closure"); let _ = f; }
+pub fn arm(x: Option<fn(&str)>) { match x { Some(query) => query("from ghost_arm"), None => {} } }
+pub fn if_let(x: Option<fn(&str)>) {
+    if let Some(query) = x { query("from ghost_if_let"); } else { query("from real_else"); }
+}
+pub fn for_loop(fs: Vec<fn(&str)>) { for query in fs { query("from ghost_for"); } }
+pub fn shadow_after(shadow: fn(&str)) {
+    query("from real_before");
+    let query = shadow;
+    query("from ghost_after");
+}
+pub fn initializer() {
+    let query = query("from real_init");
+    let _ = query;
+}
+pub fn block_use_then_let(shadow: fn(&str)) {
+    use sqlx::query_as;
+    query_as("from real_block_use");
+    let query_as = shadow;
+    query_as("from ghost_block_let");
+}
+pub fn inner_block(shadow: fn(&str)) {
+    { let query = shadow; query("from ghost_inner"); }
+    query("from real_outer");
+}
+pub fn block_use_over_parameter(query: fn(&str)) {
+    use sqlx::query;
+    query("from real_use_over_param");
+}
+pub fn nested_item(shadow: fn(&str)) {
+    let query = shadow;
+    fn inner() { query("from real_nested_fn"); }
+    inner();
+    let _ = query;
+}
+"#;
+    assert_eq!(
+        statics(&doc_of("lexical-shadow", lib)),
+        set(&[
+            "real_else",
+            "real_before",
+            "real_init",
+            "real_block_use",
+            "real_outer",
+            "real_use_over_param",
+            "real_nested_fn",
+        ])
+    );
+}
