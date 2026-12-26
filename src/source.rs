@@ -919,6 +919,12 @@ fn harvest(
     }
     push_skipped_mods(&tree.skipped_mods, &mut limitations);
     push_unloaded_mods(&tree, &mut limitations);
+    if tree.mixed_duplicate_mods > 0 {
+        limitations.push(format!(
+            "{} mod declarations repeat a module name in the other form (inline next to a file module); only the first declaration of each was analyzed",
+            tree.mixed_duplicate_mods
+        ));
+    }
     if !oversized.is_empty() {
         limitations.push(format!(
             "{} module files larger than {} MiB were not read; the items and submodules they \
@@ -1708,8 +1714,16 @@ fn grow_tree(found: &mut InputTree, root_path: &str, root_file: &Path) -> Result
             &mut found.tree,
             &mut found.conditional_mods,
         ) {
-            let file = found.tree.modules[&sub].file.clone();
-            if found.tree.modules[&sub].file_module {
+            // `#[cfg]`로 갈린 같은 이름의 파일 모듈은 선언마다 파일이 있다 — 모두 읽는다.
+            let module = &found.tree.modules[&sub];
+            let files: Vec<PathBuf> = if module.file_module {
+                std::iter::once(module.file.clone())
+                    .chain(module.extra_files.iter().cloned())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            for file in files {
                 if let Err(e) = parse_into(found, &file) {
                     found.tolerate(&file, e)?;
                 }
@@ -1799,18 +1813,37 @@ fn module_items(
     arena: &Arena,
     path: &str,
 ) -> Option<Vec<(PathBuf, &'static [syn::Item])>> {
+    let groups = module_groups(tree, arena, path)?;
+    Some(groups.into_iter().map(|g| (g.file, g.items)).collect())
+}
+
+/// 모듈의 아이템 묶음 하나 — 선언 파일과 그 아이템, 그리고 `#[cfg]`로 갈린 같은 이름의 선언이면 그 선언의 조건.
+struct ItemGroup {
+    file: PathBuf,
+    items: &'static [syn::Item],
+    /// 이 묶음을 감싼 `mod` 선언이 같은 이름의 다른 선언과 갈려 있을 때 그 선언(과 그런 조상)의 `#[cfg]` —
+    /// 아이템이 그 조건을 물려받는다. 선언이 하나뿐이면 None이다(조건은 모듈 정점에 있다).
+    cfg: Option<String>,
+}
+
+/// [`module_items`]에 묶음마다의 선언 조건을 더한 것. 같은 부모가 같은 이름의 모듈을 두 번 선언하면
+/// (`#[cfg(not(test))] mod backend { .. }`와 `#[cfg(test)] mod backend { .. }`) 그 모듈은 모든 선언의 합집합이다 —
+/// 예전에는 마지막 선언의 본문만 남아 다른 빌드의 하위 트리가 통째로 사라졌다.
+fn module_groups(tree: &ModTree, arena: &Arena, path: &str) -> Option<Vec<ItemGroup>> {
     let module = tree.modules.get(path)?;
     if module.file_module {
-        let mut out: Vec<(PathBuf, &'static [syn::Item])> = Vec::new();
-        if let Some(items) = arena.get(&module.file).copied() {
-            out.push((module.file.clone(), items));
-        }
-        for f in &module.extra_files {
-            if let Some(items) = arena.get(f).copied() {
-                out.push((f.clone(), items));
-            }
-        }
-        return Some(out);
+        let files = std::iter::once(&module.file).chain(&module.extra_files);
+        return Some(
+            files
+                .filter_map(|f| {
+                    Some(ItemGroup {
+                        file: f.clone(),
+                        items: arena.get(f).copied()?,
+                        cfg: module.file_cfgs.get(f).cloned().flatten(),
+                    })
+                })
+                .collect(),
+        );
     }
     // 인라인 모듈: 같은 파일을 쓰는 파일-모듈 조상까지 올라간다.
     let mut top = path.to_string();
@@ -1821,24 +1854,56 @@ fn module_items(
         }
         top = modtree::parent_of(&top)?;
     }
-    // 병합 루트의 대표 파일과 이 인라인 모듈이 선언된 실제 파일은 다를 수 있다.
-    let mut items: &'static [syn::Item] = arena.get(&module.file).copied()?;
-    // 파일 루트에서 목표까지 인라인 mod 본문을 따라 내려간다.
+    // 병합 루트의 대표 파일과 이 인라인 모듈이 선언된 실제 파일은 다를 수 있다. 갈린 파일 모듈 아래면 그
+    // 선언마다의 파일에서 찾는다.
+    let top_module = tree.modules.get(&top)?;
+    let mut current: Vec<ItemGroup> = if top_module.file_cfgs.is_empty() {
+        vec![ItemGroup {
+            file: module.file.clone(),
+            items: arena.get(&module.file).copied()?,
+            cfg: None,
+        }]
+    } else {
+        module_groups(tree, arena, &top)?
+    };
+    // 파일 루트에서 목표까지 인라인 mod 본문을 따라 내려간다 — 같은 이름의 선언이 여럿이면 모두 따른다.
     let rel = path.strip_prefix(&format!("{top}::"))?;
     for seg in rel.split("::") {
-        let mut next: Option<&'static [syn::Item]> = None;
-        for it in items {
-            if let syn::Item::Mod(m) = it {
+        let mut next: Vec<(ItemGroup, Option<String>)> = Vec::new();
+        for group in &current {
+            for it in group.items {
+                let syn::Item::Mod(m) = it else { continue };
+                let Some((_, content)) = &m.content else {
+                    continue;
+                };
                 if m.ident == seg {
-                    if let Some((_, content)) = &m.content {
-                        next = Some(content);
-                    }
+                    let inner = ItemGroup {
+                        file: group.file.clone(),
+                        items: content,
+                        cfg: group.cfg.clone(),
+                    };
+                    next.push((inner, modtree::cfg_of(&m.attrs)));
                 }
             }
         }
-        items = next?;
+        let split = next.len() > 1;
+        current = next
+            .into_iter()
+            .map(|(mut group, own)| {
+                if let Some(own) = own.filter(|_| split) {
+                    group.cfg = Some(match group.cfg {
+                        Some(outer) => format!("all({outer} , {own})"),
+                        None => own,
+                    });
+                }
+                group
+            })
+            .collect();
+        if current.is_empty() {
+            return None;
+        }
     }
-    Some(vec![(module.file.clone(), items)])
+    Some(current)
 }
 
 /// 파일 그룹을 아이템 목록으로 펼친다 — 스코프 채우기·mod 수집처럼
@@ -1867,13 +1932,37 @@ fn harvest_module<'a>(
     dep_vertices: &BTreeSet<String>,
     identities: &mut harvest::identity::Registry,
 ) -> ModuleHarvest<'a> {
-    let groups = module_items(tree, arena, mp).expect("module items must exist");
+    let groups = module_groups(tree, arena, mp).expect("module items must exist");
     let file = tree.modules[mp].file.clone();
     let krate = modtree::crate_of(mp);
     let markers_of = |f: &Path| markers.get(f).copied().unwrap_or_default();
     // 파라미터 이름이 fn harvest와 충돌하면 ident 경로가 함수 정점으로
     // 해석돼 거짓 간선·사이클이 생긴다 — 지역명은 `out`으로 둔다.
-    let decls = harvest::decls_with_markers(mp, &krate, &groups, &markers_of, out, identities);
+    let decls = if groups.iter().all(|g| g.cfg.is_none()) {
+        let plain: Vec<(PathBuf, &[syn::Item])> =
+            groups.iter().map(|g| (g.file.clone(), g.items)).collect();
+        harvest::decls_with_markers(mp, &krate, &plain, None, &markers_of, out, identities)
+    } else {
+        // `#[cfg]`로 갈린 같은 이름의 선언 — 묶음마다 수확해 그 선언의 조건을 아이템에 물린다.
+        let mut merged: Option<harvest::ModuleDecls<'a>> = None;
+        for g in &groups {
+            let one = [(g.file.clone(), g.items)];
+            let part = harvest::decls_with_markers(
+                mp,
+                &krate,
+                &one,
+                g.cfg.as_deref(),
+                &markers_of,
+                out,
+                identities,
+            );
+            match &mut merged {
+                Some(all) => all.absorb(part),
+                None => merged = Some(part),
+            }
+        }
+        merged.expect("a module has at least one item group")
+    };
 
     // 모듈 정점 — 타깃 루트는 크레이트 정점을 겸한다(rustc 의미론).
     // 위치는 파일 시작, exported는 `pub mod` 여부를 따른다.

@@ -556,3 +556,126 @@ fn main() {
         doc.limitations
     );
 }
+
+/// `#[cfg]`로 갈린 같은 이름의 모듈은 모든 선언의 합집합이다 — 마지막 선언만 남기면 다른 빌드의 하위 트리가
+/// 통째로 사라졌다. 선언 순서를 바꾸거나 두 `#[path]` 파일로 나눠도 일반 빌드의 결과가 같다.
+#[test]
+fn cfg_split_duplicate_modules_keep_every_declaration() {
+    let prod = "#[cfg(not(test))]\nmod backend { pub fn run() { super::live(); } }\n";
+    let test = "#[cfg(test)]\nmod backend { pub fn run() {} }\n";
+    let rest = "fn live() {}\nfn main() { backend::run() }\n";
+    for (tag, first, second) in [("dupmod", prod, test), ("dupmodrev", test, prod)] {
+        let doc = harvest(tag, &format!("{first}{second}{rest}"));
+        assert_eq!(dead_ids_without_tests(&doc), Vec::<String>::new(), "{tag}");
+        assert_eq!(dead_ids(&doc), Vec::<String>::new(), "{tag}");
+        let runs: Vec<_> = doc
+            .vertices
+            .iter()
+            // 같은 경로의 선언 둘은 소스 인스턴스 ID로 갈린다(`backend::@..::run`).
+            .filter(|v| v.id.starts_with(&format!("{tag}::backend::")) && v.id.ends_with("::run"))
+            .map(|v| v.cfg.clone())
+            .collect();
+        assert_eq!(runs.len(), 2, "{tag}: {runs:?}");
+        assert!(runs.contains(&Some("not (test)".to_string())), "{runs:?}");
+        assert!(runs.contains(&Some("test".to_string())), "{runs:?}");
+    }
+
+    let manifest = "[package]\nname='duppath'\nversion='0.1.0'\nedition='2021'\n[workspace]\n";
+    let doc = harvest_files(
+        "duppath",
+        &[
+            ("Cargo.toml", manifest),
+            (
+                "src/main.rs",
+                "#[cfg(not(test))]\n#[path = \"prod.rs\"]\nmod backend;\n#[cfg(test)]\n#[path = \"fake.rs\"]\nmod backend;\nfn live() {}\nfn main() { backend::run() }\n",
+            ),
+            ("src/prod.rs", "pub fn run() { super::live(); }\n"),
+            ("src/fake.rs", "pub fn run() {}\n"),
+        ],
+    );
+    assert_eq!(dead_ids_without_tests(&doc), Vec::<String>::new());
+    assert!(
+        !doc.limitations.iter().any(|l| l.contains("orphan")),
+        "{:?}",
+        doc.limitations
+    );
+}
+
+/// 재노출을 제공한 직접 의존은 쓰인 것이다 — 대상이 정의 위치(`corelib::ping`)로 정규화돼도 경로가 들어선
+/// 크레이트 `facade`의 사용 증거가 남는다. 경로로 쓰든 `use`로 들이든 타입 자리에 쓰든 같다.
+#[test]
+fn reexporting_dependency_counts_as_used() {
+    let package = |name: &str, deps: &str| {
+        format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n[dependencies]\n{deps}")
+    };
+    for (tag, main) in [
+        ("facadepath", "fn main() { facade::ping() }\n"),
+        ("facadeuse", "use facade::ping;\nfn main() { ping() }\n"),
+        (
+            "facadetype",
+            "struct Holder { _c: facade::Config }\nfn main() { let _ = Holder { _c: facade::Config }; }\n",
+        ),
+    ] {
+        let root = std::env::temp_dir().join(format!(
+            "rustograph-graph-soundness-{tag}-{}",
+            std::process::id()
+        ));
+        if root.exists() {
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+        let files = [
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers=['app','facade','corelib']\nresolver='2'\n".to_string(),
+            ),
+            (
+                "app/Cargo.toml",
+                package("app", "facade={path='../facade'}\n"),
+            ),
+            ("app/src/main.rs", main.to_string()),
+            (
+                "facade/Cargo.toml",
+                package("facade", "corelib={path='../corelib'}\n"),
+            ),
+            (
+                "facade/src/lib.rs",
+                "pub use corelib::ping;\npub use corelib::Config;\n".to_string(),
+            ),
+            ("corelib/Cargo.toml", package("corelib", "")),
+            (
+                "corelib/src/lib.rs",
+                "pub fn ping() {}\npub struct Config;\n".to_string(),
+            ),
+        ];
+        for (path, text) in &files {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let loaded = source::load(
+            &root,
+            &source::Options {
+                symbol_level: true,
+                ..Default::default()
+            },
+        );
+        let report = rustograph::deps::report(&root);
+        std::fs::remove_dir_all(&root).unwrap();
+        let (doc, report) = (loaded.unwrap(), report.unwrap());
+        assert!(
+            report.unused.is_empty(),
+            "{tag}: {:?}",
+            report
+                .unused
+                .iter()
+                .map(|u| format!("{} -> {}", u.package, u.dep))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            doc.edges
+                .iter()
+                .any(|e| e.to == "facade" && !e.tentative && e.kind != EdgeKind::Depends),
+            "{tag}"
+        );
+    }
+}

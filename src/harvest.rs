@@ -73,6 +73,21 @@ pub struct ModuleDecls<'a> {
     pub assoc_bodies: Vec<BodyItem<'a>>,
 }
 
+impl<'a> ModuleDecls<'a> {
+    /// 같은 모듈의 다른 선언 묶음 `other`를 이어 붙인다.
+    pub(crate) fn absorb(&mut self, mut other: ModuleDecls<'a>) {
+        self.vertices.append(&mut other.vertices);
+        self.impls.append(&mut other.impls);
+        self.bodies.append(&mut other.bodies);
+        self.assoc_bodies.append(&mut other.assoc_bodies);
+        self.attr_refs.append(&mut other.attr_refs);
+        self.entry_roots.append(&mut other.entry_roots);
+        self.test_roots.append(&mut other.test_roots);
+        self.owner_spans.append(&mut other.owner_spans);
+        self.decl_refs.append(&mut other.decl_refs);
+    }
+}
+
 /// 본문 밖 선언이 담은 경로 참조 하나.
 ///
 /// struct·enum·union 필드의 타입은 그 타입이 쓰는 타입이다 — 모으지 않으면 DTO 필드로만 쓰는
@@ -236,6 +251,7 @@ pub fn decls<'a>(
         module_path,
         krate,
         groups,
+        None,
         &file_has_generated_marker,
         harvest,
         &mut identity::Registry::default(),
@@ -246,10 +262,14 @@ pub fn decls<'a>(
 /// 같은 규칙)를 호출자가 준다. 수확은 파싱할 때 읽은 원문으로 파일마다 한 번 판정해 둔다:
 /// 그룹(모듈)마다 파일을 다시 통째로 읽으면 인라인 모듈이 수천 개인 생성 파일(prost 출력)에서
 /// (모듈 수 × 파일 크기)를 읽는다.
+///
+/// `gate`는 이 묶음을 감싼 `mod` 선언이 `#[cfg]`로 갈린 같은 이름의 선언 가운데 하나일 때 그 선언의 조건이다 —
+/// 아이템과 그 본문·속성·필드 참조가 모두 그 조건을 물려받는다(선언 자리 등록도 그 조건으로 한다).
 pub(crate) fn decls_with_markers<'a>(
     module_path: &str,
     krate: &str,
     groups: &[(PathBuf, &'a [syn::Item])],
+    gate: Option<&str>,
     is_generated_file: &dyn Fn(&Path) -> bool,
     harvest: &mut Harvest,
     identities: &mut identity::Registry,
@@ -269,10 +289,15 @@ pub(crate) fn decls_with_markers<'a>(
         let generated = is_generated_file(file);
         for item in items.iter() {
             let first_vertex = out.vertices.len();
-            let cfg = cfg_of(attrs_of(item));
-            if cfg.is_some() {
+            let own_cfg = cfg_of(attrs_of(item));
+            if own_cfg.is_some() {
                 harvest.cfg_items += 1;
             }
+            let cfg = match (gate, own_cfg) {
+                (Some(gate), Some(own)) => Some(format!("all({gate} , {own})")),
+                (Some(gate), None) => Some(gate.to_string()),
+                (None, own) => own,
+            };
             let pos = position_of(file, item);
             let v = |id: String, kind: Kind, exported: bool, unsafe_: bool| Vertex {
                 id,
@@ -1163,7 +1188,16 @@ pub fn decl_edges(refs: &[DeclRef], tree: &ModTree, dep_crates: &DepCrates) -> V
         // 이름공간은 경로의 자리가 정한다([`DeclSlot`]). `#[cfg]`로 갈린 대안 임포트를 지나면 대안마다 간선이고,
         // 간선은 거쳐 온 임포트의 조건을 함께 싣는다.
         let (resolve, module) = decl_resolver(tree, r);
-        for to in resolve_decl_path(tree, resolve, &module, &r.path, dep_crates, r.slot) {
+        let mut found = resolve_decl_path(tree, resolve, &module, &r.path, dep_crates, r.slot);
+        // 재노출을 거친 필드 타입(`facade::Config`)은 그 크레이트를 쓴 것이다([`ModTree::entry_crate`]).
+        let targets = found.iter().map(|to| to.target.as_str());
+        if let Some(head) = tree.entry_crate(&module, &r.path, dep_crates, targets) {
+            found.push(Resolved {
+                target: head,
+                cfg: None,
+            });
+        }
+        for to in found {
             let cfg = with_import_cfg(&r.cfg, &to.cfg);
             if to.target == r.owner
                 || !seen.insert((
@@ -1729,7 +1763,15 @@ pub fn signature_edges(b: &BodyItem, tree: &ModTree, dep_crates: &DepCrates) -> 
                 .and_then(|ty| substitute_self(&p, ty))
                 .unwrap_or(p);
             // `#[cfg]`로 갈린 대안 임포트를 지나면 대안마다 간선이고, 간선은 거쳐 온 임포트의 조건을 함께 싣는다.
-            for to in resolve_decl_path(tree, resolve, &b.module, &p, dep_crates, slot) {
+            let found = resolve_decl_path(tree, resolve, &b.module, &p, dep_crates, slot);
+            // 재노출을 거친 타입(`facade::Config`)은 그 크레이트를 쓴 것이다([`ModTree::entry_crate`]).
+            let targets = found.iter().map(|to| to.target.as_str());
+            if let Some(head) = tree.entry_crate(&b.module, &p, dep_crates, targets) {
+                let mut e = Edge::new(b.id.clone(), head, EdgeKind::References);
+                e.cfg = b.cfg.clone();
+                edges.push(e);
+            }
+            for to in found {
                 if to.target != b.id {
                     let mut e = Edge::new(b.id.clone(), to.target, EdgeKind::Signature);
                     e.cfg = with_import_cfg(&b.cfg, &to.cfg);
@@ -2079,13 +2121,25 @@ impl BodyVisitor<'_> {
         // 추정 간선만 낸다)에만 남긴다. 2018 판 이후 `use`가 아닌 경로의 묶이지 않은 첫
         // 이름은 외부 크레이트나 prelude다 — 하위 모듈의 `drop(x)`가 루트의 `fn drop`으로
         // 확정 간선을 달면 안 된다.
-        if ns.is_none() || legacy_root_paths(self.tree, self.module) {
+        let found = if ns.is_none() || legacy_root_paths(self.tree, self.module) {
             self.tree
                 .resolve_all(self.module, segs, self.dep_crates, ns)
         } else {
             self.tree
                 .resolve_all_scoped(self.module, segs, self.dep_crates, ns)
+        };
+        // 자리를 아는 경로가 다른 크레이트의 재노출을 거쳤으면 그 크레이트를 쓴 것이다 — 대상은 정의
+        // 위치로 정규화되니 따로 남긴다([`ModTree::entry_crate`]).
+        if ns.is_some() {
+            let targets = found.iter().map(|to| to.target.as_str());
+            let entry = self
+                .tree
+                .entry_crate(self.module, segs, self.dep_crates, targets);
+            if let Some(head) = entry {
+                self.push(head, &None, EdgeKind::References);
+            }
         }
+        found
     }
 
     /// 한 세그먼트 이름이 블록 안의 아이템인가(정점이 없어 간선도 없다).

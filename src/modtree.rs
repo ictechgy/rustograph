@@ -357,6 +357,10 @@ pub struct Module {
     /// bin이 있으면 두 크레이트 인스턴스가 한 모듈 경로를 공유한다
     /// (bin의 `use pkg::x`는 lib 네임스페이스를 가리키므로 합집합이 맞다).
     pub extra_files: Vec<PathBuf>,
+    /// 같은 부모가 이 이름의 파일 모듈을 두 번 선언했을 때(`#[cfg(unix)] #[path = "unix.rs"] mod sys;`와 windows
+    /// 쪽) 선언마다의 파일 → 그 선언의 `#[cfg]`. 그 모듈은 모든 선언의 합집합이고 아이템은 자기 선언의 조건을
+    /// 물려받는다. 선언이 하나면 비어 있다.
+    pub file_cfgs: BTreeMap<PathBuf, Option<String>>,
     /// 파일 루트 모듈인가 — false면 부모 AST 안의 인라인 `mod x {}`다.
     pub file_module: bool,
     /// `pub mod`로 선언됐는가 — 크레이트 루트는 항상 true다.
@@ -415,6 +419,7 @@ impl Module {
             dir: module_dir(&file),
             file,
             extra_files: Vec::new(),
+            file_cfgs: BTreeMap::new(),
             file_module,
             public,
             cfg: None,
@@ -446,6 +451,9 @@ pub struct ModTree {
     /// 그 이름은 부모의 아이템 표(타입 이름공간)에 있지만 정점이 없다 — 경로 해석이 그 이름에 닿아도 간선의 대상으로
     /// 쓰면 유령 정점이다.
     pub unloaded_mods: BTreeSet<String>,
+    /// 같은 이름의 `mod`를 한쪽은 인라인으로, 다른 쪽은 파일로 선언한 자리 수 — 두 형태를 한 모듈로 합치지
+    /// 못해 먼저 선언한 쪽만 싣는다. limitation으로 올린다.
+    pub mixed_duplicate_mods: usize,
     /// 2015 판 타깃의 루트 모듈(크레이트) 경로 — 호출자가 채운다. 이 해석기는 2018 판 이후의 경로 규칙이라, 2015 판의
     /// 크레이트 기준 `use` 경로(`use foo::bar`가 `crate::foo::bar`)를 모른다. 그런 크레이트의 모듈에서는
     /// [`fill_imports_settled`]가 앞 바퀴의 대상을 거둬 지우지 않는다(거둔 쪽이 2015 판의 제 대상일 수 있다).
@@ -603,6 +611,44 @@ impl ModTree {
             ns.map_or(Want::Any, Want::Prefer),
             false,
         )
+    }
+
+    /// 경로 `segs`가 들어서는 다른 워크스페이스 크레이트 — 해석한 대상 `targets` 가운데 그 크레이트 밖의 정점이
+    /// 있을 때만이다. `facade::ping()`의 대상은 정의 위치(`corelib::ping`)로 정규화되므로, 대상만 보면 재노출을
+    /// 제공한 직접 의존 `facade`를 쓴 증거가 사라진다(deps가 그 의존을 unused로 냈고, 안내대로 지우면 빌드가
+    /// 깨졌다). 호출자가 그 크레이트 루트로 가는 참조 간선을 따로 둔다.
+    pub(crate) fn entry_crate<'t>(
+        &self,
+        from: &str,
+        segs: &[String],
+        dep_crates: &DepCrates,
+        targets: impl IntoIterator<Item = &'t str>,
+    ) -> Option<String> {
+        let (first, rest) = segs.split_first()?;
+        if rest.is_empty() || matches!(first.as_str(), "crate" | "self" | "super" | "Self") {
+            return None;
+        }
+        let own = crate_of(from);
+        // 대상이 모두 이 크레이트 안이면 다른 크레이트를 거치지 않았다 — 대부분의 경로는 여기서 끝난다.
+        let foreign: Vec<String> = targets
+            .into_iter()
+            .map(crate_of)
+            .filter(|krate| *krate != own)
+            .collect();
+        if foreign.is_empty() {
+            return None;
+        }
+        let head = self
+            .resolve_all_scoped(
+                from,
+                std::slice::from_ref(first),
+                dep_crates,
+                Some(Ns::Type),
+            )
+            .into_iter()
+            .map(|head| head.target)
+            .find(|head| !head.contains("::") && *head != own && self.modules.contains_key(head))?;
+        foreign.iter().any(|krate| *krate != head).then_some(head)
     }
 
     /// 2018 판 이후의 앞 `::` 경로(`::dep::Tr`)를 해석한다 — 첫 세그먼트는 외부 크레이트 이름뿐이라, 모듈 `from`의 이름
@@ -1185,10 +1231,14 @@ pub(crate) fn collect_target_submodules(
     // 자식 경로의 세그먼트 수 — 상한을 넘는 선언은 싣지 않고 센다.
     let child_depth = parent_path.split("::").count() + 1;
     let mut queued = Vec::new();
+    // 이 부모가 이번에 선언한 이름 — 다시 나오면 `#[cfg]`로 갈린 같은 이름의 모듈이다. 예전에는 뒤의 선언이
+    // 앞의 것을 덮어써 다른 빌드의 하위 트리가 통째로 사라졌다.
+    let mut declared: BTreeSet<String> = BTreeSet::new();
     for item in items {
         let syn::Item::Mod(m) = item else { continue };
         let name = m.ident.to_string();
         let path = format!("{parent_path}::{name}");
+        let again = !declared.insert(name.clone()) && tree.modules.contains_key(&path);
         if child_depth > MAX_MODULE_DEPTH {
             tree.skipped_mods.insert(path, SkippedMod::TooDeep);
             continue;
@@ -1229,7 +1279,10 @@ pub(crate) fn collect_target_submodules(
             match mod_file(base, &name, path_attr.as_deref()) {
                 Some(f) => {
                     if let Some(reason) = file_module_skip(tree, parent_path, &f, target_root) {
-                        tree.skipped_mods.insert(path, reason);
+                        // 앞의 선언이 이미 정점을 만들었으면 그 경로는 건너뛴 모듈이 아니다.
+                        if !again {
+                            tree.skipped_mods.insert(path, reason);
+                        }
                         continue;
                     }
                     // `#[path]`로 로드된 파일은 자기 디렉터리를 소유한다
@@ -1255,6 +1308,15 @@ pub(crate) fn collect_target_submodules(
         };
         // 다른 타깃이 파일을 못 찾아 적어 둔 경로라도 이 타깃이 실으면 정점이 있다.
         tree.unloaded_mods.remove(&path);
+        if again {
+            merge_duplicate_mod(tree, &path, file, is_file_module, cfg, m);
+            queued.push(path);
+            continue;
+        }
+        if declared.contains(&name) {
+            // 앞의 같은 이름 선언은 건너뛰었고 이 선언이 실린다.
+            tree.skipped_mods.remove(&path);
+        }
         // 병합 루트(lib+같은 이름 bin)를 두 번째 타깃이 다시 훑을 때 같은
         // mod 선언을 재계수하지 않는다 — 처음 보는 경로일 때만 센다.
         // 건너뛴 선언(skipped_mods)과 파일이 없어 싣지 않은 선언은 실리지 않았으니 세지 않는다 — 예전에는
@@ -1275,6 +1337,44 @@ pub(crate) fn collect_target_submodules(
         queued.push(path);
     }
     queued
+}
+
+/// 같은 부모가 다시 선언한 모듈 `path`를 앞의 선언에 합친다 — 모듈은 모든 선언의 합집합이다. 파일 모듈끼리면
+/// 파일을 더하고 선언마다의 조건을 적어 두며([`Module::file_cfgs`]), 인라인끼리면 본문은 호출자가 AST에서 모두
+/// 찾는다. 조건이 다르면 모듈 정점의 조건은 비운다 — 한쪽 조건만 남기면 다른 쪽 아이템의 간선이 모순으로 지워진다.
+fn merge_duplicate_mod(
+    tree: &mut ModTree,
+    path: &str,
+    file: PathBuf,
+    is_file_module: bool,
+    cfg: Option<String>,
+    decl: &syn::ItemMod,
+) {
+    let mut mixed = false;
+    if let Some(existing) = tree.modules.get_mut(path) {
+        match (existing.file_module, is_file_module) {
+            (true, true) => {
+                if existing.file != file && !existing.extra_files.contains(&file) {
+                    if existing.file_cfgs.is_empty() {
+                        existing
+                            .file_cfgs
+                            .insert(existing.file.clone(), existing.cfg.clone());
+                    }
+                    existing.file_cfgs.insert(file.clone(), cfg.clone());
+                    existing.extra_files.push(file);
+                }
+            }
+            (false, false) => {}
+            _ => mixed = true,
+        }
+        if !mixed {
+            if existing.cfg != cfg {
+                existing.cfg = None;
+            }
+            existing.public |= matches!(decl.vis, syn::Visibility::Public(_));
+        }
+    }
+    tree.mixed_duplicate_mods += usize::from(mixed);
 }
 
 /// 파일 모듈 대상 `file`을 정점으로 싣지 못하는 사유다 — 실을 수 있으면 None.
@@ -1615,6 +1715,19 @@ fn fill_imports_from(
             .map(|s| s[3..].to_string())
             .unwrap_or_else(|| segs.last().unwrap().clone());
         let targets = resolver.resolve_use(path, &clean, dep_crates);
+        // `use facade::ping;`의 대상은 정의 위치(`corelib::ping`)다 — 재노출을 제공한 크레이트 `facade`를 쓴
+        // 증거를 글롭 대상처럼 의존 증거로만 따로 둔다(이름은 묶지 않는다).
+        let named = targets
+            .bound()
+            .flatten()
+            .filter_map(|found| found.target.as_deref());
+        if let Some(head) = resolver.entry_crate(path, &clean, dep_crates, named) {
+            let seen = match glob_targets.remove(&head) {
+                Some(seen) => weaker_cfg(&seen, cfg),
+                None => cfg.clone(),
+            };
+            glob_targets.insert(head, seen);
+        }
         // 어디에도 묶이지 않는 `use`(std 경로 등)는 이름공간을 정하지 못한, 해석되지 않는 이름이다.
         let targets = if targets.is_empty() {
             PerNs::undetermined_only(vec![UseTarget {
