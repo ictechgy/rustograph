@@ -115,9 +115,9 @@ rustograph impact --format language-traversal --roots-from schema-facts.json  # 
 부르는 두 심볼은 순환으로 나옵니다. 재귀 함수도 호출자에게서 닿으므로
 도달성에는 영향이 없습니다.
 
-`rustograph mcp`는 개행 구분 JSON-RPC 2.0을 stdio로 말하고 도구 9종
+`rustograph mcp`는 개행 구분 JSON-RPC 2.0을 stdio로 말하고 도구 10종
 (`rustograph_summary`/`_query`/`_impact`/`_paths`/`_search`/`_cycles`/
-`_dead`/`_rules`/`_deps`)을 서빙합니다. 문서는 기동 시 한 번 수확해
+`_dead`/`_rules`/`_deps`/`_change_impact`)을 서빙합니다. 문서는 기동 시 한 번 수확해
 (또는 `--graph`로 읽어) 같은 스냅샷 위에서 답합니다. 단 `rustograph_deps`는
 미사용 의존 증거에 워크스페이스 전체 그래프가 필요해서 첫 호출 때 `--dir`
 워크스페이스를 따로 수확합니다. `--graph`를 쓰면 그 워크스페이스가 스냅샷을
@@ -130,9 +130,16 @@ rustograph impact --format language-traversal --roots-from schema-facts.json  # 
 줄 끝 제외)까지입니다. 더 긴 줄은 버퍼에 쌓지 않고 `id`가 `null`인 JSON-RPC `-32600`
 오류로 답한 뒤 그 줄을 버리고 다음 요청을 계속 읽습니다.
 
-`--semantic` 문서는 `.rustograph/semantic-cache.json`에 캐시됩니다 —
-워크스페이스 소스와 매니페스트 지문이 키라, 오래되거나 깨진 캐시는
-조용히 새 수확으로 돌아갑니다. `--no-cache`로 끌 수 있습니다.
+`--semantic` 문서는 `.rustograph/semantic-cache.json`에 캐시됩니다. 키는 내용
+지문(크기·mtime이 아님)입니다 — 워크스페이스 소스와 매니페스트, 워크스페이스 루트 밖
+로컬 `path` 의존, 워크스페이스·상위 디렉터리·`CARGO_HOME`의 `.cargo/config[.toml]`,
+`rust-toolchain(.toml)`, 빌드 환경(`RUSTFLAGS`·`CARGO_BUILD_RUSTFLAGS`·
+`CARGO_BUILD_TARGET`·`CARGO_TARGET_*_RUSTFLAGS`·`RUSTC`·래퍼·`RUSTUP_TOOLCHAIN`),
+`--target`. 오래되거나 깨진 캐시는 조용히 새 수확으로 돌아갑니다. `--target`은 의미
+엔진이 해석하는 타깃도 정합니다 — `#[cfg(unix)]` 임포트를 Windows 호스트 기준으로
+해석하지 않습니다. 캐시는 심볼릭 링크를 따라 읽거나 쓰지 않고, 같은 디렉터리의 임시
+파일을 거쳐 쓰며, 새 `.rustograph/`에는 `.gitignore`를 둬 작업 트리를 dirty로 만들지
+않습니다. `--no-cache`로 끌 수 있습니다.
 
 종료 코드: `0` 정상 · `1` strict 위반/발견 · `2` 사용법/분석 오류.
 순회 명령(`reach`, `impact --format language-traversal`)은 isthmus 계열
@@ -150,6 +157,10 @@ rustograph impact --format language-traversal --roots-from schema-facts.json  # 
 `query`·`impact`의 `--depth`는 64(`0`은 깊이 제한 없음), `paths`의 `--max`는 1,024·
 `--budget`은 1,000,000까지입니다. 넘는 값은 조용히 깎지 않고 사용법 오류(`2`)입니다.
 MCP 도구 인자도 같은 상한을 넘으면 isError로 답하고, 응답은 자르지 않습니다.
+JSON 타입이 틀린 인자(`"retainPublic": "true"`, 문자열 배열이 아닌 `roots`, 객체가
+아닌 `arguments`)도 없는 값으로 읽지 않고 isError로 답합니다. `rustograph_dead`와
+`dead --format json`은 판정 자신의 limitation 뒤에 문서의 `limitations`(매크로·미해석
+경로·cfg·중복 ID)를 싣습니다 — 텍스트 출력과 같은 집합입니다.
 
 `.rustograph.yml`이 규칙을 조용히 끄는 설정이면 설정 오류입니다: 모르는 키
 (`components:` 대신 `component:` 등), `components`에 없는 컴포넌트를 가리키는
@@ -399,6 +410,24 @@ unreachable로 보고할 수 있습니다. `schema`는 그런 파일을 `unparse
 `routes`·`deps`는 보지 못합니다. 그런 파일이 워크스페이스에 있으면 `--out`은 기존
 출력을 교체하지 않습니다 — 새 경로나 표준 출력에 쓰세요. 상한은 실제 소스보다 훨씬
 큽니다(crates.io 패키지 610개의 `.rs` 18,080개 가운데 가장 큰 파일이 2.5 MiB).
+
+구문이 너무 깊게 중첩된 파일도 같게 다룹니다. 파서와 수확은 중첩 한 겹마다 재귀해서,
+괄호·단항 연산자·`a + b + …` 항·메서드 사슬·`else if`가 수만 겹인 파일 하나가 스택을
+넘겨 프로세스를 SIGABRT(종료 134)로 죽였습니다 — CLI도 MCP 서버도. 바이너리는 이제
+분석을 512 MiB 스택에서 돌리고, 중첩이 분석 상한(비용 16,384 — 괄호류 한 겹이 8, 사슬을
+잇는 연산자·키워드 하나가 1. 괄호 약 2,000겹, 연산자 사슬 약 16,000개)을 넘는 파일은
+파싱하지 않습니다. 그런 모듈 파일 수를 `limitations`가 세고, `schema`는
+`unparsed-sources`로, `routes`는 `route-coverage:`·`route-call-coverage:`로 알리며,
+`--out`은 기존 출력을 교체하지 않습니다. 로컬 crates.io 레지스트리의 `.rs` 13,872개
+가운데 상한에 닿는 파일은 없습니다. 바이너리 대신 라이브러리를 직접 부르는 프로그램은
+상한만 적용받고 깊은 스택은 받지 못합니다 — 비슷한 크기의 스택을 가진 스레드에서
+수확하세요.
+
+`--graph`로 주는 스냅샷은 512 MiB 이하의 정규 파일이어야 하고(FIFO·장치는 끝없이 읽는
+대신 거부합니다), `--wrappers`는 64 MiB까지 읽습니다. 스냅샷에 없는 정점을 가리키는
+간선·보존 루트는 버리고 그 수를 `limitations`에 싣습니다. 아이템 위치 매크로 호출
+(`impl_op!(u8);`, `thread_local! { .. }`)은 펼치지 않으므로 그 호출이 만드는 아이템과
+호출은 그래프에 없고, `limitations`가 호출 수를 셉니다.
 
 수확은 워크스페이스 멤버의 lib·bin 타깃만 돕니다 — `cdylib`·`staticlib`·`rlib` 같은 `[lib] crate-type`과
 proc-macro lib도 lib으로 셉니다. 예제·통합 테스트·벤치 타깃은 수확하지 않아 그 타깃에서만 쓰는 아이템은

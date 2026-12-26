@@ -400,9 +400,10 @@ Vertices: `crate`, `module`, `struct`, `enum`, `trait`, `union`, `typealias`,
 ## MCP server
 
 `rustograph mcp` speaks newline-delimited JSON-RPC 2.0 on stdio and serves
-nine tools — `rustograph_summary`, `rustograph_query`, `rustograph_impact`,
+ten tools — `rustograph_summary`, `rustograph_query`, `rustograph_impact`,
 `rustograph_paths`, `rustograph_search`, `rustograph_cycles`,
-`rustograph_dead`, `rustograph_rules`, `rustograph_deps`. The document is
+`rustograph_dead`, `rustograph_rules`, `rustograph_deps`,
+`rustograph_change_impact`. The document is
 harvested once at startup (or loaded via `--graph`), so every call answers
 over the same snapshot. `rustograph_deps` is the exception: it harvests the
 `--dir` workspace itself on its first call, because unused-dependency evidence
@@ -421,13 +422,28 @@ JSON-RPC `-32600` error whose `id` is `null`, discards the rest of that line,
 and keeps reading the next request. Tool arguments have the CLI limits —
 `max` up to 10,000 (`rustograph_paths`: 1,024), `depth` up to 64 and `budget`
 up to 1,000,000 — and `tools/list` publishes them as JSON Schema `maximum`. A
-larger value returns an `isError` result instead of being clipped. Responses
+larger value returns an `isError` result instead of being clipped. So does an
+argument of the wrong JSON type — `"retainPublic": "true"`, a `roots` that is
+not an array of strings, or `arguments` that is not an object — instead of
+being read as absent. `rustograph_dead` and `dead --format json` carry the
+document's `limitations` (macros, unresolved paths, cfg, duplicate ids) after
+the report's own, the same set the text output prints. Responses
 are never cut short: a tool answers with the complete report for the
 arguments it accepted.
 
 Semantic-mode documents are cached under `.rustograph/semantic-cache.json`,
-keyed by a fingerprint of workspace sources and manifests — a stale or
-corrupt cache silently falls back to a fresh harvest.
+keyed by a fingerprint of the content (not size and mtime) of workspace
+sources and manifests, local `path` dependencies outside the workspace root,
+`.cargo/config[.toml]` in the workspace, its parent directories and
+`CARGO_HOME`, `rust-toolchain(.toml)`, the build environment (`RUSTFLAGS`,
+`CARGO_BUILD_RUSTFLAGS`, `CARGO_BUILD_TARGET`, `CARGO_TARGET_*_RUSTFLAGS`,
+`RUSTC`, wrappers, `RUSTUP_TOOLCHAIN`) and `--target` — a stale or corrupt
+cache silently falls back to a fresh harvest. `--target` also selects the
+target the semantic engine resolves for, so a `#[cfg(unix)]` import is not
+resolved from a Windows host's point of view. The cache is never read or
+written through a symbolic link, is written through a temporary file in the
+same directory, and a new `.rustograph/` gets a `.gitignore` so it does not
+dirty the work tree.
 
 ## Rules — .rustograph.yml
 
@@ -715,7 +731,10 @@ rustup or the active sysroot.
 ## Limitations of the MVP
 
 Syntactic analysis (syn) cannot see through macros, `dyn` dispatch, or
-generics — every such gap is counted in `limitations`. Items a macro generates
+generics — every such gap is counted in `limitations`. Item-position macro
+invocations (`impl_op!(u8);`, `thread_local! { .. }`) are not expanded, so the
+items and calls they generate are missing; `limitations` counts the
+invocations. Items a macro generates
 are not in their module's item table either, so they do not shadow a name that
 a glob import brings in: inside a module that both runs a macro generating
 `Config` and globs a module with `Config`, a reference to `Config` resolves to
@@ -784,6 +803,27 @@ them under `unparsed-sources`; `routes` and `deps` do not see them. While such
 a file is in the workspace, `--out` does not replace an existing output — write
 to a new path or to stdout. The limit sits far above real sources: the largest
 of 18,080 `.rs` files in 610 crates.io packages is 2.5 MiB.
+
+Syntax nested too deeply is handled the same way. The parser and the harvest
+recurse once per nesting level, so one file with tens of thousands of nested
+parentheses, unary operators, `a + b + …` terms, method-chain links or
+`else if` rungs used to overflow the stack and kill the process with SIGABRT
+(exit 134) — the CLI and the MCP server alike. The binary now runs the
+analysis on a 512 MiB stack, and a file whose nesting passes the analysis
+limit (a cost of 16,384, where a bracket level costs 8 and a chained operator
+or keyword costs 1 — about 2,000 bracket levels or 16,000 chained operators)
+is not parsed: `limitations` counts such module files, `schema` counts them
+under `unparsed-sources`, `routes` reports them under `route-coverage:` /
+`route-call-coverage:`, and `--out` does not replace an existing output. None
+of the 13,872 `.rs` files in a local crates.io registry reaches the limit. A
+program that calls the library directly instead of the binary gets the limit
+but not the deep stack — run the harvest on a thread with a comparable stack.
+
+A graph snapshot given with `--graph` must be a regular file of at most
+512 MiB (a FIFO or device is refused instead of being read forever), and
+`--wrappers` is read up to 64 MiB. Edges and retention roots in a snapshot
+that name vertices the snapshot does not contain are dropped and counted in
+`limitations`.
 
 ## Security: trust boundary
 
