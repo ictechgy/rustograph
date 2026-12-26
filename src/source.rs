@@ -35,6 +35,10 @@ pub struct Options {
     /// semantic 수확 결과를 디스크 캐시로 재사용할지 — syn 수확에는 무시된다.
     /// 캐시는 항상 부가적이다 — 손상·불일치는 조용히 새 수확으로 넘어간다.
     pub cache: bool,
+    /// 의미 해석이 본문을 풀 타깃 트리플(`--target`) — 없으면 호스트다. 호스트의 해석을 다른 타깃의 확정
+    /// 간선으로 쓰면 `#[cfg(unix)] use u::pick;`과 windows 쪽이 갈린 호출이 반대 대안에 붙는다. syn 수확은
+    /// 모든 빌드의 합집합이라 이 값을 쓰지 않는다. 캐시 키에도 들어간다.
+    pub target: Option<String>,
 }
 
 /// 파싱된 파일 AST 아레나 — 수확이 끝날 때까지 아이템이 살아 있어야 해서
@@ -557,15 +561,17 @@ fn cache_path(meta: &Metadata) -> PathBuf {
     meta.workspace_root.join(".rustograph/semantic-cache.json")
 }
 
-/// 수확 입력의 지문 — FNV-1a로 경로·크기·mtime을 접는다.
+/// 수확 입력의 지문 — FNV-1a로 경로와 내용을 접는다.
 /// 소스 하나라도 바뀌면 키가 달라진다. 지문 재기에 실패하면 None —
 /// 캐시 없이 수확하는 것이 캐시 때문에 실패하는 것보다 항상 낫다.
+/// 예전에는 내용 대신 크기와 mtime을 접어, 크기가 같은 편집 뒤 mtime이 보존되면(`git checkout`,
+/// `rsync -t`, 1초 해상도 파일시스템) 낡은 그래프를 현재 것으로 돌려줬다.
 fn fingerprint(dir: &Path, meta: &Metadata, opts: &Options) -> Option<u64> {
     fingerprint_with_producer(
         dir,
         meta,
         opts,
-        b"rustograph-cache-v3-source-identities",
+        b"rustograph-cache-v4-content-hash",
         Some(producer_fingerprint()),
     )
 }
@@ -640,9 +646,11 @@ fn fingerprint_with_producer(
         feed(note.as_bytes());
         feed(&[0]);
     }
-    for var in ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"] {
+    for (var, value) in build_env(std::env::vars_os()) {
         feed(var.as_bytes());
-        feed(std::env::var(var).unwrap_or_default().as_bytes());
+        feed(&[0]);
+        feed(value.as_bytes());
+        feed(&[0]);
     }
     feed(dir.canonicalize().ok()?.display().to_string().as_bytes());
     feed(&[
@@ -651,20 +659,36 @@ fn fingerprint_with_producer(
         opts.tests as u8,
         opts.retain_public as u8,
     ]);
+    // 의미 해석이 본문을 푼 타깃 — 호스트로 푼 문서를 다른 타깃의 것으로 재사용하지 않는다.
+    feed(opts.target.as_deref().unwrap_or_default().as_bytes());
+    feed(&[0]);
     let mut roots = opts.extra_roots.clone();
     roots.sort();
     for r in roots {
         feed(r.as_bytes());
         feed(&[0]);
     }
+    // 워크스페이스 밖에서 이 빌드에 적용되는 Cargo 설정 — 상위 디렉터리와 CARGO_HOME의
+    // `.cargo/config[.toml]`이 rustflags·`--cfg`·기본 타깃을 바꾼다.
+    for config in outer_cargo_configs(&meta.workspace_root) {
+        feed(config.display().to_string().as_bytes());
+        feed(&[0]);
+        feed_file(&config, &mut feed)?;
+    }
     // 워크스페이스 아래의 모든 .rs와 매니페스트 — 어느 파일이든 바뀌면
     // 지문이 달라진다. target/은 산출물이라 건너뛰고 숨김 디렉터리 중
     // .cargo는 config가 빌드 입력을 바꾸니 포함한다. 디렉터리 항목
     // 하나라도 못 읽으면 지문이 부분적이니 None — 부분 지문은
-    // stale 캐시를 재사용하는 최악의 경로다.
+    // stale 캐시를 재사용하는 최악의 경로다. 워크스페이스 밖의 로컬 `path` 의존은 정점이 없어도
+    // 의미 해석이 그 소스로 타입을 푸니 같은 규칙으로 걷는다.
     let mut stack = vec![meta.workspace_root.clone()];
-    let mut files: BTreeMap<PathBuf, (u64, u64, u32)> = BTreeMap::new();
+    stack.extend(outside_path_deps(meta));
+    let mut files: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut walked: BTreeSet<PathBuf> = BTreeSet::new();
     while let Some(d) = stack.pop() {
+        if !walked.insert(d.clone()) {
+            continue;
+        }
         for e in std::fs::read_dir(&d).ok()? {
             let e = e.ok()?;
             let p = e.path();
@@ -679,42 +703,212 @@ fn fingerprint_with_producer(
                 }
                 continue;
             }
-            // .cargo/config[.toml]도 빌드 입력이다 — RUSTFLAGS·--cfg·
-            // rustflags를 바꾸면 cfg 평가와 수확 결과가 달라진다.
-            let under_cargo_cfg = p
-                .parent()
-                .and_then(|d| d.file_name())
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n == ".cargo");
-            let interesting = p.extension().is_some_and(|x| x == "rs")
-                || matches!(
-                    p.file_name().and_then(|n| n.to_str()),
-                    Some("Cargo.toml" | "Cargo.lock")
-                )
-                || (under_cargo_cfg
-                    && matches!(
-                        p.file_name().and_then(|n| n.to_str()),
-                        Some("config.toml" | "config")
-                    ));
-            if !interesting {
-                continue;
+            if fingerprint_walks(&p) {
+                files.insert(p);
             }
-            let md = e.metadata().ok()?;
-            let mtime = md
-                .modified()
-                .ok()?
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()?;
-            files.insert(p, (md.len(), mtime.as_secs(), mtime.subsec_nanos()));
         }
     }
-    for (p, (len, secs, nanos)) in files {
+    for p in files {
         feed(p.display().to_string().as_bytes());
-        feed(&len.to_le_bytes());
-        feed(&secs.to_le_bytes());
-        feed(&nanos.to_le_bytes());
+        feed(&[0]);
+        feed_file(&p, &mut feed)?;
     }
     Some(h)
+}
+
+/// 지문 걷기가 내용을 접는 파일인가 — `.rs`, 매니페스트·잠금 파일, 툴체인 지정 파일,
+/// `.cargo/config[.toml]`(RUSTFLAGS·`--cfg`·rustflags를 바꾸면 cfg 평가와 수확 결과가 달라진다).
+fn fingerprint_walks(p: &Path) -> bool {
+    let name = p.file_name().and_then(|n| n.to_str());
+    let under_cargo_cfg = p
+        .parent()
+        .and_then(|d| d.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == ".cargo");
+    p.extension().is_some_and(|x| x == "rs")
+        || matches!(
+            name,
+            Some("Cargo.toml" | "Cargo.lock" | "rust-toolchain" | "rust-toolchain.toml")
+        )
+        || (under_cargo_cfg && matches!(name, Some("config.toml" | "config")))
+}
+
+/// 파일 하나의 길이와 내용을 지문에 접는다. 정규 파일이 아니거나 읽지 못하면 None(지문 불가)이다.
+/// [`MAX_SOURCE_BYTES`]를 넘는 파일은 수확도 읽지 않으니 길이와 mtime만 접는다 — 통째로 읽지 않는다.
+fn feed_file(path: &Path, feed: &mut impl FnMut(&[u8])) -> Option<()> {
+    use std::io::Read;
+    let md = std::fs::metadata(path).ok()?;
+    if !md.is_file() {
+        return None;
+    }
+    feed(&md.len().to_le_bytes());
+    if md.len() > MAX_SOURCE_BYTES {
+        let mtime = md
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        feed(&mtime.as_secs().to_le_bytes());
+        feed(&mtime.subsec_nanos().to_le_bytes());
+        return Some(());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_SOURCE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    feed(&(bytes.len() as u64).to_le_bytes());
+    feed(&bytes);
+    Some(())
+}
+
+/// 파일 내용만의 FNV-1a 지문(16진) — 걷기가 접지 않는 입력을 캐시 파일에 따로 적어 둘 때 쓴다.
+fn content_fingerprint(path: &Path) -> Option<String> {
+    let mut h = 0xcbf29ce484222325u64;
+    feed_file(path, &mut |bytes: &[u8]| {
+        for &b in bytes {
+            h = (h ^ u64::from(b)).wrapping_mul(0x100000001b3);
+        }
+    })?;
+    Some(format!("{h:016x}"))
+}
+
+/// 빌드 결과를 바꾸는 환경변수(이름순) — rustflags·기본 타깃·컴파일러 선택. 타깃별
+/// `CARGO_TARGET_<TRIPLE>_RUSTFLAGS`는 이름을 미리 알 수 없어 환경에서 찾는다. 예전에는 `RUSTFLAGS`와
+/// `CARGO_ENCODED_RUSTFLAGS`만 봐, `CARGO_BUILD_RUSTFLAGS='--cfg x'`를 바꿔도 캐시가 적중했다.
+fn build_env(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<(String, String)> {
+    const NAMED: &[&str] = &[
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_BUILD_RUSTFLAGS",
+        "CARGO_BUILD_TARGET",
+        "RUSTC",
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "RUSTUP_TOOLCHAIN",
+    ];
+    let mut found: Vec<(String, String)> = vars
+        .into_iter()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.to_string_lossy().into_owned(),
+            )
+        })
+        .filter(|(k, _)| {
+            NAMED.contains(&k.as_str())
+                || (k.starts_with("CARGO_TARGET_") && k.ends_with("_RUSTFLAGS"))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// 워크스페이스 루트 밖에서 이 빌드에 적용되는 Cargo 설정 파일(있는 것만, 경로순) — 루트의 조상 디렉터리마다
+/// `.cargo/config[.toml]`과 CARGO_HOME(없으면 `~/.cargo`)의 `config[.toml]`. 루트 안의 것은 걷기가 본다.
+fn outer_cargo_configs(root: &Path) -> Vec<PathBuf> {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let mut dirs: Vec<PathBuf> = root
+        .ancestors()
+        .skip(1)
+        .map(|dir| dir.join(".cargo"))
+        .collect();
+    let home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo")));
+    dirs.extend(home);
+    let mut found: BTreeSet<PathBuf> = BTreeSet::new();
+    for dir in dirs {
+        for name in ["config.toml", "config"] {
+            let file = dir.join(name);
+            if std::fs::metadata(&file).is_ok_and(|md| md.is_file()) {
+                found.insert(file);
+            }
+        }
+    }
+    found.into_iter().collect()
+}
+
+/// 워크스페이스 루트 밖에 있는 로컬 `path` 의존 패키지의 디렉터리 — 멤버가 아니고, 엔트리 파일이 루트와
+/// cargo 홈(레지스트리·git 체크아웃) 밖에 있는 패키지다. 엔트리 파일에서 가장 가까운 `Cargo.toml`의
+/// 디렉터리를 패키지 디렉터리로 본다.
+fn outside_path_deps(meta: &Metadata) -> Vec<PathBuf> {
+    let root = meta
+        .workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| meta.workspace_root.clone());
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo")))
+        .map(|home| home.canonicalize().unwrap_or(home));
+    let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    for package in meta.packages.iter().filter(|p| !p.workspace_member) {
+        for target in &package.targets {
+            let src = target
+                .src
+                .canonicalize()
+                .unwrap_or_else(|_| target.src.clone());
+            if src.starts_with(&root) || cargo_home.as_ref().is_some_and(|h| src.starts_with(h)) {
+                continue;
+            }
+            let package_dir = src
+                .ancestors()
+                .skip(1)
+                .find(|dir| dir.join("Cargo.toml").is_file());
+            if let Some(dir) = package_dir {
+                dirs.insert(dir.to_path_buf());
+            }
+        }
+    }
+    dirs.into_iter().collect()
+}
+
+/// 문서의 정점 위치가 가리키는 파일 가운데 지문 걷기가 내용을 접지 않는 것(경로순) —
+/// `#[path = "part.inc"] mod part;`처럼 확장자가 `.rs`가 아닌 모듈 파일이다. 캐시 파일에 그 내용 지문을
+/// 따로 적어 두고 적중 전에 다시 잰다([`read_cache`]) — 예전에는 그 파일을 고쳐도 캐시가 적중했다.
+fn unwalked_inputs(doc: &Document) -> BTreeSet<PathBuf> {
+    doc.vertices
+        .iter()
+        .filter_map(|v| v.position.as_deref()?.rsplit_once(':').map(|(f, _)| f))
+        .map(Path::new)
+        .filter(|f| !fingerprint_walks(f))
+        .map(Path::to_path_buf)
+        .collect()
+}
+
+/// [`unwalked_inputs`]의 지금 내용 지문 — 하나라도 재지 못하면 None이다.
+fn unwalked_fingerprints(doc: &Document) -> Option<BTreeMap<String, String>> {
+    unwalked_inputs(doc)
+        .into_iter()
+        .map(|file| Some((file.display().to_string(), content_fingerprint(&file)?)))
+        .collect()
+}
+
+/// 캐시 파일 크기 상한(바이트) — 문서 스냅샷과 같은 판단값이다.
+const MAX_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// 캐시 파일을 [`MAX_CACHE_BYTES`]까지 읽는다 — 캐시 디렉터리와 파일이 심볼릭 링크가 아닌 진짜 디렉터리·정규
+/// 파일일 때만이다. 캐시는 분석 대상 저장소 안의 경로라 저장소가 그 자리에 링크·FIFO·거대 파일을 둘 수 있다.
+fn read_cache_text(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let parent = std::fs::symlink_metadata(path.parent()?).ok()?;
+    let file = std::fs::symlink_metadata(path).ok()?;
+    if !parent.is_dir() || !file.is_file() || file.len() > MAX_CACHE_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_CACHE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_CACHE_BYTES {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
 }
 
 /// 캐시 파일을 읽는다 — 지문이 다르거나 손상됐으면 None(새 수확).
@@ -724,9 +918,12 @@ fn read_cache(path: &Path, key: u64, root: &Path) -> Option<Document> {
     #[derive(serde::Deserialize)]
     struct CacheFile {
         key: String,
+        /// 지문 걷기가 접지 않는 입력의 내용 지문([`unwalked_fingerprints`]).
+        #[serde(default)]
+        inputs: BTreeMap<String, String>,
         document: Document,
     }
-    let src = std::fs::read_to_string(path).ok()?;
+    let src = read_cache_text(path)?;
     let cf: CacheFile = serde_json::from_str(&src).ok()?;
     if cf.key != format!("{key:016x}") || cf.document.version > graph::DOCUMENT_VERSION {
         return None;
@@ -737,28 +934,79 @@ fn read_cache(path: &Path, key: u64, root: &Path) -> Option<Document> {
     if has_uncovered_input(&cf.document, root) {
         return None;
     }
+    // 걷기가 못 보는 모듈 파일은 적어 둔 내용 지문과 지금 내용이 같아야 한다.
+    if unwalked_fingerprints(&cf.document)? != cf.inputs {
+        return None;
+    }
     Some(cf.document)
 }
 
 /// 캐시를 쓴다 — 실패해도 수확 결과는 유효하니 조용히 넘긴다.
+///
+/// 캐시 디렉터리나 파일 자리에 심볼릭 링크·특수 파일이 있으면 쓰지 않는다 — 예전의 `std::fs::write`는 링크를
+/// 따라가 분석 대상 저장소가 고른 임의의 파일을 덮어썼다. 같은 디렉터리의 임시 파일에 다 쓴 뒤 이름을 바꿔,
+/// 중단돼도 잘린 JSON이 남지 않는다. 디렉터리를 새로 만들면 `.gitignore`(`*`)를 함께 둔다 — 추적되지 않은
+/// 캐시가 작업 트리를 dirty로 만들어 `graph --out`의 revision이 빠지지 않게 한다.
 fn write_cache(path: &Path, key: u64, doc: &Document) {
     #[derive(serde::Serialize)]
     struct CacheFile<'a> {
         key: &'a str,
+        inputs: BTreeMap<String, String>,
         document: &'a Document,
     }
-    let Some(parent) = path.parent() else {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return;
     };
-    if std::fs::create_dir_all(parent).is_err() {
+    let Some(inputs) = unwalked_fingerprints(doc) else {
+        return;
+    };
+    match std::fs::symlink_metadata(parent) {
+        Ok(md) if md.is_dir() => {}
+        Ok(_) => return,
+        Err(_) => {
+            if std::fs::create_dir(parent).is_err() {
+                return;
+            }
+        }
+    }
+    let ignore = parent.join(".gitignore");
+    if std::fs::symlink_metadata(&ignore).is_err() {
+        let _ = write_new(&ignore, b"*\n");
+    }
+    // 자리에 이미 있는 것이 정규 파일이 아니면(링크·FIFO·디렉터리) 건드리지 않는다.
+    if std::fs::symlink_metadata(path).is_ok_and(|md| !md.is_file()) {
         return;
     }
-    if let Ok(text) = serde_json::to_string(&CacheFile {
+    let Ok(text) = serde_json::to_string(&CacheFile {
         key: &format!("{key:016x}"),
+        inputs,
         document: doc,
-    }) {
-        let _ = std::fs::write(path, text);
+    }) else {
+        return;
+    };
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let temporary = parent.join(format!(
+        ".{}.{}-{nonce}.tmp",
+        name.to_string_lossy(),
+        std::process::id()
+    ));
+    if write_new(&temporary, text.as_bytes()).is_err() || std::fs::rename(&temporary, path).is_err()
+    {
+        let _ = std::fs::remove_file(&temporary);
     }
+}
+
+/// 새 파일에만 쓴다 — 자리에 무엇이든(링크 포함) 있으면 실패한다(`create_new`는 링크를 따라가지 않는다).
+fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 #[cfg(test)]
@@ -1138,7 +1386,11 @@ fn harvest(
                     module: b.module.clone(),
                 });
             }
-            Some(sem::Engine::load(&meta.workspace_root, &sites)?)
+            Some(sem::Engine::load(
+                &meta.workspace_root,
+                &sites,
+                opts.target.as_deref(),
+            )?)
         } else {
             None
         };
@@ -2451,6 +2703,215 @@ mod tests {
             limitations: vec!["toolchain-file-ignored: example".to_string()],
         };
         assert_ne!(k2, fingerprint(&tmp, &noted, &opts).unwrap());
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// 지문은 내용을 접는다 — 크기가 같은 편집 뒤 mtime이 보존돼도(`git checkout`, `rsync -t`) 키가 달라진다.
+    /// 워크스페이스 밖의 입력도 본다: 상위 디렉터리의 `.cargo/config.toml`, 루트 밖 로컬 `path` 의존의 소스,
+    /// `rust-toolchain.toml`.
+    #[test]
+    fn fingerprint_follows_content_and_inputs_outside_the_workspace() {
+        let tmp =
+            std::env::temp_dir().join(format!("rustograph-cache-content-{}", std::process::id()));
+        std::fs::remove_dir_all(&tmp).ok();
+        let root = tmp.join("outer/ws");
+        let dep = tmp.join("dep");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(dep.join("src")).unwrap();
+        std::fs::create_dir_all(tmp.join("outer/.cargo")).unwrap();
+        let source = root.join("src/lib.rs");
+        std::fs::write(&source, "fn a() { 1; }").unwrap();
+        std::fs::write(dep.join("Cargo.toml"), "[package]\nname='dep'\n").unwrap();
+        std::fs::write(dep.join("src/lib.rs"), "pub fn d() {}").unwrap();
+        let meta = Metadata {
+            packages: vec![cargo_meta::Package {
+                name: "dep".to_string(),
+                version: "0.1.0".to_string(),
+                targets: vec![cargo_meta::Target {
+                    name: "dep".to_string(),
+                    kind: "lib".to_string(),
+                    src: dep.join("src/lib.rs"),
+                    edition: "2021".to_string(),
+                }],
+                workspace_member: false,
+                proc_macro: false,
+                optional_deps: Vec::new(),
+            }],
+            by_id: BTreeMap::new(),
+            dep_edges: vec![],
+            workspace_root: root.clone(),
+            limitations: vec![],
+        };
+        let opts = Options {
+            semantic: true,
+            cache: true,
+            ..Default::default()
+        };
+        let key = || fingerprint(&root, &meta, &opts).expect("fingerprint");
+        let mut seen = vec![key()];
+        let mut changed = |what: &str| {
+            let next = key();
+            assert!(!seen.contains(&next), "{what} did not change the key");
+            seen.push(next);
+        };
+        // 같은 길이의 편집 + 보존된 mtime.
+        let mtime = std::fs::metadata(&source).unwrap().modified().unwrap();
+        std::fs::write(&source, "fn a() { 2; }").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&source)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&source).unwrap().modified().unwrap(),
+            mtime
+        );
+        changed("a same-size edit with a preserved mtime");
+        std::fs::write(
+            tmp.join("outer/.cargo/config.toml"),
+            "[build]\nrustflags=['--cfg','x']\n",
+        )
+        .unwrap();
+        changed("an ancestor .cargo/config.toml");
+        std::fs::write(dep.join("src/lib.rs"), "pub fn e() {}").unwrap();
+        changed("a local path dependency outside the workspace root");
+        std::fs::write(
+            root.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel='stable'\n",
+        )
+        .unwrap();
+        changed("rust-toolchain.toml");
+        let with_target = Options {
+            semantic: true,
+            cache: true,
+            target: Some("x86_64-pc-windows-msvc".to_string()),
+            ..Default::default()
+        };
+        assert!(!seen.contains(&fingerprint(&root, &meta, &with_target).unwrap()));
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// 빌드 결과를 바꾸는 환경변수가 지문에 들어간다 — `CARGO_BUILD_RUSTFLAGS`와 타깃별
+    /// `CARGO_TARGET_<TRIPLE>_RUSTFLAGS`도다. 무관한 변수는 넣지 않는다(키가 실행마다 흔들린다).
+    #[test]
+    fn build_env_covers_cargo_rustflags() {
+        let var = |k: &str, v: &str| (std::ffi::OsString::from(k), std::ffi::OsString::from(v));
+        let found = build_env([
+            var("PATH", "/bin"),
+            var("RUSTFLAGS", "-C debuginfo=1"),
+            var("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS", "--cfg y"),
+            var("CARGO_BUILD_RUSTFLAGS", "--cfg x"),
+            var("CARGO_TARGET_DIR", "/tmp/t"),
+            var("CARGO_BUILD_TARGET", "wasm32-unknown-unknown"),
+        ]);
+        let names: Vec<&str> = found.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "CARGO_BUILD_RUSTFLAGS",
+                "CARGO_BUILD_TARGET",
+                "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
+                "RUSTFLAGS"
+            ]
+        );
+        assert_eq!(found[0].1, "--cfg x");
+    }
+
+    /// 확장자가 `.rs`가 아닌 모듈 파일(`#[path = "part.inc"] mod part;`)은 지문 걷기가 못 본다 — 캐시 파일에
+    /// 그 내용 지문을 적어 두고 적중 전에 다시 잰다. 예전에는 그 파일을 고쳐도 캐시가 낡은 정점을 돌려줬다.
+    #[test]
+    fn cache_misses_when_a_non_rs_module_file_changes() {
+        let tmp = std::env::temp_dir().join(format!("rustograph-cache-inc-{}", std::process::id()));
+        std::fs::remove_dir_all(&tmp).ok();
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+        std::fs::write(
+            tmp.join("Cargo.toml"),
+            "[package]\nname='inc_cache'\nversion='0.1.0'\nedition='2021'\n[workspace]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("src/main.rs"),
+            "#[path = \"part.inc\"]\nmod part;\nfn main() { part::entry() }\n",
+        )
+        .unwrap();
+        let part = tmp.join("src/part.inc");
+        std::fs::write(&part, "pub fn entry() { before() }\nfn before() {}\n").unwrap();
+        let meta = cargo_meta::load(&tmp).unwrap();
+        let root = meta.workspace_root.clone();
+        let opts = Options {
+            symbol_level: true,
+            ..Default::default()
+        };
+        let doc = load_with(&tmp, &meta, &opts).unwrap();
+        assert!(doc
+            .vertices
+            .iter()
+            .any(|v| v.id == "inc_cache::part::before"));
+        assert_eq!(unwalked_inputs(&doc).len(), 1);
+        let path = cache_path(&meta);
+        write_cache(&path, 7, &doc);
+        assert!(
+            read_cache(&path, 7, &root).is_some(),
+            "unchanged inputs hit"
+        );
+        std::fs::write(&part, "pub fn entry() { after_() }\nfn after_() {}\n").unwrap();
+        assert!(
+            read_cache(&path, 7, &root).is_none(),
+            "an edited non-.rs module file must miss"
+        );
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// 캐시는 분석 대상 저장소 안의 경로다 — 그 자리에 심볼릭 링크가 있으면 따라가 읽지도 쓰지도 않는다.
+    /// 쓰기는 임시 파일을 거쳐 이름을 바꾸고, 새로 만든 캐시 디렉터리에는 `.gitignore`를 둔다.
+    #[cfg(unix)]
+    #[test]
+    fn cache_does_not_follow_symlinks_and_stays_untracked() {
+        let tmp =
+            std::env::temp_dir().join(format!("rustograph-cache-link-{}", std::process::id()));
+        std::fs::remove_dir_all(&tmp).ok();
+        std::fs::create_dir_all(tmp.join("ws")).unwrap();
+        let doc = document(
+            Level::Symbol,
+            ".".into(),
+            None,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        );
+        let root = tmp.join("ws");
+        let path = root.join(".rustograph/semantic-cache.json");
+        // 정상 쓰기 — 디렉터리, .gitignore, 임시 파일 없는 캐시.
+        write_cache(&path, 1, &doc);
+        assert!(read_cache(&path, 1, &root).is_some());
+        assert_eq!(
+            std::fs::read_to_string(root.join(".rustograph/.gitignore")).unwrap(),
+            "*\n"
+        );
+        let names: Vec<String> = std::fs::read_dir(root.join(".rustograph"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().all(|n| !n.ends_with(".tmp")), "{names:?}");
+        // 캐시 파일 자리의 링크 — 대상은 그대로이고 읽기도 빗나간다.
+        let victim = tmp.join("victim.json");
+        let seeded = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&victim, &seeded).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&victim, &path).unwrap();
+        write_cache(&path, 2, &doc);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), seeded);
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_symlink());
+        assert!(read_cache(&path, 1, &root).is_none());
+        // 캐시 디렉터리 자리의 링크 — 링크 대상 디렉터리에 아무것도 쓰지 않는다.
+        std::fs::remove_dir_all(root.join(".rustograph")).unwrap();
+        let elsewhere = tmp.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join(".rustograph")).unwrap();
+        write_cache(&path, 3, &doc);
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
         std::fs::remove_dir_all(&tmp).ok();
     }
 
