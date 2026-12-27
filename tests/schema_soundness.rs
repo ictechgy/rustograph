@@ -467,7 +467,8 @@ pub fn nested_item(shadow: fn(&str)) {
 
 /// `concat!`은 안쪽부터 한 리터럴로 접힌다. 안쪽 `concat!`을 따로 읽으면 `events_2026`이 `events`가
 /// 되고, `format!`의 형식 문자열로 쓰인 `concat!`을 조각마다 읽으면 보간 자리에 닿은 `logs_`가 완성된
-/// 이름이 된다. 접은 결과가 바깥 `+`와 맞닿으면 그 경계도 열려 있다.
+/// 이름이 된다. 접은 결과가 바깥 `+`와 맞닿으면 그 경계도 열려 있다. 보간되는 인자로 쓰인 `concat!`은 제 보간
+/// 자리의 앞뒤를 물려받는다 — `{}{}`의 첫 인자 끝은 둘째 보간 값과 맞닿아 `whole_arg`가 이름의 앞부분일 뿐이다.
 #[test]
 fn nested_templates_are_folded_before_reading() {
     let lib = r#"
@@ -502,15 +503,75 @@ pub fn hole() -> &'static str {
             "stable",
             "stable_q",
             "stable_arg",
-            "whole_arg",
             "stable_s",
             "stable_h",
             "whole_h",
         ]),
         "{doc:#}"
     );
-    // logs_{} 둘, prefix_s_ + t, part_ + env!.
-    assert_eq!(dynamics(&doc), 4, "{doc:#}");
+    // logs_{} 둘, whole_arg{}, prefix_s_ + t, part_ + env!.
+    assert_eq!(dynamics(&doc), 5, "{doc:#}");
+}
+
+/// 형식 문자열에 보간되는 인자는 제 보간 자리의 앞뒤와 맞닿는다. `format!("{}{}", "… JOIN head", t)`의 첫 인자를
+/// 닫힌 문자열로 읽으면 실제 이름 `head2026`의 앞부분 `head`가 테이블이 됐다. 다른 보간 자리·글자와 맞닿은 쪽의
+/// 이름만 동적이고, 공백으로 떨어진 인자와 같은 인자의 다른 이름은 그대로 정적이다. 자리 번호·이름 붙은 인자·
+/// `write!`도 같고, 인자와 자리의 대응을 읽지 못하면 인자의 양끝을 모두 연다.
+#[test]
+fn interpolated_arguments_inherit_the_boundaries_of_their_slots() {
+    let lib = r#"
+use std::fmt::Write;
+pub fn adjacent(t: &str) -> String {
+    format!("{}{}", "SELECT * FROM keep_a JOIN head_a", t)
+}
+pub fn prefixed(t: &str) -> String {
+    format!("{}{}", t, "SELECT * FROM keep_n")
+}
+pub fn suffix_text() -> String {
+    format!("{}_2026", "SELECT * FROM keep_b JOIN head_b")
+}
+pub fn qualified(schema: &str) -> String {
+    format!("SELECT * FROM {}.{}", schema, "tail_c")
+}
+pub fn indexed(t: &str) -> String {
+    format!("{1}{0}", t, "SELECT * FROM keep_d JOIN head_d")
+}
+pub fn named(t: &str) -> String {
+    format!("{sql}{t}", sql = "SELECT * FROM keep_e JOIN head_e")
+}
+pub fn written(out: &mut String, t: &str) {
+    let _ = write!(out, "{}{}", "SELECT * FROM keep_f JOIN head_f", t);
+}
+pub fn nested(t: &str, flag: bool) -> String {
+    format!("{}{}", if flag { "SELECT * FROM keep_g JOIN head_g" } else { "SELECT * FROM keep_h JOIN head_h" }, t)
+}
+pub fn spaced(t: &str) -> String {
+    format!("{} {}", "SELECT * FROM keep_i JOIN whole_i", t)
+}
+pub fn parenthesised(t: &str) -> String {
+    format!("({}) UNION ({})", "SELECT * FROM whole_j", "SELECT * FROM whole_k")
+}
+pub fn escaped(t: &str) -> String {
+    format!("{}{{}}{}", "SELECT * FROM keep_l JOIN head_l", t)
+}
+pub fn mismatched(t: &str) -> String {
+    format!("{:>1$} {}", "SELECT * FROM keep_m JOIN head_m", 8, t)
+}
+pub fn prose(t: &str) -> String {
+    format!("{}{}", "delete the file from disk", t)
+}
+"#;
+    let doc = doc_of("interpolated-args", lib);
+    assert_eq!(
+        statics(&doc),
+        set(&[
+            "keep_a", "keep_b", "keep_d", "keep_e", "keep_f", "keep_g", "keep_h", "keep_i",
+            "whole_i", "whole_j", "whole_k", "keep_l", "keep_m", "keep_n",
+        ]),
+        "{doc:#}"
+    );
+    // head_a·b·d·e·f·g·h·l·m과 `FROM {}.{}`의 형식 문자열 자신. 앞이 보간 값과 맞닿은 `keep_n`은 온전한 이름이다.
+    assert_eq!(dynamics(&doc), 10, "{doc:#}");
 }
 
 /// 맥락 없는 문자열의 암묵 별칭(`SELECT id userid FROM …`)은 `FROM` 뒤에 SQL 근거가 있으면 SQL이다 —
@@ -609,6 +670,86 @@ mod over_glob {
             "real_self_import",
             "real_statement",
             "real_glob",
+        ]),
+        "{doc:#}"
+    );
+}
+
+/// 한정 경로의 첫 이름도 안쪽 스코프가 먼저다 — `use sqlx as sql;` 아래 블록이 `use crate::other as sql;`로 같은
+/// 이름을 들이면 그 블록의 `sql::query(..)`는 평범한 함수다. 크레이트 별칭 표만 보면 안쪽 임포트를 지나쳐 바깥
+/// 별칭으로 풀려 `from ghost_alias`가 확인된 SQL 인자로 읽혔다. 지역 `mod`·크레이트 이름 그대로를 가린 임포트·
+/// 매크로 경로도 같고, 가려지기 전후와 다른 함수의 호출은 그대로 SQL이다.
+#[test]
+fn inner_scope_names_shadow_sql_crate_aliases_in_qualified_paths() {
+    let lib = r#"
+use sqlx as sql;
+use diesel as orm;
+
+mod other {
+    pub fn query(_: &str) {}
+    pub fn sql_query(_: &str) {}
+    #[macro_export]
+    macro_rules! query { ($($t:tt)*) => {}; }
+}
+pub fn alias() {
+    sql::query("from real_before_alias");
+    {
+        use crate::other as sql;
+        sql::query("from ghost_alias");
+    }
+    sql::query("from real_after_alias");
+}
+pub fn alias_after_use() {
+    sql::query("from ghost_late_alias");
+    use crate::other as sql;
+}
+pub fn nested_alias() {
+    use crate::other as sql;
+    { { sql::query("from ghost_nested_alias"); } }
+}
+pub fn local_module() {
+    mod sql { pub fn query(_: &str) {} }
+    sql::query("from ghost_local_mod");
+}
+pub fn crate_name_itself() {
+    use crate::other as sqlx;
+    sqlx::query("from ghost_crate_name");
+}
+pub fn member_import() {
+    use crate::other::{self as sql};
+    sql::query("from ghost_member");
+}
+pub fn diesel_alias() {
+    orm::sql_query("from real_orm");
+    {
+        use crate::other as orm;
+        orm::sql_query("from ghost_orm");
+    }
+}
+pub fn macro_alias() {
+    use crate::other as sql;
+    sql::query!("from ghost_macro");
+}
+pub fn inner_alias_is_still_sql() {
+    {
+        use sqlx as inner;
+        inner::query("from real_inner_alias");
+    }
+}
+pub fn plain_sql_survives() {
+    use crate::other as sql;
+    sql::query("SELECT * FROM real_plain_statement");
+}
+"#;
+    let doc = doc_of("alias-shadow", lib);
+    assert_eq!(
+        statics(&doc),
+        set(&[
+            "real_before_alias",
+            "real_after_alias",
+            "real_orm",
+            "real_inner_alias",
+            "real_plain_statement",
         ]),
         "{doc:#}"
     );

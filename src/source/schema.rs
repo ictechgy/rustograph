@@ -522,6 +522,9 @@ struct Scope {
     fn_boundary: bool,
     /// 이 스코프가 정의한 `macro_rules!` 이름.
     local_macros: BTreeSet<String>,
+    /// 이 스코프가 정의한 타입 이름공간의 이름(mod·struct·enum·union·trait·type) — 한정 경로의 첫 세그먼트가
+    /// 이 이름이면 바깥의 크레이트 별칭이 아니다([`crate_name_scoped`]).
+    local_types: BTreeSet<String>,
     /// 모듈 스코프인가 — 모듈은 바깥의 `use`를 물려받지 않는다.
     module: bool,
 }
@@ -582,6 +585,24 @@ impl Scope {
                 if let Some(name) = &m.ident {
                     self.local_macros.insert(name.to_string());
                 }
+            }
+            syn::Item::Mod(m) => {
+                self.local_types.insert(m.ident.to_string());
+            }
+            syn::Item::Struct(s) => {
+                self.local_types.insert(s.ident.to_string());
+            }
+            syn::Item::Enum(e) => {
+                self.local_types.insert(e.ident.to_string());
+            }
+            syn::Item::Union(u) => {
+                self.local_types.insert(u.ident.to_string());
+            }
+            syn::Item::Trait(t) => {
+                self.local_types.insert(t.ident.to_string());
+            }
+            syn::Item::Type(t) => {
+                self.local_types.insert(t.ident.to_string());
             }
             _ => {}
         }
@@ -1094,17 +1115,25 @@ fn crate_name<'a>(seg: &'a str, binds: &UseBindings) -> &'a str {
     binds.crate_aliases.get(seg).copied().unwrap_or(seg)
 }
 
-/// [`crate_name`]의 스코프판 — 감싸는 모듈까지의 크레이트 별칭을 본다.
-fn crate_name_scoped<'a>(seg: &'a str, scopes: &[Scope]) -> &'a str {
+/// [`crate_name`]의 스코프판 — 감싸는 모듈까지의 크레이트 별칭을 본다. 그 이름을 더 안쪽 스코프가 다른 경로에서
+/// 들였거나(`use crate::other as sql;`) 직접 정의했으면(`mod sql { .. }`) 크레이트가 아니라 `None`이다.
+///
+/// 별칭 표만 보면 `use sqlx as sql;` 아래 `{ use crate::other as sql; sql::query("from ghost"); }`의 `sql`이
+/// 안쪽 임포트를 지나쳐 바깥 별칭으로 풀려, 평범한 함수에 넘긴 문자열이 확인된 SQL 인자로 읽혔다. 비한정 이름의
+/// [`resolve_scoped`]와 같은 규칙이다 — 같은 스코프에서는 크레이트 별칭이 먼저다.
+fn crate_name_scoped<'a>(seg: &'a str, scopes: &[Scope]) -> Option<&'a str> {
     for scope in scopes.iter().rev() {
         if let Some(k) = scope.binds.crate_aliases.get(seg) {
-            return k;
+            return Some(k);
+        }
+        if scope.binds.other_imports.contains(seg) || scope.local_types.contains(seg) {
+            return None;
         }
         if scope.module {
             break;
         }
     }
-    seg
+    Some(seg)
 }
 
 impl<'ast> FileCtx<'ast> {
@@ -1162,7 +1191,9 @@ impl<'ast> FileCtx<'ast> {
             [name] => {
                 matches!(self.resolve_macro(name), Some(("diesel", orig)) if orig == "table")
             }
-            [krate, name] => crate_name_scoped(krate, &self.scopes) == "diesel" && name == "table",
+            [krate, name] => {
+                crate_name_scoped(krate, &self.scopes) == Some("diesel") && name == "table"
+            }
             _ => false,
         };
         if !owned {
@@ -1236,22 +1267,52 @@ impl<'ast> FileCtx<'ast> {
     /// `head`는 첫 인자가 문자열일 때 그 문자열의 열린 경계다 — `format!`의 형식 문자열이 바깥 `+`와
     /// 맞닿은 경우다. 인자 안의 `concat!`은 합친 뒤 읽는다: 조각마다 따로 읽으면
     /// `format!(concat!("… JOIN logs_", "{}"), t)`의 `logs_`가 보간 자리와 떨어져 완성된 이름이 된다.
+    ///
+    /// 형식 문자열에 들어가는 인자는 제 보간 자리의 앞뒤를 물려받는다([`Self::interpolated_opens`]) —
+    /// `format!("{}{}", concat!("… JOIN whole", "_arg"), t)`의 첫 인자는 둘째 보간 자리와 맞닿아 끝이 열려
+    /// 있다. 인자를 저마다 닫힌 문자열로 읽으면 실제 이름 `whole_arg2026`의 앞부분이 완성된 이름이 된다.
     fn scan_macro_literals(&mut self, m: &syn::Macro, head: Open) {
-        let mut pending = vec![(m.tokens.clone(), true)];
+        let args = split_top_level_commas(&m.tokens);
+        let opens = self.interpolated_opens(m, &args);
+        for (at, arg) in args.into_iter().enumerate() {
+            match opens.get(at).copied().flatten() {
+                // 보간되는 인자 — 그 식 안의 리터럴은 모두 같은 자리로 들어간다.
+                Some(open) if open != Open::default() => self.scan_literal_tokens(arg, open, true),
+                _ => {
+                    let open = if at == 0 { head } else { Open::default() };
+                    self.scan_literal_tokens(arg, open, false);
+                }
+            }
+        }
+    }
+
+    /// 매크로 인자 하나의 토큰에서 SQL 리터럴을 찾는다. `open`은 맨 위 리터럴의 열린 경계이고, `interpolated`면
+    /// 그룹 안의 리터럴에도 같다(어느 리터럴이 그 자리로 가는지 모른다). 보간되는 리터럴은 혼자서도 SQL일 때만
+    /// 읽는다 — 열린 시작은 문장 머리 없는 조각도 받는데, 맞닿은 것만으로 산문 인자가 SQL이 되면 안 된다.
+    fn scan_literal_tokens(&mut self, stream: TokenStream, open: Open, interpolated: bool) {
+        let mut pending = vec![(stream, true)];
         while let Some((stream, top)) = pending.pop() {
             let tokens: Vec<TokenTree> = stream.into_iter().collect();
             let mut i = 0;
             while i < tokens.len() {
-                // 첫 인자 자리인가 — 앞에는 경로 토큰(`std::`)만 있다.
+                // 인자의 머리인가 — 앞에는 경로 토큰(`std::`)만 있다.
                 let leads = top
                     && tokens[..i].iter().all(|t| match t {
                         TokenTree::Ident(_) => true,
                         TokenTree::Punct(p) => p.as_char() == ':',
                         _ => false,
                     });
-                let open = if leads { head } else { Open::default() };
+                let open = if leads || interpolated {
+                    open
+                } else {
+                    Open::default()
+                };
                 if let Some(inner) = nested_concat(&tokens, i) {
-                    if self.scan_concat(&inner, open) {
+                    let prose = interpolated
+                        && self
+                            .concat_text(&inner)
+                            .is_some_and(|text| !looks_like_sql(&text, false));
+                    if prose || self.scan_concat(&inner, open) {
                         i += 3;
                         continue;
                     }
@@ -1262,11 +1323,14 @@ impl<'ast> FileCtx<'ast> {
                         if let Ok(lit) =
                             syn::parse2::<LitStr>(TokenStream::from(TokenTree::Literal(l.clone())))
                         {
-                            // 위치를 못 구한 SQL 리터럴도 push_sql_literal이 센다.
-                            let (lines, file, span) = (&self.lines, self.file, lit.span());
-                            self.scan.push_sql_literal(&lit.value(), false, open, |s| {
-                                s.locate(lines, span, file)
-                            });
+                            let text = lit.value();
+                            if !interpolated || looks_like_sql(&text, false) {
+                                // 위치를 못 구한 SQL 리터럴도 push_sql_literal이 센다.
+                                let (lines, file, span) = (&self.lines, self.file, lit.span());
+                                self.scan.push_sql_literal(&text, false, open, |s| {
+                                    s.locate(lines, span, file)
+                                });
+                            }
                         }
                     }
                     _ => {}
@@ -1274,6 +1338,104 @@ impl<'ast> FileCtx<'ast> {
                 i += 1;
             }
         }
+    }
+
+    /// 조각이 모두 리터럴인 `concat!`의 합친 텍스트.
+    fn concat_text(&self, m: &syn::Macro) -> Option<String> {
+        let mut text = String::new();
+        for part in self.concat_parts(m)? {
+            match part {
+                ConcatPart::Text(piece, _) => text.push_str(&piece),
+                ConcatPart::Hole(_) => return None,
+            }
+        }
+        Some(text)
+    }
+
+    /// 인자 하나가 통째로 문자열 리터럴이거나 조각이 모두 리터럴인 `concat!`이면 그 텍스트.
+    fn template_text(&self, arg: &TokenStream) -> Option<String> {
+        let tokens: Vec<TokenTree> = arg.clone().into_iter().collect();
+        if let [TokenTree::Literal(l)] = tokens.as_slice() {
+            let lit = syn::parse2::<LitStr>(TokenStream::from(TokenTree::Literal(l.clone())));
+            return lit.ok().map(|lit| lit.value());
+        }
+        let at = tokens.len().checked_sub(3)?;
+        if at != 0 && at != 3 {
+            return None;
+        }
+        let inner = nested_concat(&tokens, at)?;
+        // `std::concat!(..)`은 앞의 경로까지가 인자 전체여야 한다.
+        if at == 3 && inner.path.segments.len() != 2 {
+            return None;
+        }
+        self.concat_text(&inner)
+    }
+
+    /// 매크로 인자마다, 형식 문자열에 보간되는 인자면 그 보간 자리의 열린 경계 — 보간되지 않는 인자와 형식
+    /// 문자열 자신은 `None`이다.
+    ///
+    /// 형식 문자열은 통째로 문자열인 첫 인자다(`write!(f, "{}{}", a, b)`는 둘째) — `format!`만이 아니라 같은
+    /// 문법을 받는 매크로 모두에 같다. 보간 자리가 글자나 다른 보간 자리와 맞닿으면 그쪽 경계가 열린다. 인자 수가
+    /// 보간 자리와 맞지 않거나 형식 문자열을 읽지 못한 `format!`이면 어느 인자가 어디에 닿는지 모르니 모두 연다.
+    fn interpolated_opens(&self, m: &syn::Macro, args: &[TokenStream]) -> Vec<Option<Open>> {
+        let mut opens = vec![None; args.len()];
+        let both = Open {
+            start: true,
+            end: true,
+        };
+        let template = args
+            .iter()
+            .enumerate()
+            .find_map(|(at, arg)| Some((at, self.template_text(arg)?)));
+        let Some((at, text)) = template else {
+            if is_format_macro(m) {
+                opens.iter_mut().skip(1).for_each(|open| *open = Some(both));
+            }
+            return opens;
+        };
+        let slots = template_slots(&text);
+        if slots.as_ref().is_some_and(Vec::is_empty) {
+            return opens;
+        }
+        // 형식 문자열 뒤의 인자 — 이름 붙은 것(`name = expr`)과 자리로 세는 것.
+        let mut positional = Vec::new();
+        let mut named = BTreeMap::new();
+        for (index, arg) in args.iter().enumerate().skip(at + 1) {
+            match named_argument(arg) {
+                Some(name) => {
+                    named.insert(name, index);
+                }
+                None => positional.push(index),
+            }
+        }
+        let needed = slots.as_ref().map(|slots| {
+            slots
+                .iter()
+                .filter_map(|slot| match &slot.arg {
+                    SlotArg::Position(n) => Some(n + 1),
+                    SlotArg::Name(_) => None,
+                })
+                .max()
+                .unwrap_or(0)
+        });
+        let Some(slots) = slots.filter(|_| needed == Some(positional.len())) else {
+            opens
+                .iter_mut()
+                .skip(at + 1)
+                .for_each(|open| *open = Some(both));
+            return opens;
+        };
+        for slot in slots {
+            let index = match &slot.arg {
+                SlotArg::Position(n) => positional.get(*n).copied(),
+                SlotArg::Name(name) => named.get(name).copied(),
+            };
+            let Some(index) = index else { continue };
+            let open = opens[index].get_or_insert(Open::default());
+            open.start |= slot.open.start;
+            open.end |= slot.open.end;
+        }
+        opens
     }
 
     /// `concat!` 호출인가 — 같은 이름의 `macro_rules!`가 가리면 아니다.
@@ -1393,7 +1555,7 @@ impl<'ast> FileCtx<'ast> {
                 Some(("sqlx", orig)) => orig,
                 _ => return false,
             },
-            [krate, leaf] if crate_name_scoped(krate, &self.scopes) == "sqlx" => leaf.clone(),
+            [krate, leaf] if crate_name_scoped(krate, &self.scopes) == Some("sqlx") => leaf.clone(),
             _ => return false,
         };
         let file_arg = sqlx_file_macro_arg(&name);
@@ -1467,8 +1629,8 @@ impl<'ast> FileCtx<'ast> {
             },
             [krate, name] => {
                 let krate = crate_name_scoped(krate, &self.scopes);
-                (krate == "sqlx" && SQLX_SQL_FNS.contains(&name.as_str()))
-                    || (krate == "diesel" && DIESEL_SQL_FNS.contains(&name.as_str()))
+                (krate == Some("sqlx") && SQLX_SQL_FNS.contains(&name.as_str()))
+                    || (krate == Some("diesel") && DIESEL_SQL_FNS.contains(&name.as_str()))
             }
             _ => false,
         };
@@ -2057,6 +2219,106 @@ fn take_ident(it: &mut std::iter::Peekable<std::vec::IntoIter<TokenTree>>) -> Op
         Some(TokenTree::Ident(id)) => Some(id.to_string().trim_start_matches("r#").to_string()),
         _ => None,
     }
+}
+
+/// 형식 문자열의 보간 자리 하나 — 들어가는 인자와, 그 앞뒤가 글자나 다른 보간 자리와 맞닿는가.
+struct Slot {
+    arg: SlotArg,
+    open: Open,
+}
+
+/// 보간 자리가 가리키는 인자.
+enum SlotArg {
+    /// `{}`(차례대로)·`{0}`.
+    Position(usize),
+    /// `{name}` — 이름 붙은 인자이거나 잡아 쓴 지역 변수다.
+    Name(String),
+}
+
+/// 형식 문자열의 보간 자리들. 인자를 더 쓰는 형식(`{:.*}`·`{:width$}`)이나 짝이 맞지 않는 중괄호처럼 자리와 인자의
+/// 대응을 읽지 못하면 `None`이다.
+///
+/// 공백·괄호·쉼표·연산자 말고는 맞닿은 글자다 — `logs_{}`·`public.{}`·`"{}"`의 보간 값은 옆 글자와 한 이름을
+/// 이룰 수 있다. 문자열의 처음과 끝은 닫힌 경계다(바깥 `+`는 형식 문자열 자신의 경계로 따로 본다).
+fn template_slots(template: &str) -> Option<Vec<Slot>> {
+    enum Piece {
+        Char(char),
+        Slot(SlotArg),
+    }
+    let chars: Vec<char> = template.chars().collect();
+    let mut pieces = Vec::new();
+    let mut implicit = 0;
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '{' if chars.get(i + 1) == Some(&'{') => {
+                pieces.push(Piece::Char('{'));
+                i += 2;
+            }
+            '}' if chars.get(i + 1) == Some(&'}') => {
+                pieces.push(Piece::Char('}'));
+                i += 2;
+            }
+            '{' => {
+                let close = chars[i..].iter().position(|c| *c == '}')? + i;
+                let inner: String = chars[i + 1..close].iter().collect();
+                let (name, spec) = match inner.split_once(':') {
+                    Some((name, spec)) => (name, spec),
+                    None => (inner.as_str(), ""),
+                };
+                if spec.contains('$') || spec.contains('*') || name.contains('{') {
+                    return None;
+                }
+                let name = name.trim();
+                let arg = if name.is_empty() {
+                    implicit += 1;
+                    SlotArg::Position(implicit - 1)
+                } else if let Ok(n) = name.parse::<usize>() {
+                    SlotArg::Position(n)
+                } else {
+                    SlotArg::Name(name.trim_start_matches("r#").to_string())
+                };
+                pieces.push(Piece::Slot(arg));
+                i = close + 1;
+            }
+            '}' => return None,
+            c => {
+                pieces.push(Piece::Char(c));
+                i += 1;
+            }
+        }
+    }
+    let touches = |piece: Option<&Piece>| match piece {
+        None => false,
+        Some(Piece::Slot(_)) => true,
+        Some(Piece::Char(c)) => !(c.is_whitespace() || "(),;=<>+-*/%|&!~^".contains(*c)),
+    };
+    let opens: Vec<Open> = (0..pieces.len())
+        .map(|at| Open {
+            start: touches(at.checked_sub(1).and_then(|before| pieces.get(before))),
+            end: touches(pieces.get(at + 1)),
+        })
+        .collect();
+    Some(
+        pieces
+            .into_iter()
+            .zip(opens)
+            .filter_map(|(piece, open)| match piece {
+                Piece::Slot(arg) => Some(Slot { arg, open }),
+                Piece::Char(_) => None,
+            })
+            .collect(),
+    )
+}
+
+/// 형식 매크로의 이름 붙은 인자(`name = expr`)면 그 이름.
+fn named_argument(arg: &TokenStream) -> Option<String> {
+    let mut tokens = arg.clone().into_iter();
+    let (TokenTree::Ident(name), TokenTree::Punct(eq)) = (tokens.next()?, tokens.next()?) else {
+        return None;
+    };
+    (eq.as_char() == '=' && eq.spacing() == proc_macro2::Spacing::Alone)
+        .then(|| name.to_string().trim_start_matches("r#").to_string())
 }
 
 /// `format!` 계열인가 — 첫 인자(형식 문자열)가 결과 문자열의 처음과 끝이 되는 매크로다.
