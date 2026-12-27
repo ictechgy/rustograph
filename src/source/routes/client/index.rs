@@ -7,7 +7,7 @@
 //! `Lazy`·`LazyLock`·`OnceLock`·`Result`)은 벗긴다 — 수신자가 reqwest 클라이언트인지
 //! 가리는 데 필요한 만큼만 본다.
 
-use super::super::common::{is_test_item, str_lit, Ctx, Imports};
+use super::super::common::{is_test_item, is_unconditional, str_lit, Ctx, Imports};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -35,8 +35,13 @@ pub(super) struct ConstInfo {
     pub ty: &'static syn::Type,
     pub self_ty: Option<String>,
     /// 값을 하나로 정할 수 없다 — `#[cfg]`로 갈린 동명 선언의 값이 다르거나
-    /// `static mut`다. 마지막 선언의 값을 확정하면 다른 조건·실행 시점에서 틀린다.
+    /// `static mut`다. 마지막 선언의 값을 확정하면 다른 조건·실행 시점에서 틀린다. 선언이 하나뿐이고
+    /// 조건부일 때, 조건부 선언 옆에 같은 이름의 임포트 대안이 있을 때도 그렇다([`Index::build`]가 닫는다).
     pub unstable: bool,
+    /// 테스트가 아닌 선언 수.
+    decls: usize,
+    /// 테스트가 아닌 모든 빌드에 있는 선언이 하나라도 있는가.
+    covered: bool,
 }
 
 /// 타입 별칭 하나(`type BillingClient = ApiClient;`).
@@ -102,18 +107,30 @@ impl Index {
         }
         for krate in krates {
             for module in ctx.crate_modules(krate) {
-                for (_, items) in ctx.parts.module_items(&module) {
+                for (_, items, in_all_builds) in ctx.parts.module_bundles(&module) {
                     for item in items {
-                        index.add_item(ctx, &module, item);
+                        index.add_item(ctx, &module, item, in_all_builds);
                     }
                 }
             }
+        }
+        // 일부 빌드에만 있는 이름은 값을 확정하지 않는다. `#[cfg(windows)] const ALT` 하나뿐이면 windows 밖에서
+        // 그 이름이 무엇인지 증명하지 못하고, 옆에 `#[cfg(not(windows))] use defaults::ALT;`가 있으면 그 빌드의
+        // 값은 다른 크레이트의 것이다. 조건부 선언 여럿이 같은 리터럴이면(대안 임포트 없이) 그대로 확정한다.
+        for (id, c) in &mut index.consts {
+            if c.covered {
+                continue;
+            }
+            let alternative = c.self_ty.is_none() && ctx.has_import_alternative(id);
+            c.unstable |= c.decls < 2 || alternative;
         }
         index
     }
 
     /// 모듈 수준 아이템 하나를 색인에 넣는다.
-    fn add_item(&mut self, ctx: &Ctx, module: &str, item: &'static syn::Item) {
+    ///
+    /// `in_all_builds`는 아이템이 놓인 묶음이 테스트가 아닌 모든 빌드에 있는가다(`Parts::module_bundles`).
+    fn add_item(&mut self, ctx: &Ctx, module: &str, item: &'static syn::Item, in_all_builds: bool) {
         match item {
             syn::Item::Struct(s) if !is_test_item(&s.attrs) => {
                 let fields = match &s.fields {
@@ -147,26 +164,34 @@ impl Index {
             syn::Item::Const(c) if !is_test_item(&c.attrs) => self.insert_const(
                 format!("{module}::{}", c.ident),
                 module,
-                &c.expr,
-                &c.ty,
+                (&c.expr, &c.ty),
                 None,
                 false,
+                in_all_builds && is_unconditional(&c.attrs),
             ),
             syn::Item::Static(s) if !is_test_item(&s.attrs) => self.insert_const(
                 format!("{module}::{}", s.ident),
                 module,
-                &s.expr,
-                &s.ty,
+                (&s.expr, &s.ty),
                 None,
                 matches!(s.mutability, syn::StaticMutability::Mut(_)),
+                in_all_builds && is_unconditional(&s.attrs),
             ),
-            syn::Item::Impl(i) if !is_test_item(&i.attrs) => self.add_impl(ctx, module, i),
+            syn::Item::Impl(i) if !is_test_item(&i.attrs) => {
+                self.add_impl(ctx, module, i, in_all_builds && is_unconditional(&i.attrs));
+            }
             _ => {}
         }
     }
 
     /// impl 블록의 메서드와 연관 상수를 넣는다.
-    fn add_impl(&mut self, ctx: &Ctx, module: &str, i: &'static syn::ItemImpl) {
+    fn add_impl(
+        &mut self,
+        ctx: &Ctx,
+        module: &str,
+        i: &'static syn::ItemImpl,
+        in_all_builds: bool,
+    ) {
         let Some(self_ty) = self.resolve_type(ctx, module, None, &i.self_ty) else {
             return;
         };
@@ -186,26 +211,29 @@ impl Index {
                 syn::ImplItem::Const(c) if !is_test_item(&c.attrs) => self.insert_const(
                     format!("{self_ty}::{}", c.ident),
                     module,
-                    &c.expr,
-                    &c.ty,
+                    (&c.expr, &c.ty),
                     Some(self_ty.clone()),
                     false,
+                    in_all_builds && is_unconditional(&c.attrs),
                 ),
                 _ => {}
             }
         }
     }
 
+    /// 선언 하나(초기식과 타입)를 넣는다. `unconditional`은 그 선언이 테스트가 아닌 모든 빌드에 있는가다.
     fn insert_const(
         &mut self,
         id: String,
         module: &str,
-        expr: &'static syn::Expr,
-        ty: &'static syn::Type,
+        (expr, ty): (&'static syn::Expr, &'static syn::Type),
         self_ty: Option<String>,
         mutable: bool,
+        unconditional: bool,
     ) {
         if let Some(prev) = self.consts.get_mut(&id) {
+            prev.decls += 1;
+            prev.covered |= unconditional;
             // 같은 ID의 선언이 또 있다(`#[cfg]`로 갈림) — 둘 다 같은 문자열 리터럴일 때만
             // 값이 하나다.
             let same = match (str_lit(prev.expr), str_lit(expr)) {
@@ -223,6 +251,8 @@ impl Index {
                 ty,
                 self_ty,
                 unstable: mutable,
+                decls: 1,
+                covered: unconditional,
             },
         );
     }

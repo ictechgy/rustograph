@@ -24,7 +24,7 @@ use super::scope::{Looked, Scopes, Slot};
 use super::template::{render, Seg};
 use crate::harvest::path_segments;
 use proc_macro2::Span;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use syn::punctuated::Punctuated;
@@ -160,7 +160,7 @@ pub(super) fn extract(ctx: &Ctx, krate: &str, out: &mut Output) {
         .filter(|(id, _)| !ev.registered.contains(*id))
         .map(|(id, regs)| (id.clone(), regs.clone()))
         .collect();
-    for (id, regs) in &unregistered {
+    for (_, regs) in &unregistered {
         for reg in regs {
             emit.resource_decls(
                 std::slice::from_ref(&reg.path),
@@ -173,7 +173,7 @@ pub(super) fn extract(ctx: &Ctx, krate: &str, out: &mut Output) {
                 &JPath::Dyn(reg.loc.clone()),
                 Normalize::None,
                 None,
-                Some(Handler::Usr(id.clone())),
+                reg.usr.clone().map(Handler::Usr),
             );
         }
     }
@@ -227,6 +227,10 @@ struct MacroReg {
     loc: Loc,
     methods: Option<BTreeSet<String>>,
     narrowed: bool,
+    /// 이 매크로가 붙은 함수 정의의 그래프 정점([`Ctx::site_vertex`]). 표의 키는 논리 이름(`모듈::이름`)이라
+    /// `#[cfg]`로 갈린 모듈·함수에서는 정점 ID(`api::@..::h`)와 다르다 — 논리 이름을 `symbol.usr`로 내면
+    /// `reach --roots-from`이 그 루트를 찾지 못한다. 정점을 찾지 못하면 usr 없이 낸다.
+    usr: Option<String>,
 }
 
 /// 라우트 하나 — 라우트 수준 가드와 핸들러.
@@ -295,6 +299,34 @@ struct Acc {
     marked: BTreeSet<u32>,
     /// 팩토리 함수가 돌려준 App이고 호출 지점이 복사해 갔다 — 따로 내지 않는다.
     instantiated: bool,
+    /// 가지마다 다른 App을 합친 누적기면 든 등록의 ID(`Rc` 주소) — 같은 등록을 두 번 싣지 않는 색인이다.
+    /// 합친 누적기에만 있고, 그 뒤의 등록은 [`Acc::push`]가 함께 올린다.
+    ids: Option<HashSet<*const Svc>>,
+}
+
+impl Acc {
+    /// 등록 하나를 잇는다 — 합친 누적기면 색인에도 올린다.
+    fn push(&mut self, svc: Rc<Svc>) {
+        if let Some(ids) = &mut self.ids {
+            ids.insert(Rc::as_ptr(&svc));
+        }
+        self.services.push(svc);
+    }
+
+    /// 다른 누적기의 등록 가운데 아직 없는 것만 잇는다. 목록을 훑어 찾으면 분기가 이어질 때마다
+    /// (합친 등록 수 × 새 등록 수)를 다시 비교한다 — 색인으로 등록마다 한 번만 본다.
+    fn absorb(&mut self, services: &[Rc<Svc>]) {
+        let mut ids = self
+            .ids
+            .take()
+            .unwrap_or_else(|| self.services.iter().map(Rc::as_ptr).collect());
+        for svc in services {
+            if ids.insert(Rc::as_ptr(svc)) {
+                self.services.push(svc.clone());
+            }
+        }
+        self.ids = Some(ids);
+    }
 }
 
 /// 평가 값.
@@ -474,7 +506,7 @@ impl Flow for Eval<'_> {
         });
         let loc = self.loc(m.span());
         for k in touched {
-            self.accs[k].services.push(Rc::new(Svc::Unknown {
+            self.accs[k].push(Rc::new(Svc::Unknown {
                 loc: loc.clone(),
                 what: "a macro the analyzer could not parse".to_string(),
             }));
@@ -574,7 +606,10 @@ impl<'a> Eval<'a> {
                 continue;
             }
             match parse_macro(site, attr, verb) {
-                Ok(reg) => regs.push(reg),
+                Ok(mut reg) => {
+                    reg.usr = self.ctx.site_vertex(site);
+                    regs.push(reg);
+                }
                 Err(why) => self.out_gaps.push(super::common::Gap {
                     prefix: "route-coverage:",
                     text: format!("route macro on {} {why}", site.id),
@@ -605,11 +640,16 @@ impl<'a> Eval<'a> {
     /// 등록을 받는다. 후보들의 등록을 모은 새 누적기로 잇고 한계를 남긴다. 예전에는 값을 버려 뒤의
     /// `app.route("/always", ..)`가 사실도 한계도 없이 사라졌다. App이 아닌 손잡이가 섞이면 합치지 못한다 —
     /// 그 자리를 `route-coverage:`로 남긴다.
+    ///
+    /// 후보에 이미 합친 누적기가 있으면 새로 만들지 않고 거기에 잇는다. 분기가 이어지는 함수
+    /// (`if a { app = App::new()… } if b { app = App::new()… } …`)에서 분기마다 지금까지의 목록을 통째로
+    /// 복사하면 등록 수의 제곱만큼 일한다 — 앞 목록은 그대로 두고 새 후보의 등록만 옮긴다.
     fn merge_apps(&mut self, present: &[&Val], at: Span) -> Option<Val> {
         let mut candidates: Vec<usize> = Vec::new();
+        let mut listed = BTreeSet::new();
         for value in present {
             match value {
-                Val::App(k) if !candidates.contains(k) => candidates.push(*k),
+                Val::App(k) if listed.insert(*k) => candidates.push(*k),
                 Val::App(_) => {}
                 _ => {
                     let at = self.at(&self.loc(at));
@@ -624,37 +664,41 @@ impl<'a> Eval<'a> {
                 }
             }
         }
-        let merged = self.new_acc(Some(at));
-        for (i, &k) in candidates.iter().enumerate() {
+        let reused = candidates
+            .iter()
+            .copied()
+            .find(|&k| self.accs[k].ids.is_some());
+        let merged = reused.unwrap_or_else(|| self.new_acc(Some(at)));
+        let mut normalize = reused.map(|k| self.accs[k].normalize);
+        for &k in candidates.iter().filter(|&&k| k != merged) {
             // 후보는 합친 App으로 이어진다 — 따로 내면 같은 등록이 두 App의 것이 된다.
             self.accs[k].instantiated = true;
-            let (services, defaults, normalize) = (
-                self.accs[k].services.clone(),
-                self.accs[k].defaults.clone(),
-                self.accs[k].normalize,
-            );
+            // 후보의 목록은 잠깐 꺼냈다가 돌려놓는다 — 복사하지 않고 두 누적기를 함께 본다.
+            let services = std::mem::take(&mut self.accs[k].services);
+            let defaults = std::mem::take(&mut self.accs[k].defaults);
             let acc = &mut self.accs[merged];
-            for service in services {
-                if !acc.services.iter().any(|s| Rc::ptr_eq(s, &service)) {
-                    acc.services.push(service);
+            acc.absorb(&services);
+            // default_service는 App마다 한두 개다 — 색인 없이 새 후보의 것만 견준다.
+            for default in &defaults {
+                if !acc.defaults.contains(default) {
+                    acc.defaults.push(default.clone());
                 }
             }
-            for default in defaults {
-                if !acc.defaults.contains(&default) {
-                    acc.defaults.push(default);
-                }
-            }
-            if i == 0 {
-                acc.normalize = normalize;
-            } else if acc.normalize != normalize {
-                acc.normalize = Normalize::Unknown;
-            }
+            let own = self.accs[k].normalize;
+            normalize = Some(match normalize {
+                Some(seen) if seen != own => Normalize::Unknown,
+                _ => own,
+            });
+            self.accs[k].services = services;
+            self.accs[k].defaults = defaults;
         }
         let loc = self.loc(at);
-        self.accs[merged].services.push(Rc::new(Svc::Unknown {
+        let acc = &mut self.accs[merged];
+        acc.normalize = normalize.unwrap_or_default();
+        acc.absorb(&[Rc::new(Svc::Unknown {
             loc,
             what: "a conditional or repeated registration".to_string(),
-        }));
+        })]);
         Some(Val::App(merged))
     }
 
@@ -678,7 +722,7 @@ impl<'a> Eval<'a> {
             .cloned();
         if let Some(r) = extra {
             if self.accs[k].marked.insert(r.id) {
-                self.accs[k].services.push(Rc::new(Svc::Unknown {
+                self.accs[k].push(Rc::new(Svc::Unknown {
                     loc: r.loc,
                     what: r.what.to_string(),
                 }));
@@ -689,7 +733,9 @@ impl<'a> Eval<'a> {
     /// 누적기에 서비스를 등록한다.
     fn register(&mut self, k: usize, svcs: Vec<Svc>) {
         self.mark_conditional(k);
-        self.accs[k].services.extend(svcs.into_iter().map(Rc::new));
+        for svc in svcs {
+            self.accs[k].push(Rc::new(svc));
+        }
     }
 
     fn register_unknown(&mut self, k: usize, span: Span, what: &str) {
@@ -1466,6 +1512,7 @@ fn parse_macro(
         loc,
         methods: Some(methods),
         narrowed,
+        usr: None,
     })
 }
 
@@ -1552,7 +1599,7 @@ impl Emit<'_, '_> {
                             prefix,
                             normalize,
                             idx,
-                            Some(Handler::Usr(id.clone())),
+                            reg.usr.clone().map(Handler::Usr),
                         );
                     }
                 }

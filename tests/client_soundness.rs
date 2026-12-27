@@ -788,3 +788,311 @@ fn wrapper_services_follow_the_document_service_rule() {
         .expect("an unsafe document service");
     assert!(err.contains("service must be a non-blank name"), "{err}");
 }
+
+/// 테스트 전용 문장은 `tests: excluded`인 문서에 없다. `#[cfg(test)] let url = ..;`을 묶으면 테스트 값이 운영
+/// `url`을 가려 운영 빌드에 없는 `/fixture`가 사실로 나가고, 그 초기식의 요청도 함께 나갔다. 조건을 증명하지
+/// 못한 `let`(`#[cfg(unix)]`)은 이름을 가리되 어느 값도 확정하지 않는다.
+#[test]
+fn test_only_statements_are_not_read() {
+    let src = r#"
+pub async fn shadowed() {
+    let url = "https://prod.test/live";
+    #[cfg(test)]
+    let url = "https://mock.test/fixture";
+    let _ = reqwest::get(url).await;
+}
+pub async fn initializer() {
+    #[cfg(test)]
+    let _fixture = reqwest::get("https://mock.test/disabled").await;
+    #[cfg(test)]
+    reqwest::get("https://mock.test/statement").await;
+    #[cfg(test)]
+    {
+        let _ = reqwest::get("https://mock.test/block").await;
+    }
+    let _ = reqwest::get("https://prod.test/kept").await;
+}
+pub async fn conditional() {
+    let url = "https://prod.test/outer";
+    #[cfg(unix)]
+    let url = "https://u.test/unix";
+    let _ = reqwest::get(url).await;
+}
+pub async fn proven() {
+    #[cfg(not(test))]
+    let url = "https://prod.test/proven";
+    let _ = reqwest::get(url).await;
+}
+"#;
+    let c = Crate::new("test-stmt", src);
+    let doc = c.doc(None);
+    let r = rows(&doc);
+    let text = doc["facts"].to_string();
+    for absent in ["mock.test", "/fixture", "/disabled", "/statement", "/block"] {
+        assert!(!text.contains(absent), "{absent}: {r:#?}");
+    }
+    assert!(has(&r, "shadowed", "GET", "/live", "root"), "{r:#?}");
+    assert_eq!(of(&r, "initializer").len(), 1, "{r:#?}");
+    assert!(has(&r, "initializer", "GET", "/kept", "root"), "{r:#?}");
+    assert!(has(&r, "proven", "GET", "/proven", "root"), "{r:#?}");
+    let conditional = of(&r, "conditional");
+    assert_eq!(conditional.len(), 1, "{r:#?}");
+    assert!(
+        conditional[0].2.starts_with("DYN:"),
+        "neither the unix value nor the outer value is proven: {r:#?}"
+    );
+}
+
+/// 모듈·연관 상수와 static도 조건을 증명할 때만 값이 된다. `#[cfg(windows)] const ALT` 옆의
+/// `#[cfg(not(windows))] use defaults::ALT;`에서 한쪽을 고르면 다른 타깃의 요청이 사실이 되고, 하나뿐인
+/// `#[cfg(unix)]` 선언도 함수 안에 둘 때와 같이 확정하지 않는다. 같은 리터럴로 갈린 선언과
+/// `#[cfg(not(test))]`는 확정한다. 선언 순서와 무관하다.
+#[test]
+fn module_cfg_constants_are_not_folded_without_proof() {
+    let konst = "#[cfg(windows)]\nconst ALT: &str = \"https://win.test/win\";\n#[cfg(windows)]\nconst EXT: &str = \"https://win.test/ext\";\n";
+    let uses = "#[cfg(not(windows))]\nuse defaults::ALT;\n#[cfg(not(windows))]\nuse serde::EXT;\n";
+    for (first, second) in [(konst, uses), (uses, konst)] {
+        let src = format!(
+            r#"
+{first}{second}
+mod defaults {{ pub const ALT: &str = "https://prod.test/live"; }}
+pub async fn fallback() {{ let _ = reqwest::get(ALT).await; }}
+pub async fn external() {{ let _ = reqwest::get(EXT).await; }}
+
+#[cfg(unix)]
+const SINGLE: &str = "https://u.test/single";
+pub async fn single() {{ let _ = reqwest::get(SINGLE).await; }}
+
+#[cfg(unix)]
+static SINGLE_STATIC: &str = "https://u.test";
+pub async fn single_static() {{ let _ = reqwest::get(format!("{{SINGLE_STATIC}}/s")).await; }}
+
+pub struct Api;
+impl Api {{
+    #[cfg(unix)]
+    const BASE: &str = "https://u.test/assoc";
+    pub async fn assoc(&self) {{ let _ = reqwest::get(Self::BASE).await; }}
+}}
+
+#[cfg(unix)]
+const SAME: &str = "https://same.test/same";
+#[cfg(windows)]
+const SAME: &str = "https://same.test/same";
+pub async fn same() {{ let _ = reqwest::get(SAME).await; }}
+
+#[cfg(not(test))]
+const PROVEN: &str = "https://prod.test/proven";
+pub async fn proven() {{ let _ = reqwest::get(PROVEN).await; }}
+"#
+        );
+        let c = Crate::new("module-cfg", &src);
+        let doc = c.doc(None);
+        let r = rows(&doc);
+        let text = doc["facts"].to_string();
+        for host in ["win.test", "u.test", "/live"] {
+            assert!(!text.contains(host), "{host} is not proven: {r:#?}");
+        }
+        for name in ["fallback", "external", "single", "single_static", "assoc"] {
+            assert_eq!(of(&r, name).len(), 1, "{name} is still reported: {r:#?}");
+            assert!(
+                of(&r, name)
+                    .iter()
+                    .all(|row| row.3 == "base" || row.2.starts_with("DYN:")),
+                "{name}: {r:#?}"
+            );
+        }
+        assert!(has(&r, "same", "GET", "/same", "root"), "{r:#?}");
+        assert!(has(&r, "proven", "GET", "/proven", "root"), "{r:#?}");
+        let l = limitations(&doc);
+        assert!(
+            l.iter()
+                .any(|x| x.starts_with("route-call-coverage:") && x.contains("cfg-dependent")),
+            "{l:#?}"
+        );
+    }
+}
+
+/// 블록의 항목은 적힌 순서와 무관하게 서로를 본다 — `const TARGET: &str = URL;` 뒤에 적힌 지역 `URL`이 그
+/// 초기식의 `URL`이다. 적힌 순서대로 묶으며 평가하면 바깥 모듈의 `/module`이 실제 값을 대신했다. 조건부 지역
+/// `URL`이면 어느 값도 확정하지 않는다.
+#[test]
+fn local_constants_see_later_items_of_the_same_block() {
+    let src = r#"
+const URL: &str = "https://module.test/module";
+
+pub async fn forward_conditional() {
+    const TARGET: &str = URL;
+    #[cfg(unix)]
+    const URL: &str = "https://local.test/local";
+    let _ = reqwest::get(TARGET).await;
+}
+pub async fn forward_plain() {
+    const TARGET: &str = URL;
+    const URL: &str = "https://local.test/plain";
+    let _ = reqwest::get(TARGET).await;
+}
+pub async fn backward() {
+    const URL: &str = "https://local.test/backward";
+    const TARGET: &str = URL;
+    let _ = reqwest::get(TARGET).await;
+}
+pub async fn outer() {
+    const TARGET: &str = URL;
+    let _ = reqwest::get(TARGET).await;
+}
+"#;
+    let c = Crate::new("local-forward", src);
+    let doc = c.doc(None);
+    let r = rows(&doc);
+    let conditional = of(&r, "forward_conditional");
+    assert_eq!(conditional.len(), 1, "{r:#?}");
+    assert!(
+        conditional[0].3 == "base" || conditional[0].2.starts_with("DYN:"),
+        "{r:#?}"
+    );
+    assert!(has(&r, "forward_plain", "GET", "/plain", "root"), "{r:#?}");
+    assert!(has(&r, "backward", "GET", "/backward", "root"), "{r:#?}");
+    assert!(has(&r, "outer", "GET", "/module", "root"), "{r:#?}");
+    assert_eq!(
+        r.iter().filter(|row| row.2 == "/module").count(),
+        1,
+        "only `outer` reads the module constant: {r:#?}"
+    );
+}
+
+/// 값 이름과 블록 `use`는 같은 깊이 기준으로 안쪽부터 찾는다 — 더 안쪽 블록의 `use crate::send;`는 바깥
+/// 매개변수 `send`를 가린다. 값 스택만 따로 보면 루트의 래퍼를 부르는 호출이 지역 호출로 빠졌다. 반대로 더
+/// 안쪽의 `let`은 바깥 블록의 `use`를 가린다.
+#[test]
+fn inner_block_imports_shadow_outer_parameters() {
+    let src = r#"
+pub fn send(_path: &str) {}
+pub fn param_then_use(send: fn(&str)) {
+    {
+        use crate::send;
+        send("/nearer");
+    }
+}
+pub fn param_only(send: fn(&str)) { send("/param"); }
+pub fn use_then_let() {
+    use crate::send;
+    let send = |_: &str| {};
+    send("/closure");
+}
+pub fn let_then_inner_use() {
+    let send = |_: &str| {};
+    {
+        use crate::send;
+        send("/inner");
+    }
+    send("/outer-closure");
+}
+pub fn use_then_inner_let() {
+    use crate::send;
+    {
+        let send = |_: &str| {};
+        send("/inner-closure");
+    }
+    send("/after");
+}
+"#;
+    let wrappers = r#"{"format":"http-wrappers","version":1,"wrappers":[
+        {"language":"rust","kind":"function","owner":"app","name":"send","pathArg":{"index":0},"defaultMethod":"POST","pathAnchor":"root"}
+    ]}"#;
+    let c = Crate::new("scope-depth", src);
+    let doc = c.doc(Some(wrappers));
+    let r = rows(&doc);
+    assert!(
+        has(&r, "param_then_use", "POST", "/nearer", "root"),
+        "{r:#?}"
+    );
+    assert!(
+        has(&r, "let_then_inner_use", "POST", "/inner", "root"),
+        "{r:#?}"
+    );
+    assert!(
+        has(&r, "use_then_inner_let", "POST", "/after", "root"),
+        "{r:#?}"
+    );
+    for name in ["param_only", "use_then_let"] {
+        assert!(of(&r, name).is_empty(), "{name} calls a local: {r:#?}");
+    }
+    assert_eq!(r.len(), 3, "{r:#?}");
+}
+
+/// 가변 참조를 이름 하나로 옮겨 받아도 그 이름은 같은 필드를 가리킨다 — `let alias = self; let Api { base } =
+/// alias; base.pop();` 뒤의 요청은 바뀐 값으로 간다. 별칭을 잊으면 바뀌기 전 `/old-…`가 사실로 남았다.
+/// 공유 참조의 별칭과 읽기만 하는 쓰임은 여전히 값을 지킨다.
+#[test]
+fn fields_changed_through_reference_aliases_are_not_folded() {
+    let src = r#"
+use reqwest::get;
+
+pub struct Api { base: String }
+impl Api {
+    pub fn new() -> Api { Api { base: "https://h.test/old-alias".to_owned() } }
+    pub fn trim(&mut self) { let alias = self; let Api { base } = alias; base.pop(); }
+    pub fn call(&self) { let _ = get(&format!("{}/x", self.base)); }
+}
+
+pub struct Reborrow { base: String }
+impl Reborrow {
+    pub fn new() -> Reborrow { Reborrow { base: "https://h.test/old-reborrow".to_owned() } }
+    pub fn trim(&mut self) { let alias = &mut *self; let Reborrow { base } = alias; base.pop(); }
+    pub fn call(&self) { let _ = get(&format!("{}/x", self.base)); }
+}
+
+pub struct Typed { base: String }
+impl Typed {
+    pub fn new() -> Typed { Typed { base: "https://h.test/old-typed".to_owned() } }
+    pub fn call(&self) { let _ = get(&format!("{}/x", self.base)); }
+}
+pub fn trim_typed(source: fn() -> &'static mut Typed) {
+    let alias: &mut Typed = source();
+    let Typed { base } = alias;
+    base.clear();
+}
+
+pub struct Chain { base: String }
+impl Chain {
+    pub fn new() -> Chain { Chain { base: "https://h.test/old-chain".to_owned() } }
+    pub fn trim(&mut self) { let a = self; let b = a; match b { Chain { base } => base.clear() } }
+    pub fn call(&self) { let _ = get(&format!("{}/x", self.base)); }
+}
+
+pub struct SharedAlias { base: String }
+impl SharedAlias {
+    pub fn new() -> SharedAlias { SharedAlias { base: "https://h.test/shared-alias".to_owned() } }
+    pub fn peek(&self) -> usize { let alias = self; let SharedAlias { base } = alias; base.len() }
+    pub fn call(&self) { let _ = get(&format!("{}/x", self.base)); }
+}
+
+pub struct ReadAlias { base: String, hits: u32 }
+impl ReadAlias {
+    pub fn new() -> ReadAlias { ReadAlias { base: "https://h.test/read-alias".to_owned(), hits: 0 } }
+    pub fn count(&mut self) -> usize {
+        let alias = self;
+        let ReadAlias { base, hits } = alias;
+        *hits += 1;
+        base.len()
+    }
+    pub fn call(&self) { let _ = get(&format!("{}/x", self.base)); }
+}
+"#;
+    let c = Crate::new("alias", src);
+    let doc = c.doc(None);
+    let r = rows(&doc);
+    assert!(!r.iter().any(|x| x.2.contains("old")), "{r:#?}");
+    let calls = of(&r, "call");
+    assert_eq!(calls.len(), 6, "{r:#?}");
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|x| x.2 == "/x" && x.3 == "base")
+            .count(),
+        4,
+        "the four changed fields keep only the suffix: {r:#?}"
+    );
+    assert!(has(&r, "call", "GET", "/shared-alias/x", "root"), "{r:#?}");
+    assert!(has(&r, "call", "GET", "/read-alias/x", "root"), "{r:#?}");
+}

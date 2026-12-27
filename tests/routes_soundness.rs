@@ -847,6 +847,38 @@ pub fn chosen(debug: bool) {{
     limited(&d, "a conditional or repeated registration");
 }
 
+/// 분기가 이어져도 합친 App은 하나다 — 분기마다 지금까지의 등록을 새 App으로 복사해 견주지 않는다. 등록은
+/// 한 번씩만 나오고 모두 같은 order group이다.
+#[test]
+fn actix_repeated_branch_reassignments_share_one_app() {
+    const BRANCHES: usize = 400;
+    let mut src = String::from(ACTIX_HEAD);
+    src.push_str(
+        "pub fn build(flags: &[bool]) {\n    let mut app = App::new().route(\"/base\", web::get().to(h));\n",
+    );
+    for n in 0..BRANCHES {
+        src.push_str(&format!(
+            "    if flags[{n}] {{ app = App::new().route(\"/r{n}\", web::get().to(h)); }}\n"
+        ));
+    }
+    src.push_str("    let app = app.route(\"/always\", web::get().to(h));\n    drop(app);\n}\n");
+    let started = std::time::Instant::now();
+    let d = actix("actixbranches", &src);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(60),
+        "took {:?}",
+        started.elapsed()
+    );
+    let r = rows(&d);
+    assert_eq!(r.len(), BRANCHES + 2, "{r:#?}");
+    let group = group_of(&d, "/always");
+    for channel in ["/base", "/r0", "/r199", "/r399"] {
+        has(&d, &format!("GET {channel} root strict app::h"));
+        assert_eq!(group_of(&d, channel), group, "{channel}");
+    }
+    limited(&d, "a conditional or repeated registration");
+}
+
 /// `ServiceConfig`는 넘긴 인자 위치의 매개변수로 따라가고, 설정 함수 본문의 `let`·
 /// `unsafe`·`loop`·별칭을 읽는다(Astra M04, Opus H4).
 #[test]
@@ -1060,4 +1092,130 @@ fn blank_client_service_is_a_usage_error() {
         );
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 모듈 수준 상수도 조건을 증명할 때만 경로가 된다 — 함수 안의 상수와 같은 규칙이다. `#[cfg(windows)] const
+/// PATH` 옆 `#[cfg(not(windows))] use defaults::PATH;`에서 상수 표에 있는 쪽만 고르면 unix에서 `/prod`로
+/// 등록되는 라우트가 `/win`으로 확정됐고, 하나뿐인 `#[cfg(unix)]` 선언도 모듈에 두면 확정됐다. 같은 리터럴로
+/// 갈린 선언과 `#[cfg(not(test))]`는 확정한다. 선언 순서와 무관하다.
+#[test]
+fn module_cfg_constants_are_not_folded_without_proof() {
+    let konst = "#[cfg(windows)]\nconst PATH: &str = \"/win\";\n#[cfg(windows)]\nconst EXT: &str = \"/win-ext\";\n";
+    let uses = "#[cfg(not(windows))]\nuse defaults::PATH;\n#[cfg(not(windows))]\nuse axum::EXT;\n";
+    for (tag, first, second) in [("modcfg", konst, uses), ("modcfgrev", uses, konst)] {
+        let d = axum(
+            tag,
+            &format!(
+                r#"{AXUM_HEAD}
+{first}{second}
+mod defaults {{ pub const PATH: &str = "/prod"; }}
+#[cfg(unix)]
+const SINGLE: &str = "/single-unix";
+#[cfg(unix)]
+const SAME: &str = "/same";
+#[cfg(windows)]
+const SAME: &str = "/same";
+#[cfg(not(test))]
+const PROVEN: &str = "/proven";
+pub async fn run() {{
+    let app = Router::new()
+        .route(PATH, get(h))
+        .route(EXT, get(h))
+        .route(SINGLE, get(h))
+        .route(SAME, get(h))
+        .route(PROVEN, get(h));
+    axum::serve(listener(), app).await;
+}}
+"#
+            ),
+        );
+        for channel in ["/win", "/win-ext", "/prod", "/single-unix"] {
+            lacks_channel(&d, channel);
+        }
+        has(&d, "GET /same root strict app::h");
+        has(&d, "GET /proven root strict app::h");
+        let r = rows(&d);
+        assert_eq!(
+            r.iter().filter(|x| x.contains(" dynamic")).count(),
+            3,
+            "{tag}: {r:#?}"
+        );
+        limited(&d, "route-coverage: a route path at");
+    }
+}
+
+/// 사실의 `symbol.usr`은 그래프에 실제로 있는 정점이다. `#[cfg]`로 갈린 같은 이름의 모듈에서는 정점 ID가 선언마다
+/// 따로라(`api::@..::h`) 매크로 핸들러의 논리 이름 `app::api::h`를 그대로 내면 `reach --roots-from`이 루트를 찾지
+/// 못하고 종료 64로 끝났다. 운영 선언의 `/live`만 남고 그 usr은 수확한 그래프의 정점이다. 선언 순서와 무관하다.
+#[test]
+fn actix_macro_handlers_in_cfg_split_modules_name_a_real_vertex() {
+    let prod = "#[cfg(not(test))]\nmod api {\n    #[actix_web::get(\"/live\")]\n    pub async fn h() -> &'static str { \"\" }\n}\n";
+    let test = "#[cfg(test)]\nmod api {\n    #[actix_web::get(\"/fixture\")]\n    pub async fn h() -> &'static str { \"\" }\n}\n";
+    let rest = "pub fn app() { let _ = actix_web::App::new().service(api::h); }\n";
+    for (tag, first, second) in [("actixsplit", prod, test), ("actixsplitrev", test, prod)] {
+        let dir = temp_crate(
+            tag,
+            &[("actix-web", "4.15.0")],
+            &format!("{first}{second}{rest}"),
+        );
+        // 서빙 문서에서 reach까지 CLI 그대로 잇는다 — 문서를 만든 쪽과 읽는 쪽이 같은 ID를 써야 한다.
+        let cli = |args: &[&str]| {
+            let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = rustograph::cli::run(&argv, &mut out, &mut err);
+            (
+                code,
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            )
+        };
+        let at = dir.to_str().unwrap();
+        let (code, served, err) = cli(&["routes", "--role", "server", "--dir", at]);
+        assert_eq!(code, 0, "{tag}: {err}");
+        let facts_path = dir.join("server.json");
+        std::fs::write(&facts_path, &served).unwrap();
+        let (reach_code, reached, reach_err) = cli(&[
+            "reach",
+            "--dir",
+            at,
+            "--roots-from",
+            facts_path.to_str().unwrap(),
+        ]);
+        let graph = rustograph::source::load(
+            &dir,
+            &rustograph::source::Options {
+                symbol_level: true,
+                ..Default::default()
+            },
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let d: Value = serde_json::from_str(&served).expect("routes document is JSON");
+        let graph = graph.expect("graph");
+        lacks_channel(&d, "/fixture");
+        let facts = d["facts"].as_array().unwrap();
+        assert_eq!(facts.len(), 1, "{tag}: {:#?}", rows(&d));
+        assert_eq!(facts[0]["channel"], "/live", "{tag}");
+        let usr = facts[0]
+            .pointer("/symbol/usr")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("{tag}: the handler has a symbol: {:#?}", rows(&d)));
+        assert!(
+            usr.starts_with("app::api::@") && usr.ends_with("::h"),
+            "{tag}: {usr}"
+        );
+        let vertex = graph
+            .vertices
+            .iter()
+            .find(|v| v.id == usr)
+            .unwrap_or_else(|| panic!("{tag}: {usr} is a vertex of the harvested graph"));
+        assert_eq!(vertex.cfg.as_deref(), Some("not (test)"), "{tag}");
+        assert_eq!(reach_code, 0, "{tag}: {reach_err}");
+        let reached: Value = serde_json::from_str(&reached).expect("traversal document is JSON");
+        assert_eq!(reached["roots"][0]["id"], usr, "{tag}: {reached:#}");
+        assert!(
+            reached["roots"][0].get("symbol").is_some(),
+            "{tag}: {reached:#}"
+        );
+        assert_eq!(reached["truncated"], false, "{tag}: {reached:#}");
+    }
 }

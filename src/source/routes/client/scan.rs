@@ -5,7 +5,7 @@
 //! 호출 사실을 낸다. 해석은 구문 수준이다 — 증명하지 못한 값은 [`Origin`]을 단
 //! 값 조각으로 남고, 조립 규칙(`compose`)이 dynamic으로 판정한다.
 
-use super::super::common::{is_test_item, local_const_decls, Ctx, Imports, Loc};
+use super::super::common::{is_test_item, is_unconditional, local_const_decls, Ctx, Imports, Loc};
 use super::super::compose::{Origin, Outcome, PathAnchor, Piece, UrlVal};
 use super::super::flow::{is_select, SelectArms};
 use super::super::wrappers::{self, ArgValue, CallArg, Wrapper, WrapperKind};
@@ -423,6 +423,16 @@ struct Binding {
     ty: Option<String>,
 }
 
+impl Binding {
+    /// 이름은 묶였지만 값은 모른다.
+    fn unknown(ty: Option<String>) -> Binding {
+        Binding {
+            val: Val::unknown(),
+            ty,
+        }
+    }
+}
+
 /// 어휘 스코프 스택 — 블록마다 값 이름과 블록 안의 `use`를 든다.
 #[derive(Default)]
 struct Env {
@@ -461,11 +471,7 @@ impl Env {
 
     /// 값을 모르는 조건부 지역 상수 `name`을 가장 안쪽 스코프에 묶는다.
     fn bind_cfg_split(&mut self, name: String, ty: Option<String>) {
-        let b = Binding {
-            val: Val::unknown(),
-            ty,
-        };
-        self.bind(name.clone(), b);
+        self.bind(name.clone(), Binding::unknown(ty));
         if let Some(split) = self.cfg_split.last_mut() {
             split.insert(name);
         }
@@ -490,18 +496,36 @@ impl Env {
         }
     }
 
+    /// 값 이름 `name`의 가장 안쪽 바인딩 — 값 이름과 블록 `use`를 같은 깊이 기준으로 안쪽부터 찾는다.
+    ///
+    /// 값 스택만 따로 훑으면 바깥 매개변수 `send: fn(&str)`가 더 안쪽 블록의 `use crate::send;`를 가린 것으로
+    /// 읽혀, 실제로는 루트의 래퍼를 부르는 `send("/x")`가 지역 호출로 빠진다. 같은 깊이에서는 값이 먼저다
+    /// (`let`은 같은 블록의 `use`를 그 뒤 문장에서 가린다).
     fn get(&self, name: &str) -> Option<&Binding> {
-        self.scopes.iter().rev().find_map(|s| s.get(name))
+        for (scope, uses) in self.scopes.iter().zip(&self.uses).rev() {
+            if let Some(b) = scope.get(name) {
+                return Some(b);
+            }
+            if uses.binding(name).is_some() {
+                return None;
+            }
+        }
+        None
     }
 
-    /// 경로의 첫 이름이 블록 안의 `use`에 묶였으면 펼친 경로.
+    /// 경로의 첫 이름이 블록 안의 `use`에 묶였으면 펼친 경로. 한 세그먼트 경로는 값 이름공간도 본다 —
+    /// 더 안쪽의 `let`·매개변수가 바깥 블록의 `use`를 가린다([`Env::get`]과 같은 깊이 기준).
     fn local_use(&self, segs: &[String]) -> Option<Vec<String>> {
         let first = segs.first()?;
-        self.uses
-            .iter()
-            .rev()
-            .find(|u| u.binding(first).is_some())
-            .map(|u| u.expand(segs))
+        for (scope, uses) in self.scopes.iter().zip(&self.uses).rev() {
+            if segs.len() == 1 && scope.contains_key(first) {
+                return None;
+            }
+            if uses.binding(first).is_some() {
+                return Some(uses.expand(segs));
+            }
+        }
+        None
     }
 }
 
@@ -624,7 +648,8 @@ impl Scanner<'_, '_> {
 
     /// 패턴이 맞춰 보는 식의 빌림 — 명시적 `&`·`&mut` 말고도, 참조로 받은 이름 그대로면 그 빌림을 따른다.
     /// `self`는 다시 묶을 수 없으니 `&self`면 공유 참조가 확실하다. 다른 이름의 공유 참조는 같은 이름의 지역
-    /// 변수에 가려졌을 수 있어 모르는 것으로 둔다.
+    /// 변수에 가려졌을 수 있어 모르는 것으로 둔다. 가변 참조를 그대로 옮겨 받은 지역 이름(`let alias = self;`)도
+    /// 참조로 받은 이름이다([`Scanner::note_alias`]).
     fn scrutinee_borrow(&self, e: &syn::Expr) -> Borrow {
         let explicit = borrow_of_expr(e);
         if explicit != Borrow::Unknown {
@@ -640,6 +665,30 @@ impl Scanner<'_, '_> {
             Some(Borrow::Mutable) => Borrow::MutableBinding,
             Some(Borrow::Shared) if name == "self" => Borrow::Shared,
             _ => Borrow::Unknown,
+        }
+    }
+
+    /// `let alias = self;`·`let alias = &mut *self;`·`let alias: &mut Api = ..;`처럼 가변 참조를 이름 하나로
+    /// 받으면 그 이름도 가변 참조다 — `let Api { base } = alias; base.pop();`이 원래 필드를 바꾼다. 별칭을 잊으면
+    /// 바뀌기 전 필드 값으로 URL을 확정한다. 별칭의 별칭도 같은 표로 이어진다.
+    fn note_alias(&mut self, l: &syn::Local) {
+        let (pat, annotated) = match &l.pat {
+            syn::Pat::Type(t) => (&*t.pat, borrow_of_type(&t.ty)),
+            other => (other, Borrow::Unknown),
+        };
+        let syn::Pat::Ident(i) = pat else { return };
+        if i.subpat.is_some() || i.by_ref.is_some() {
+            return;
+        }
+        let from_init = l
+            .init
+            .as_ref()
+            .map_or(Borrow::Unknown, |init| self.scrutinee_borrow(&init.expr));
+        if [annotated, from_init]
+            .iter()
+            .any(|b| matches!(b, Borrow::Mutable | Borrow::MutableBinding))
+        {
+            self.ref_params.insert(i.ident.to_string(), Borrow::Mutable);
         }
     }
 
@@ -966,6 +1015,18 @@ impl Scanner<'_, '_> {
                 }
                 return b.val.clone();
             }
+        }
+        // 이름이 `#[cfg]`로 갈린 서로 다른 항목을 가리킬 수 있으면 어느 값도 확정하지 않는다 —
+        // `#[cfg(windows)] const ALT` 옆 `#[cfg(not(windows))] use defaults::ALT;`에서 한쪽을 고르면 다른
+        // 빌드의 요청이 사실이 된다.
+        let canon = self.canon(segs);
+        if self.sh.ctx.is_ambiguous(&self.module, &canon) {
+            self.sh.out.borrow_mut().unstable_consts.insert(format!(
+                "{}::{}",
+                self.module,
+                segs.join("::")
+            ));
+            return Val::unknown();
         }
         match self.resolve_path(segs) {
             Some(id) if self.sh.index.consts.contains_key(&id) => self.eval_const(&id, depth),
@@ -1686,53 +1747,58 @@ impl Scanner<'_, '_> {
     /// 지역 `const`·`static`의 값은 테스트가 아닌 선언이 하나이고 무조건일 때만 확정한다. `#[cfg(unix)]`와
     /// `#[cfg(windows)]`로 갈린 같은 이름의 마지막 선언을 고르면 다른 타깃의 URL이 사실이 되고, 하나뿐인
     /// `#[cfg(unix)]` 선언도 unix가 아닌 빌드에서는 바깥의 같은 이름에 자리를 내준다.
+    ///
+    /// 이름을 모두 묶은 뒤에 초기식을 평가한다 — 블록의 항목은 적힌 순서와 무관하게 서로를 본다. 적힌 순서대로
+    /// 묶으며 평가하면 `const TARGET: &str = URL;` 뒤에 적힌 지역 `URL`이 아직 없어 바깥 모듈의 `URL`이 값이
+    /// 된다. 앞을 가리키는 사슬은 두 바퀴까지 풀고, 그래도 모르는 값은 모르는 채로 둔다.
     fn hoist_items(&mut self, b: &syn::Block) {
         let decls = local_const_decls(&b.stmts);
         let sole = |name: &str| decls.get(name) == Some(&(1, true));
+        // (이름, 초기식, 타입) — 값을 확정해도 되는 선언만.
+        let mut fixed: Vec<(String, &syn::Expr, Option<String>)> = Vec::new();
         for stmt in &b.stmts {
             let syn::Stmt::Item(item) = stmt else {
                 continue;
             };
             match item {
                 syn::Item::Use(u) => self.env.add_use(u),
-                syn::Item::Fn(f) => self.env.bind(
-                    f.sig.ident.to_string(),
-                    Binding {
-                        val: Val::unknown(),
-                        ty: None,
-                    },
-                ),
+                syn::Item::Fn(f) if !is_test_item(&f.attrs) => {
+                    self.env
+                        .bind(f.sig.ident.to_string(), Binding::unknown(None));
+                }
                 syn::Item::Const(c) if !is_test_item(&c.attrs) => {
                     let name = c.ident.to_string();
+                    let ty = self.resolve_type(&c.ty);
+                    if sole(&name) {
+                        fixed.push((name.clone(), &c.expr, ty.clone()));
+                        self.env.bind(name, Binding::unknown(ty));
+                    } else {
+                        self.env.bind_cfg_split(name, ty);
+                    }
+                }
+                syn::Item::Static(st) if !is_test_item(&st.attrs) => {
+                    let name = st.ident.to_string();
+                    let ty = self.resolve_type(&st.ty);
                     if !sole(&name) {
-                        let ty = self.resolve_type(&c.ty);
                         self.env.bind_cfg_split(name, ty);
                         continue;
                     }
-                    let b = Binding {
-                        val: self.eval(&c.expr),
-                        ty: self.resolve_type(&c.ty),
-                    };
-                    self.env.bind(name, b);
-                }
-                syn::Item::Static(st) if !is_test_item(&st.attrs) => {
-                    if !sole(&st.ident.to_string()) {
-                        let ty = self.resolve_type(&st.ty);
-                        self.env.bind_cfg_split(st.ident.to_string(), ty);
-                        continue;
+                    if matches!(st.mutability, syn::StaticMutability::None) {
+                        fixed.push((name.clone(), &st.expr, ty.clone()));
                     }
-                    let fixed = matches!(st.mutability, syn::StaticMutability::None);
-                    let b = Binding {
-                        val: if fixed {
-                            self.eval(&st.expr)
-                        } else {
-                            Val::unknown()
-                        },
-                        ty: self.resolve_type(&st.ty),
-                    };
-                    self.env.bind(st.ident.to_string(), b);
+                    self.env.bind(name, Binding::unknown(ty));
                 }
                 _ => {}
+            }
+        }
+        // 값을 확정하지 않는 이름(조건부 선언, `static mut`)은 위에서 묶은 채로 남는다.
+        for _ in 0..2 {
+            for (name, expr, ty) in &fixed {
+                let b = Binding {
+                    val: self.eval(expr),
+                    ty: ty.clone(),
+                };
+                self.env.bind(name.clone(), b);
             }
         }
     }
@@ -1771,6 +1837,22 @@ impl<'ast> Visit<'ast> for Scanner<'_, '_> {
         self.env.pop();
     }
 
+    /// 테스트 전용 문장(`#[cfg(test)] let url = ..;`, `#[cfg(test)] get(..);`, `#[cfg(test)] { .. }`)은 읽지
+    /// 않는다 — 초기식의 요청도, 그 `let`이 묶는 이름도 `tests: excluded`인 문서에 없다. 묶으면 테스트 값이
+    /// 운영 `url`을 가려 운영 빌드에 없는 URL이 사실로 나간다.
+    fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
+        let attrs: &[syn::Attribute] = match stmt {
+            syn::Stmt::Local(l) => &l.attrs,
+            syn::Stmt::Expr(e, _) => crate::harvest::expr_attrs(e),
+            syn::Stmt::Macro(m) => &m.attrs,
+            // 항목은 저마다의 방문과 [`Scanner::hoist_items`]가 거른다.
+            syn::Stmt::Item(_) => &[],
+        };
+        if !is_test_item(attrs) {
+            syn::visit::visit_stmt(self, stmt);
+        }
+    }
+
     fn visit_local(&mut self, l: &'ast syn::Local) {
         if let Some(init) = &l.init {
             self.visit_expr(&init.expr);
@@ -1779,8 +1861,11 @@ impl<'ast> Visit<'ast> for Scanner<'_, '_> {
             }
             self.poison_pat(&l.pat, self.scrutinee_borrow(&init.expr));
         }
+        self.note_alias(l);
+        // 조건을 증명하지 못한 `let`(`#[cfg(unix)] let url = ..;`)은 꺼진 빌드에서 바깥의 같은 이름을 그대로
+        // 둔다 — 이름은 가리되 값은 확정하지 않는다.
         let (val, ty) = match &l.init {
-            Some(init) if init.diverge.is_none() => {
+            Some(init) if init.diverge.is_none() && is_unconditional(&l.attrs) => {
                 (self.eval_local(&init.expr), self.ty(&init.expr))
             }
             _ => (Val::unknown(), None),

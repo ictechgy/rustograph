@@ -231,6 +231,8 @@ impl OwnerIndex {
 struct ConstDef {
     module: String,
     exprs: Vec<&'static syn::Expr>,
+    /// 테스트가 아닌 모든 빌드에 있는 선언이 하나라도 있는가 — 없으면 이 이름은 일부 빌드에만 있다.
+    unconditional: bool,
 }
 
 /// 크레이트의 모듈 수준 함수 — ID마다 `#[cfg]`로 갈린 동명 정의를 전부 담는다.
@@ -449,16 +451,75 @@ impl<'a> Ctx<'a> {
         vertex.ends_with(&format!("::{name}")).then_some(vertex)
     }
 
+    /// 함수 정의 `site`의 그래프 정점 — 논리 이름(`모듈::이름`)이 정점이면 그것이고, `#[cfg]`로 갈린 모듈·함수라
+    /// 정점 ID가 정의마다 따로면(`api::@..::h`) 그 정의의 자리를 감싸는 정점이다. 사실의 `symbol.usr`은 그래프에
+    /// 실제로 있는 ID여야 한다 — 아니면 문서를 받은 쪽이 그 루트에서 도달성을 이을 수 없다.
+    pub fn site_vertex(&self, site: &FnSite) -> Option<String> {
+        if self.ids.contains(site.id.as_str()) {
+            return Some(site.id.clone());
+        }
+        let loc = Loc {
+            file: site.file.clone(),
+            span: site.item.sig.ident.span(),
+        };
+        let vertex = self.owner_in(&loc, &site.module)?;
+        vertex
+            .ends_with(&format!("::{}", site.item.sig.ident))
+            .then_some(vertex)
+    }
+
     /// 경로가 가리키는 `&str` 상수의 리터럴 값이다. `#[cfg]`로 갈린 선언의 값이 서로
     /// 다르거나 하나라도 리터럴이 아니면 None이다 — 한쪽만 확정하면 다른 조건에서 틀린다.
+    ///
+    /// 그 이름이 가리킬 수 있는 것을 모두 본다. `#[cfg(windows)] const ALT` 옆 `#[cfg(not(windows))] use
+    /// defaults::ALT;`의 `ALT`는 windows 밖에서 다른 크레이트의 상수다 — 상수 표에 있는 후보 하나만 고르면 그
+    /// 빌드에 없는 값이 사실이 된다. 선언이 하나뿐이고 조건부인 상수도 값을 확정하지 않는다: 조건이 꺼진 빌드에서
+    /// 그 이름이 무엇인지(글롭이 들인 이름일 수 있다) 증명하지 못한다. 확정하는 것은 조건 없는 선언이 있거나,
+    /// 조건부 선언 여럿이 모두 같은 리터럴이고 다른 임포트 대안이 없을 때뿐이다.
     pub fn const_str(&self, module: &str, segs: &[String]) -> Option<String> {
-        let id = self.resolve_unique(module, segs, |t| self.consts.contains_key(t))?;
-        let def = self.consts.get(&id)?;
-        let mut values = def.exprs.iter().map(|e| str_lit(e).map(|(v, _)| v));
+        let candidates: Vec<String> = self
+            .resolve_candidates(module, segs)
+            .into_iter()
+            .filter(|t| !self.parts.tree.modules.contains_key(t))
+            .collect();
+        let defs: Vec<(&String, &ConstDef)> = candidates
+            .iter()
+            .map(|id| Some((id, self.consts.get(id)?)))
+            .collect::<Option<_>>()?;
+        let mut values = defs
+            .iter()
+            .flat_map(|(_, def)| def.exprs.iter())
+            .map(|e| str_lit(e).map(|(v, _)| v));
         let first = values.next()??;
-        values
-            .all(|v| v.as_deref() == Some(first.as_str()))
-            .then_some(first)
+        if !values.all(|v| v.as_deref() == Some(first.as_str())) {
+            return None;
+        }
+        let declared: usize = defs.iter().map(|(_, def)| def.exprs.len()).sum();
+        let proven = defs.iter().any(|(_, def)| def.unconditional)
+            || (declared >= 2 && !defs.iter().any(|(id, _)| self.has_import_alternative(id)));
+        proven.then_some(first)
+    }
+
+    /// 모듈 수준 항목 `id`(`모듈::이름`)의 선언이 꺼진 빌드에서 같은 이름을 대신하는 임포트가 있는가 —
+    /// `#[cfg(windows)] const ALT` 옆의 `#[cfg(not(windows))] use defaults::ALT;`.
+    pub fn has_import_alternative(&self, id: &str) -> bool {
+        id.rsplit_once("::").is_some_and(|(module, name)| {
+            self.parts
+                .tree
+                .modules
+                .get(module)
+                .is_some_and(|m| m.local_alternatives.contains_key(name))
+        })
+    }
+
+    /// 값 자리의 경로가 서로 다른 항목 여럿을 가리킬 수 있는가 — `#[cfg]`로 갈린 지역 항목과 임포트 대안이다.
+    /// 모듈은 값이 아니라 세지 않는다.
+    pub fn is_ambiguous(&self, module: &str, segs: &[String]) -> bool {
+        self.resolve_candidates(module, segs)
+            .into_iter()
+            .filter(|t| !self.parts.tree.modules.contains_key(t))
+            .count()
+            > 1
     }
 
     /// 경로가 가리키는 상수의 초기식과 그 상수가 선언된 모듈 — 선언이 정확히 하나일 때만.
@@ -594,19 +655,21 @@ pub(super) fn is_test_item(attrs: &[syn::Attribute]) -> bool {
 fn collect_consts(parts: &Parts) -> BTreeMap<String, ConstDef> {
     let mut out: BTreeMap<String, ConstDef> = BTreeMap::new();
     for module in parts.tree.modules.keys() {
-        for (_, items) in parts.module_items(module) {
+        for (_, items, in_all_builds) in parts.module_bundles(module) {
             for item in items {
                 let syn::Item::Const(c) = item else { continue };
                 if is_test_item(&c.attrs) {
                     continue;
                 }
-                out.entry(format!("{module}::{}", c.ident))
+                let def = out
+                    .entry(format!("{module}::{}", c.ident))
                     .or_insert_with(|| ConstDef {
                         module: module.clone(),
                         exprs: Vec::new(),
-                    })
-                    .exprs
-                    .push(&c.expr);
+                        unconditional: false,
+                    });
+                def.exprs.push(&c.expr);
+                def.unconditional |= in_all_builds && is_unconditional(&c.attrs);
             }
         }
     }
