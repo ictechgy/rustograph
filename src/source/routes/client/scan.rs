@@ -2622,7 +2622,12 @@ fn mutations(
         ///
         /// 블록·가지 식이 대상이면 그 값이 되는 식들의 뿌리다([`Self::values`]) — `(if flag { base } else {
         /// return }).pop()`은 `let alias = if flag { base } else { return }; alias.pop();`과 같은 수정이다. 이름을
-        /// 거치지 않았다고 건너뛰면 `base`가 가리키는 필드의 바뀌기 전 값이 사실이 된다.
+        /// 거치지 않았다고 건너뛰면 `base`가 가리키는 필드의 바뀌기 전 값이 사실이 된다. 캐스트(`(base as &mut
+        /// String).pop()`)도 같은 자리를 가리킨다 — [`Self::moved`]처럼 안쪽 식을 따라간다.
+        ///
+        /// 새 값을 만드는 호출(`base.clone()`·`base.to_owned()`·`String::from(base)`)에서는 멈춘다 — 그 결과의
+        /// 수정은 사본의 것이라 원래 값과 무관하다. 가지의 값까지 따라가면서 여기서 멈추지 않으면 `(if flag {
+        /// base.clone() } else { return }).pop()`이 바뀌지 않는 필드 값을 모르는 값으로 만든다.
         fn roots(&mut self, e: &syn::Expr, out: &mut Vec<String>) {
             #[cfg(test)]
             ROOT_STEPS.with(|c| c.set(c.get() + 1));
@@ -2636,12 +2641,15 @@ fn mutations(
                 syn::Expr::Group(g) => self.roots(&g.expr, out),
                 syn::Expr::Reference(r) => self.roots(&r.expr, out),
                 syn::Expr::Unary(u) => self.roots(&u.expr, out),
+                syn::Expr::Cast(c) => self.roots(&c.expr, out),
                 syn::Expr::Field(f) => self.roots(&f.base, out),
                 syn::Expr::Index(i) => self.roots(&i.expr, out),
                 syn::Expr::Tuple(t) => t.elems.iter().for_each(|x| self.roots(x, out)),
                 syn::Expr::Array(a) => a.elems.iter().for_each(|x| self.roots(x, out)),
                 syn::Expr::Struct(s) => s.fields.iter().for_each(|x| self.roots(&x.expr, out)),
+                syn::Expr::Call(c) if is_copying_call(&c.func) => {}
                 syn::Expr::Call(c) => c.args.iter().for_each(|x| self.roots(x, out)),
+                syn::Expr::MethodCall(m) if COPYING.contains(&m.method.to_string().as_str()) => {}
                 syn::Expr::MethodCall(m) => {
                     let range = m.method.span().byte_range();
                     let key = (range.start, range.end);
@@ -2847,6 +2855,41 @@ const REBORROWING: &[&str] = &[
     "unwrap",
     "expect",
 ];
+
+/// 수신자의 사본을 새 값으로 돌려주는 메서드 — 결과를 바꿔도 수신자는 그대로다([`mutations`]의 뿌리 찾기가
+/// 여기서 멈춘다).
+const COPYING: &[&str] = &[
+    "clone",
+    "cloned",
+    "copied",
+    "to_owned",
+    "to_string",
+    "to_vec",
+];
+
+/// 인자의 사본을 새 값으로 돌려주는 호출인가 — `String::from(x)`와 표준 사본 메서드의 경로 호출(`Clone::clone(x)`·
+/// `ToOwned::to_owned(x)`·`ToString::to_string(x)`·`String::clone(x)`·`str::to_owned(x)`)이다. 그 밖의 타입에 붙은
+/// 같은 이름의 함수(`helpers::clone(x)`)는 무엇을 돌려주는지 모르니 사본으로 보지 않는다.
+fn is_copying_call(func: &syn::Expr) -> bool {
+    let syn::Expr::Path(p) = func else {
+        return false;
+    };
+    let segs: Vec<String> = p
+        .path
+        .segments
+        .iter()
+        .map(|s| s.ident.to_string())
+        .collect();
+    let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    match segs.as_slice() {
+        [.., "String", "from"] => true,
+        [.., "Clone", "clone"] | [.., "ToOwned", "to_owned"] | [.., "ToString", "to_string"] => {
+            true
+        }
+        [.., "String" | "str", method] => COPYING.contains(method),
+        _ => false,
+    }
+}
 
 /// 인자를 감싸기만 하는 생성자인가(`Some(x)`·`Ok(x)`·`Err(x)`·`Box::new(x)`) — 패턴이나 역참조로 다시 꺼낸
 /// 이름은 인자와 같은 값이다.

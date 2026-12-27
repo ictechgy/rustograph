@@ -1177,6 +1177,10 @@ impl ReadAlias {
 /// 이름을 거치지 않고 가지·블록 식을 곧바로 바꿔도(`(if flag { base } else { return }).pop()`, `&mut *(..)` 인자)
 /// 같은 수정이다 — 수신자 자리에서 가지를 따라가지 않으면 `/old-…`가 사실로 남았다. 가지의 값을 모을 때도 테스트
 /// 전용 팔(`#[cfg(test)] true => base`)은 뺀다 — 넣으면 운영 빌드에서 `base`와 무관한 별칭의 수정이 필드를 지웠다.
+///
+/// 캐스트(`(.. as &mut String).pop()`)는 같은 자리를 가리키니 따라가고, 사본을 만드는 호출(`base.clone()`·
+/// `to_owned()`·`to_string()`·`String::from(..)`·`format!(..)`)에서는 멈춘다 — 가지가 사본을 내면 그 수정은 사본의
+/// 것이라 필드 값은 그대로 사실이다.
 #[test]
 fn fields_changed_through_aliases_of_destructured_names_are_not_folded() {
     let mut src = String::from(
@@ -1208,6 +1212,11 @@ fn fields_changed_through_aliases_of_destructured_names_are_not_folded() {
         ("Directnested", "let Directnested { base } = self; (if flag() { match flag() { true => base, _ => return } } else { return }).pop();"),
         ("Directarg", "let Directarg { base } = self; wipe(&mut *(if flag() { base } else { return }));"),
         ("Directassign", "let Directassign { base } = self; *(if flag() { base } else { return }) = String::new();"),
+        // 캐스트는 같은 자리를 가리킨다 — 가지의 밖에 있든 안에 있든.
+        ("Cast", "let Cast { base } = self; (base as &mut String).pop();"),
+        ("Castbranch", "let Castbranch { base } = self; ((if flag() { base } else { return }) as &mut String).pop();"),
+        ("Castinside", "let Castinside { base } = self; (if flag() { base as &mut String } else { return }).pop();"),
+        ("Castarg", "let Castarg { base } = self; wipe(&mut *((if flag() { base } else { return }) as &mut String));"),
     ];
     let kept = [
         (
@@ -1253,6 +1262,39 @@ fn fields_changed_through_aliases_of_destructured_names_are_not_folded() {
         (
             "Directother",
             "let Directother { base } = self; let mut other = String::new(); (if base.is_empty() { &mut other } else { return }).pop();",
+        ),
+        // 가지가 내는 것이 사본이면 그 수정은 사본의 것이다.
+        (
+            "Copied",
+            "let Copied { base } = self; (if flag() { base.clone() } else { return }).pop();",
+        ),
+        (
+            "Copyowned",
+            "let Copyowned { base } = self; (if flag() { base.to_owned() } else { return }).pop();",
+        ),
+        (
+            "Copystring",
+            "let Copystring { base } = self; (match flag() { true => base.to_string(), false => return }).push_str(\"/more\");",
+        ),
+        (
+            "Copyfrom",
+            "let Copyfrom { base } = self; (if flag() { String::from(base.as_str()) } else { return }).pop();",
+        ),
+        (
+            "Copyformat",
+            "let Copyformat { base } = self; (if flag() { format!(\"{base}\") } else { return }).pop();",
+        ),
+        (
+            "Copyufcs",
+            "let Copyufcs { base } = self; ({ Clone::clone(&*base) }).pop();",
+        ),
+        (
+            "Copychain",
+            "let Copychain { base } = self; base.clone().pop();",
+        ),
+        (
+            "Copycast",
+            "let Copycast { base } = self; ((if flag() { base.clone() } else { return }) as String).pop();",
         ),
     ];
     for (name, body) in changed.iter().chain(&kept) {
