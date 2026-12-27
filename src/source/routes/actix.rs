@@ -14,14 +14,19 @@
 //! - 끝 슬래시는 엄격하고 App·Scope의 `NormalizePath` 미들웨어가 바꾼다.
 
 use super::common::{
-    handler_ref, is_api, order_group, pat_ident, path_arg, prefix_template, str_lit,
-    unevaluated_constructors, Anchor, Ctx, Decl, DeclPath, FnSite, Handler, HandlerRef, Imports,
-    JPath, Loc, Output, PathArg, ScopeSpec, Trailing,
+    handler_ref, is_api, is_api_in, order_group, pat_ident, path_arg, prefix_template, str_lit,
+    unevaluated_constructors, Anchor, CrateFns, Ctx, Decl, DeclPath, FnSite, Handler, HandlerRef,
+    Imports, JPath, Loc, Output, PathArg, ScopeSpec, Trailing,
 };
+use super::flow::{self, Flow, Region};
 use super::pattern::parse_actix;
+use super::scope::{Looked, Scopes, Slot};
 use super::template::{render, Seg};
 use crate::harvest::path_segments;
-use std::collections::{BTreeMap, BTreeSet};
+use proc_macro2::Span;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::PathBuf;
+use std::rc::Rc;
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
@@ -44,6 +49,10 @@ const HTTP_METHODS: &[&str] = &[
     "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE",
 ];
 
+/// 한 번의 추출이 펴는 서비스 항목 수의 상한 — 같은 스코프를 여러 번 등록하는 함수
+/// 사슬은 선언이 지수로 는다.
+const MAX_EMIT_VISITS: usize = 100_000;
+
 /// 한 크레이트의 actix-web 라우트를 추출한다.
 pub(super) fn extract(ctx: &Ctx, krate: &str, out: &mut Output) {
     let fns = ctx.crate_fns(krate);
@@ -56,28 +65,51 @@ pub(super) fn extract(ctx: &Ctx, krate: &str, out: &mut Output) {
         memo: BTreeMap::new(),
         stack: Vec::new(),
         out_gaps: Vec::new(),
+        cur: Cur::default(),
+        scopes: Scopes::default(),
+        returns: Vec::new(),
+        accs: Vec::new(),
+        regions: Vec::new(),
+        next_region: 0,
+        join: None,
+        reads: Vec::new(),
+        arm_reads: Vec::new(),
     };
-    for site in fns.values() {
+    for site in fns.values().flatten() {
         let regs = ev.macro_regs(site);
         if !regs.is_empty() {
-            ev.macros.insert(site.id.clone(), regs);
+            ev.macros.entry(site.id.clone()).or_default().extend(regs);
         }
     }
-    let mut apps: Vec<(String, AppVal)> = Vec::new();
-    for site in fns.values() {
-        let found = ev.apps_in(site);
-        let many = found.len() > 1;
-        for (i, app) in found.into_iter().enumerate() {
-            let id = if many && i > 0 {
-                format!("{}#{}", site.id, i + 1)
-            } else {
-                site.id.clone()
-            };
-            let group = order_group("actix:", &id);
-            apps.push((group, app));
-        }
+    // 모든 함수를 구문 순서대로 걷는다 — `App::new()`마다 누적기 하나가 생기고, 그 App에
+    // 닿는 등록은 변수 이름이 아니라 그 누적기에 쌓인다.
+    for id in fns.keys() {
+        let _ = ev.eval_fn(id);
     }
-    let gaps = std::mem::take(&mut ev.out_gaps);
+    let mut roots: Vec<&Acc> = ev
+        .accs
+        .iter()
+        .filter(|a| a.app.is_some() && !a.instantiated && !a.superseded)
+        .collect();
+    roots.sort_by(|a, b| a.app.cmp(&b.app));
+    let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut apps: Vec<(String, &Acc)> = Vec::new();
+    for acc in roots {
+        let Some((fn_id, _, _)) = &acc.app else {
+            continue;
+        };
+        let n = seen.entry(fn_id.as_str()).or_insert(0);
+        *n += 1;
+        let id = if *n > 1 {
+            format!("{fn_id}#{n}")
+        } else {
+            fn_id.clone()
+        };
+        apps.push((order_group("actix:", &id), acc));
+    }
+    let mut gaps = std::mem::take(&mut ev.out_gaps);
+    gaps.sort();
+    gaps.dedup();
     out.gaps.extend(gaps);
     for loc in unevaluated_constructors(ctx, krate, "actix_web", &["App", "new"]) {
         let at = ctx
@@ -89,12 +121,14 @@ pub(super) fn extract(ctx: &Ctx, krate: &str, out: &mut Output) {
             format!("an App built inside a method at {at} is not evaluated; its routes are not extracted"),
         );
     }
-    let macros = std::mem::take(&mut ev.macros);
+    let macros = &ev.macros;
     let mut emit = Emit {
         ctx,
         out,
-        macros: &macros,
+        macros,
         bases: Vec::new(),
+        visits: 0,
+        capped: false,
     };
     for (group, app) in &apps {
         let mut index = 0u64;
@@ -115,13 +149,21 @@ pub(super) fn extract(ctx: &Ctx, krate: &str, out: &mut Output) {
             );
         }
     }
+    if emit.capped {
+        emit.out.gap(
+            "route-template-expansion-capped:",
+            format!(
+                "service expansion stopped after {MAX_EMIT_VISITS} registrations; scopes registered repeatedly multiply their routes, so the remaining routes are not extracted"
+            ),
+        );
+    }
     // 어느 App에도 등록되지 않은 매크로 핸들러 — 어디에 붙는지 모른다.
     let unregistered: Vec<(String, Vec<MacroReg>)> = macros
         .iter()
         .filter(|(id, _)| !ev.registered.contains(*id))
         .map(|(id, regs)| (id.clone(), regs.clone()))
         .collect();
-    for (id, regs) in &unregistered {
+    for (_, regs) in &unregistered {
         for reg in regs {
             emit.resource_decls(
                 std::slice::from_ref(&reg.path),
@@ -134,12 +176,27 @@ pub(super) fn extract(ctx: &Ctx, krate: &str, out: &mut Output) {
                 &JPath::Dyn(reg.loc.clone()),
                 Normalize::None,
                 None,
-                Some(Handler::Usr(id.clone())),
+                reg.usr.clone().map(Handler::Usr),
             );
         }
     }
     emit.finish_bases();
 }
+
+/// 수신자 App을 값으로 받아 돌려주는 빌더 메서드(actix-web `App`의 `self` 메서드) — 이 메서드의 수신자 이름은
+/// 옮겨 간 이름이다([`Flow::consumes`]).
+const APP_BUILDERS: &[&str] = &[
+    "app_data",
+    "configure",
+    "data",
+    "data_factory",
+    "default_service",
+    "external_resource",
+    "route",
+    "service",
+    "wrap",
+    "wrap_fn",
+];
 
 /// `NormalizePath` 모드(normalize.rs:44-50, 174-228).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -153,7 +210,7 @@ enum Normalize {
 }
 
 /// 가드 요약 — method 제한(None = 모두)과 그 밖의 조건(narrowed).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Guard {
     methods: Option<BTreeSet<String>>,
     narrowed: bool,
@@ -171,6 +228,14 @@ impl Guard {
             narrowed: self.narrowed || o.narrowed,
         }
     }
+
+    /// method를 읽지 못한 가드.
+    fn narrowed() -> Guard {
+        Guard {
+            methods: None,
+            narrowed: true,
+        }
+    }
 }
 
 /// 매크로 등록 하나(`#[get("/x")]` 하나 = 리소스 하나).
@@ -180,6 +245,10 @@ struct MacroReg {
     loc: Loc,
     methods: Option<BTreeSet<String>>,
     narrowed: bool,
+    /// 이 매크로가 붙은 함수 정의의 그래프 정점([`Ctx::site_vertex`]). 표의 키는 논리 이름(`모듈::이름`)이라
+    /// `#[cfg]`로 갈린 모듈·함수에서는 정점 ID(`api::@..::h`)와 다르다 — 논리 이름을 `symbol.usr`로 내면
+    /// `reach --roots-from`이 그 루트를 찾지 못한다. 정점을 찾지 못하면 usr 없이 낸다.
+    usr: Option<String>,
 }
 
 /// 라우트 하나 — 라우트 수준 가드와 핸들러.
@@ -208,11 +277,14 @@ struct ResourceVal {
 }
 
 /// 스코프 — 접두사, 가드, 안쪽 서비스, 정규화, 기본 서비스.
+///
+/// 안쪽 서비스는 `Rc`로 공유한다 — 같은 스코프를 두 번 등록하는 함수 사슬에서 값을
+/// 깊은 복사하면 크기가 지수로 는다.
 #[derive(Clone, Debug)]
 struct ScopeVal {
     prefix: PathArg,
     guard: Guard,
-    services: Vec<Svc>,
+    services: Vec<Rc<Svc>>,
     normalize: Option<Normalize>,
     defaults: Vec<Loc>,
 }
@@ -227,59 +299,409 @@ enum Svc {
     Unknown { loc: Loc, what: String },
 }
 
-/// App 값.
-#[derive(Clone, Debug, Default)]
-struct AppVal {
-    services: Vec<Svc>,
-    normalize: Normalize,
+/// 등록 누적기 — `App` 하나 또는 `configure`가 채우는 `ServiceConfig` 하나.
+///
+/// App을 지역 변수 이름으로 따라가면 `let b = a.route(..)`처럼 옮겨 간 App의 과거 상태가
+/// 서버 하나로 더 나오고, 같은 이름을 다시 쓴 두 App은 하나만 남는다. 등록은 생성자
+/// 위치로 만든 누적기에 쌓고 값은 그 누적기를 가리키는 손잡이만 든다.
+#[derive(Debug, Default)]
+struct Acc {
+    services: Vec<Rc<Svc>>,
     defaults: Vec<Loc>,
+    normalize: Normalize,
+    /// App이면 (만든 함수, 파일, 생성자의 바이트 위치) — order group 이름의 재료다.
+    app: Option<(String, PathBuf, usize)>,
+    /// 만들어질 때 열려 있던 조건 영역 — 그 뒤에 열린 영역 안의 등록만 조건부다.
+    regions: Vec<u32>,
+    /// 이미 한계 항목을 넣은 조건 영역.
+    marked: BTreeSet<u32>,
+    /// 팩토리 함수가 돌려준 App이고 호출 지점이 복사해 갔다 — 따로 내지 않는다.
+    instantiated: bool,
+    /// 합류점에서 합친 App으로 이어졌다 — 그 App이 등록을 모두 가져갔으니 따로 내지 않는다. 팩토리 복사와 달리
+    /// 되돌릴 수 있다: 다른 가지가 이 누적기를 그대로 들고 있다가 뒤에서 다시 쓰면([`Eval::revive`]) 살아 있는
+    /// App이다. 한번 붙인 표시를 그대로 두면, 안쪽 식이 소비한 누적기를 바깥 합류점이 결과로 다시 고를 때
+    /// 함수의 App이 하나도 남지 않는다.
+    superseded: bool,
+    /// 가지마다 다른 App을 합친 누적기면 든 등록의 ID(`Rc` 주소) — 같은 등록을 두 번 싣지 않는 색인이다.
+    /// 합친 누적기에만 있고, 그 뒤의 등록은 [`Acc::push`]가 함께 올린다.
+    ids: Option<HashSet<*const Svc>>,
+    /// 합친 누적기면 여기로 이어진 누적기들(그것들로 이어진 것까지) — 어느 가지의 값이 이 누적기면 그 가지에서
+    /// 이 App들은 이리로 흘러온 것이다([`Eval::used_apart`]).
+    absorbed: BTreeSet<usize>,
+}
+
+impl Acc {
+    /// 등록 하나를 잇는다 — 합친 누적기면 색인에도 올린다.
+    fn push(&mut self, svc: Rc<Svc>) {
+        if let Some(ids) = &mut self.ids {
+            ids.insert(Rc::as_ptr(&svc));
+        }
+        self.services.push(svc);
+    }
+
+    /// 다른 누적기의 등록 가운데 아직 없는 것만 잇는다. 목록을 훑어 찾으면 분기가 이어질 때마다
+    /// (합친 등록 수 × 새 등록 수)를 다시 비교한다 — 색인으로 등록마다 한 번만 본다.
+    fn absorb(&mut self, services: &[Rc<Svc>]) {
+        let mut ids = self
+            .ids
+            .take()
+            .unwrap_or_else(|| self.services.iter().map(Rc::as_ptr).collect());
+        for svc in services {
+            if ids.insert(Rc::as_ptr(svc)) {
+                self.services.push(svc.clone());
+            }
+        }
+        self.ids = Some(ids);
+    }
 }
 
 /// 평가 값.
 #[derive(Clone, Debug)]
 enum Val {
-    App(AppVal),
-    Scope(ScopeVal),
-    Resource(ResourceVal),
-    Route(RouteVal),
-    Files(PathArg),
+    /// `App` — 누적기 번호.
+    App(usize),
+    /// `&mut ServiceConfig` — 채울 누적기 번호.
+    Config(usize),
+    Scope(Rc<ScopeVal>),
+    Resource(Rc<ResourceVal>),
+    Route(Rc<RouteVal>),
+    Files(Rc<PathArg>),
+}
+
+impl Val {
+    /// 같은 값인가 — 손잡이는 번호로, 그 밖은 주소로 본다.
+    fn same(&self, other: &Val) -> bool {
+        match (self, other) {
+            (Val::App(a), Val::App(b)) | (Val::Config(a), Val::Config(b)) => a == b,
+            (Val::Scope(a), Val::Scope(b)) => Rc::ptr_eq(a, b),
+            (Val::Resource(a), Val::Resource(b)) => Rc::ptr_eq(a, b),
+            (Val::Route(a), Val::Route(b)) => Rc::ptr_eq(a, b),
+            (Val::Files(a), Val::Files(b)) => Rc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+/// 지금 걷는 함수.
+#[derive(Clone, Default)]
+struct Cur {
+    id: String,
+    module: String,
+    file: PathBuf,
+}
+
+impl Cur {
+    fn of(site: &FnSite) -> Cur {
+        Cur {
+            id: site.id.clone(),
+            module: site.module.clone(),
+            file: site.file.clone(),
+        }
+    }
+}
+
+/// 열려 있는 조건 영역 하나.
+#[derive(Clone)]
+struct RegionAt {
+    id: u32,
+    loc: Loc,
+    what: &'static str,
 }
 
 /// 평가기.
 struct Eval<'a> {
     ctx: &'a Ctx<'a>,
-    fns: &'a BTreeMap<String, FnSite>,
-    imports: BTreeMap<String, Imports>,
+    fns: &'a CrateFns,
+    imports: BTreeMap<String, Rc<Imports>>,
     macros: BTreeMap<String, Vec<MacroReg>>,
     registered: BTreeSet<String>,
     memo: BTreeMap<String, Option<Val>>,
     stack: Vec<String>,
     out_gaps: Vec<super::common::Gap>,
+    cur: Cur,
+    scopes: Scopes<Val>,
+    returns: Vec<Option<Val>>,
+    accs: Vec<Acc>,
+    regions: Vec<RegionAt>,
+    next_region: u32,
+    /// 지금 이름마다 합치는 합류점 — 스코프 합류 밖(식의 값을 합칠 때)에서는 None이다.
+    join: Option<Join>,
+    /// 이름으로 읽힌 App의 누적기를 읽힌 순서대로 적은 기록 — 가지가 남긴 구간([`Flow::mark`])으로 그 가지가
+    /// 어느 App을 썼는지 본다.
+    reads: Vec<usize>,
+    /// 지금 합치는 가지마다 그 가지가 이름으로 읽은 누적기([`Flow::arms`]) — 합치는 중이 아니면 비어 있다.
+    arm_reads: Vec<BTreeSet<usize>>,
 }
 
-impl Eval<'_> {
-    fn imports(&mut self, module: &str) -> &Imports {
-        if !self.imports.contains_key(module) {
-            let groups = self.ctx.parts.module_items(module);
-            self.imports
-                .insert(module.to_string(), Imports::of(&groups));
-        }
-        &self.imports[module]
+/// 스코프 합류점 하나의 App 손잡이 상태.
+#[derive(Default)]
+struct Join {
+    /// 이 합류점에서 둘 이상의 이름이 가리키는 누적기. 가지 안에서 두 App을 맞바꾸면
+    /// (`let tmp = a; a = b; b = tmp;`) 두 이름의 후보가 같은 누적기 둘이다 — 이름 하나의 결과를 그런
+    /// 누적기에 그대로 이으면 다른 이름의 결과와 한 App이 된다.
+    shared: BTreeSet<usize>,
+    /// 합친 결과로 이어진 후보 — 모든 이름을 합친 뒤에 따로 내지 않는다고 표시한다.
+    consumed: Vec<usize>,
+    /// 어느 이름의 합친 결과가 된 누적기 — 따로 내지 않는다고 표시하면 그 이름의 등록이 사라진다.
+    results: BTreeSet<usize>,
+    /// 합친 결과로 이어지지 않는 가지가 제 App으로 쓴 후보([`Eval::used_apart`]) — 따로 낸다.
+    apart: BTreeSet<usize>,
+}
+
+impl Flow for Eval<'_> {
+    type V = Val;
+
+    fn scopes(&mut self) -> &mut Scopes<Val> {
+        &mut self.scopes
     }
 
-    fn is_actix(&mut self, module: &str, segs: &[String], tail: &[&str]) -> bool {
-        is_api(self.imports(module), segs, "actix_web", tail)
+    fn returns(&mut self) -> &mut Vec<Option<Val>> {
+        &mut self.returns
+    }
+
+    fn leaf(&mut self, e: &syn::Expr) -> Option<Val> {
+        match e {
+            syn::Expr::Path(p) => {
+                let name = p.path.get_ident()?.to_string();
+                let value = self.scopes.value(&name).cloned();
+                // 이름으로 읽히는 App은 살아 있다 — 다른 가지나 빠져나간 가지가 소비했더라도 이 경로에서는 아니다.
+                self.revive(value.as_ref());
+                if let Some(Val::App(k)) = &value {
+                    self.reads.push(*k);
+                }
+                value
+            }
+            syn::Expr::Call(c) => self.eval_call(c),
+            syn::Expr::MethodCall(m) => self.eval_method(m),
+            other => {
+                flow::children(self, other);
+                None
+            }
+        }
+    }
+
+    fn join_begin(&mut self, pre: &Scopes<Val>, states: &[Scopes<Val>]) {
+        // 누적기마다 그것을 가리키는 이름(프레임 깊이, 이름)을 센다 — 갈라지기 전과 모든 가지에 걸쳐서다.
+        let mut holders: BTreeMap<usize, BTreeSet<(usize, &str)>> = BTreeMap::new();
+        for scopes in std::iter::once(pre).chain(states) {
+            for (depth, name, value) in scopes.bound() {
+                if let Val::App(k) | Val::Config(k) = value {
+                    holders.entry(*k).or_default().insert((depth, name));
+                }
+            }
+        }
+        self.join = Some(Join {
+            shared: holders
+                .into_iter()
+                .filter(|(_, names)| names.len() > 1)
+                .map(|(k, _)| k)
+                .collect(),
+            ..Join::default()
+        });
+    }
+
+    /// App은 `Copy`가 아니다 — `let mut b = a;` 뒤로 그 App을 든 이름은 `b`뿐이다. `a`를 그대로 두면 `b`의
+    /// 갈린 대입이 그 누적기를 소비한 뒤에도 다음 합류점이 `a`가 여전히 그것을 든다고 보고 되살려, 감싼
+    /// 미들웨어도 뒤의 등록도 없는 App이 서버 하나로 더 나왔다. 가지의 값으로 옮긴 이름(`let mut b = if y { a }
+    /// else { App::new() };`)도 같다. 한 가지에서만 옮긴 이름(`if x { b = App::new(); } else { b = a; }`)도 그
+    /// 뒤로는 옮겨 간 이름이다([`Slot::Moved`]) — 값을 모르는 이름으로만 두면 합류점이 다른 가지의 값으로
+    /// 되살린다. `ServiceConfig`는 `&mut`로 넘기니 그대로 둔다.
+    fn moved(&mut self, name: &str) {
+        if matches!(self.scopes.value(name), Some(Val::App(_))) {
+            self.scopes.assign(name, Slot::Moved);
+        }
+    }
+
+    fn consumes(&self, method: &str) -> bool {
+        APP_BUILDERS.contains(&method)
+    }
+
+    fn mark(&mut self) -> usize {
+        self.reads.len()
+    }
+
+    fn arms(&mut self, spans: &[(usize, usize)]) {
+        self.arm_reads = spans
+            .iter()
+            .map(|&(start, end)| self.reads[start..end].iter().copied().collect())
+            .collect();
+    }
+
+    fn join_end(&mut self) {
+        let Some(join) = self.join.take() else {
+            return;
+        };
+        for k in join.consumed {
+            if !join.results.contains(&k) && !join.apart.contains(&k) {
+                self.accs[k].superseded = true;
+            }
+        }
+    }
+
+    fn merge(
+        &mut self,
+        pre: Option<&Val>,
+        branches: &[Option<&Val>],
+        at: Span,
+        _region: Region,
+    ) -> Option<Val> {
+        let present: Vec<&Val> = branches.iter().filter_map(|b| *b).collect();
+        // 손잡이는 값이 아니라 누적기를 가리킨다 — 조건부 등록은 누적기에 이미 표시됐다.
+        if let Some(handle @ (Val::App(_) | Val::Config(_))) = present.first().copied().or(pre) {
+            if present.iter().all(|v| v.same(handle)) {
+                // 합류점을 지나도 이름이 그대로 가리키는 누적기다.
+                self.revive(Some(handle));
+                return Some(handle.clone());
+            }
+            return self.merge_apps(&present, branches, at);
+        }
+        let first = *present.first()?;
+        if present.len() == branches.len() && present.iter().all(|v| v.same(first)) {
+            return Some(first.clone());
+        }
+        // 스코프가 가지마다 다르게 채워졌다 — 공통 앞부분, 가지별 나머지, 한계를 남긴다.
+        let scopes: Vec<&Rc<ScopeVal>> = present
+            .iter()
+            .filter_map(|v| match v {
+                Val::Scope(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        if scopes.len() != present.len() {
+            return None;
+        }
+        let head = scopes[0];
+        if !scopes
+            .iter()
+            .all(|s| s.prefix.loc() == head.prefix.loc() && s.guard == head.guard)
+        {
+            return None;
+        }
+        let mut common = head.services.len();
+        for s in &scopes[1..] {
+            let shared = head
+                .services
+                .iter()
+                .zip(&s.services)
+                .take_while(|(a, b)| Rc::ptr_eq(a, b))
+                .count();
+            common = common.min(shared);
+        }
+        let mut out = (**head).clone();
+        out.services.truncate(common);
+        out.defaults.clear();
+        for s in &scopes {
+            out.services.extend(s.services[common..].iter().cloned());
+            for d in &s.defaults {
+                if !out.defaults.contains(d) {
+                    out.defaults.push(d.clone());
+                }
+            }
+            if s.normalize != out.normalize {
+                out.normalize = Some(Normalize::Unknown);
+            }
+        }
+        out.services.push(Rc::new(Svc::Unknown {
+            loc: self.loc(at),
+            what: "a conditional or repeated registration".to_string(),
+        }));
+        Some(Val::Scope(Rc::new(out)))
+    }
+
+    fn opaque_macro(&mut self, m: &syn::Macro) {
+        // 읽지 못한 매크로가 추적 중인 App·ServiceConfig를 쓰면 그 안의 등록을 놓친다.
+        let mut touched: Vec<usize> = Vec::new();
+        collect_idents(m.tokens.clone(), &mut |name| {
+            if let Some(Val::App(k) | Val::Config(k)) = self.scopes.value(name) {
+                if !touched.contains(k) {
+                    touched.push(*k);
+                }
+            }
+        });
+        let loc = self.loc(m.span());
+        for k in touched {
+            self.accs[k].push(Rc::new(Svc::Unknown {
+                loc: loc.clone(),
+                what: "a macro the analyzer could not parse".to_string(),
+            }));
+        }
+    }
+
+    fn region(&mut self, enter: bool, region: Region, at: Span) {
+        if !enter {
+            self.regions.pop();
+            return;
+        }
+        let what = match region {
+            Region::Deferred => "a registration inside a closure or async block",
+            _ => "a conditional or repeated registration",
+        };
+        self.next_region += 1;
+        self.regions.push(RegionAt {
+            id: self.next_region,
+            loc: self.loc(at),
+            what,
+        });
+    }
+}
+
+/// 토큰(그룹 안까지)의 식별자마다 `visit`를 부른다.
+fn collect_idents(tokens: proc_macro2::TokenStream, visit: &mut dyn FnMut(&str)) {
+    for t in tokens {
+        match t {
+            proc_macro2::TokenTree::Ident(i) => visit(&i.to_string()),
+            proc_macro2::TokenTree::Group(g) => collect_idents(g.stream(), visit),
+            _ => {}
+        }
+    }
+}
+
+impl<'a> Eval<'a> {
+    fn imports(&mut self, module: &str) -> Rc<Imports> {
+        if let Some(i) = self.imports.get(module) {
+            return i.clone();
+        }
+        let groups = self.ctx.parts.module_items(module);
+        let imports = Rc::new(Imports::of(&groups));
+        self.imports.insert(module.to_string(), imports.clone());
+        imports
+    }
+
+    /// 지금 함수의 스코프에서 경로가 `krate`의 `tail` API인가.
+    fn is_api(&mut self, segs: &[String], krate: &str, tail: &[&str]) -> bool {
+        let module = self.cur.module.clone();
+        let imports = self.imports(&module);
+        is_api_in(&self.scopes, &imports, segs, krate, tail)
+    }
+
+    fn is_actix(&mut self, segs: &[String], tail: &[&str]) -> bool {
+        self.is_api(segs, "actix_web", tail)
+    }
+
+    fn loc(&self, span: Span) -> Loc {
+        Loc {
+            file: self.cur.file.clone(),
+            span,
+        }
+    }
+
+    fn at(&self, loc: &Loc) -> String {
+        self.ctx
+            .locate(loc)
+            .map(|l| format!("{}:{}", l.path, l.line))
+            .unwrap_or_default()
     }
 
     /// 함수에 붙은 라우트 매크로 등록들(`#[routes]`면 속성 순서대로 여럿).
     fn macro_regs(&mut self, site: &FnSite) -> Vec<MacroReg> {
         let mut regs = Vec::new();
+        let imports = self.imports(&site.module);
         // `#[routes]` 아래의 method 속성은 그 매크로가 읽는 도우미라 import가 없어도
         // 된다(codegen route.rs:509-550) — actix `routes`가 붙었으면 이름만으로 받는다.
         let under_routes = site.item.attrs.iter().any(|a| {
             let segs = path_segments(a.path());
             segs.last().is_some_and(|l| l == "routes")
-                && self.is_actix(&site.module, &segs, &["routes"])
+                && is_api(&imports, &segs, "actix_web", &["routes"])
         });
         for attr in &site.item.attrs {
             let segs = path_segments(attr.path());
@@ -294,11 +716,14 @@ impl Eval<'_> {
                 continue;
             }
             let helper = under_routes && verb.is_some() && segs.len() == 1;
-            if !helper && !self.is_actix(&site.module, &segs, &[name.as_str()]) {
+            if !helper && !is_api(&imports, &segs, "actix_web", &[name.as_str()]) {
                 continue;
             }
             match parse_macro(site, attr, verb) {
-                Ok(reg) => regs.push(reg),
+                Ok(mut reg) => {
+                    reg.usr = self.ctx.site_vertex(site);
+                    regs.push(reg);
+                }
                 Err(why) => self.out_gaps.push(super::common::Gap {
                     prefix: "route-coverage:",
                     text: format!("route macro on {} {why}", site.id),
@@ -309,128 +734,190 @@ impl Eval<'_> {
         regs
     }
 
-    /// 함수 본문의 App 체인을 찾아 평가한다(`App::new()`에서 시작하는 가장 바깥 체인).
-    fn apps_in(&mut self, site: &FnSite) -> Vec<AppVal> {
-        struct Finder<'b> {
-            imports: &'b Imports,
-            /// 지역 묶음·재대입으로 이미 평가한 체인(바이트 범위) — 다시 루트로 세지 않는다.
-            handled: &'b BTreeSet<(usize, usize)>,
-            chains: Vec<syn::Expr>,
-            /// 함수·메서드 인자로 넘어간 App 체인의 위치.
-            passed: Vec<proc_macro2::Span>,
-        }
-        impl Finder<'_> {
-            fn is_app(&self, e: &syn::Expr) -> bool {
-                chain_root_is(self.imports, e, &["App", "new"])
-            }
-        }
-        impl Visit<'_> for Finder<'_> {
-            fn visit_expr(&mut self, e: &syn::Expr) {
-                if self.is_app(e) {
-                    let r = e.span().byte_range();
-                    if !self.handled.contains(&(r.start, r.end)) {
-                        self.chains.push(e.clone());
-                    }
-                    // 인자 안의 App은 없다고 본다 — 체인 안으로 내려가지 않는다.
-                    return;
-                }
-                syn::visit::visit_expr(self, e);
-            }
-            fn visit_expr_call(&mut self, c: &syn::ExprCall) {
-                let spans: Vec<_> = c
-                    .args
-                    .iter()
-                    .filter(|a| self.is_app(a))
-                    .map(|a| a.span())
-                    .collect();
-                self.passed.extend(spans);
-                syn::visit::visit_expr_call(self, c);
-            }
-            fn visit_expr_method_call(&mut self, m: &syn::ExprMethodCall) {
-                let spans: Vec<_> = m
-                    .args
-                    .iter()
-                    .filter(|a| self.is_app(a))
-                    .map(|a| a.span())
-                    .collect();
-                self.passed.extend(spans);
-                syn::visit::visit_expr_method_call(self, m);
-            }
-        }
-        let groups = self.ctx.parts.module_items(&site.module);
-        let imports = Imports::of(&groups);
-        // 1) 본문 최상위의 `let app = App::new()…;`와 `app = app.route(..);` 재대입을 따라간다.
-        let mut env: BTreeMap<String, Val> = BTreeMap::new();
-        let mut handled: BTreeSet<(usize, usize)> = BTreeSet::new();
-        for stmt in &site.item.block.stmts {
-            let (name, init) = match stmt {
-                syn::Stmt::Local(l) => match (pat_ident(&l.pat), &l.init) {
-                    (Some(n), Some(i)) => (n, &*i.expr),
-                    _ => continue,
-                },
-                syn::Stmt::Expr(syn::Expr::Assign(a), _) => match &*a.left {
-                    syn::Expr::Path(p) => match p.path.get_ident() {
-                        Some(n) if env.contains_key(&n.to_string()) => (n.to_string(), &*a.right),
-                        _ => continue,
-                    },
-                    _ => continue,
-                },
-                _ => continue,
-            };
-            let rooted_here = chain_root_is(&imports, init, &["App", "new"]);
-            let from_env = chain_root_ident(init).is_some_and(|r| env.contains_key(&r));
-            if !rooted_here && !from_env {
-                continue;
-            }
-            if let Some(v @ Val::App(_)) = self.eval(site, &env, init) {
-                let r = init.span().byte_range();
-                handled.insert((r.start, r.end));
-                env.insert(name, v);
-            }
-        }
-        // 2) 그 밖의 App 체인(클로저 안의 `App::new()…` 등).
-        let mut f = Finder {
-            imports: &imports,
-            handled: &handled,
-            chains: Vec::new(),
-            passed: Vec::new(),
-        };
-        f.visit_block(&site.item.block);
-        for span in &f.passed {
-            let loc = Loc {
-                file: site.file.clone(),
-                span: *span,
-            };
-            let at = self
-                .ctx
-                .locate(&loc)
-                .map(|l| format!("{}:{}", l.path, l.line))
-                .unwrap_or_default();
-            self.out_gaps.push(super::common::Gap {
-                prefix: "route-coverage:",
-                text: format!(
-                    "an App passed to a function at {at} may receive more registrations there"
-                ),
-                scope: None,
-            });
-        }
-        let empty = BTreeMap::new();
-        let mut apps: Vec<AppVal> = f
-            .chains
-            .iter()
-            .filter_map(|e| match self.eval(site, &empty, e) {
-                Some(Val::App(a)) => Some(a),
-                _ => None,
-            })
-            .collect();
-        apps.extend(env.into_values().filter_map(|v| match v {
-            Val::App(a) => Some(a),
-            _ => None,
-        }));
-        apps
+    /// 새 누적기 — App이면 생성자 위치를 단다.
+    fn new_acc(&mut self, app_at: Option<Span>) -> usize {
+        self.accs.push(Acc {
+            app: app_at.map(|s| {
+                (
+                    self.cur.id.clone(),
+                    self.cur.file.clone(),
+                    s.byte_range().start,
+                )
+            }),
+            regions: self.regions.iter().map(|r| r.id).collect(),
+            ..Acc::default()
+        });
+        self.accs.len() - 1
     }
 
-    /// 크레이트 함수의 반환 값(스코프·리소스 등)을 평가한다.
+    /// 가지마다 다른 App(`let mut app = App::new(); if debug { app = App::new(); }`) — 어느 쪽이 남든 뒤따르는
+    /// 등록을 받는다. 후보들의 등록을 모은 새 누적기로 잇고 한계를 남긴다. 예전에는 값을 버려 뒤의
+    /// `app.route("/always", ..)`가 사실도 한계도 없이 사라졌다. App이 아닌 손잡이가 섞이면 합치지 못한다 —
+    /// 그 자리를 `route-coverage:`로 남긴다.
+    ///
+    /// 후보에 이미 합친 누적기가 있고 이 합류점에서 그것을 가리키는 이름이 하나뿐이면 새로 만들지 않고
+    /// 거기에 잇는다. 분기가 이어지는 함수(`if a { app = App::new()… } if b { app = App::new()… } …`)에서
+    /// 분기마다 지금까지의 목록을 통째로 복사하면 등록 수의 제곱만큼 일한다 — 앞 목록은 그대로 두고 새 후보의
+    /// 등록만 옮긴다. 다른 이름도 가리키는 누적기(가지 안에서 맞바꾼 두 App)에 이으면 두 이름이 서로의 결과를
+    /// 후보로 삼아 둘 다 "따로 내지 않는다"가 되고 등록이 모두 사라진다 — 그때와 식의 값을 합칠 때는 새
+    /// 누적기를 만든다. 후보를 따로 내지 않는다는 표시(`superseded`)는 합류점의 모든 이름을 합친 뒤에 하고,
+    /// 결과로 고른 누적기의 표시는 거둔다.
+    ///
+    /// `branches`는 가지마다의 값이다(`present`는 그중 값이 있는 것) — 합친 결과로 이어지지 않는 가지가 제
+    /// App으로 쓴 후보는 따로 내지 않는다고 표시하지 않는다([`Self::used_apart`]).
+    fn merge_apps(&mut self, present: &[&Val], branches: &[Option<&Val>], at: Span) -> Option<Val> {
+        let mut candidates: Vec<usize> = Vec::new();
+        let mut listed = BTreeSet::new();
+        for value in present {
+            match value {
+                Val::App(k) if listed.insert(*k) => candidates.push(*k),
+                Val::App(_) => {}
+                _ => {
+                    let at = self.at(&self.loc(at));
+                    self.out_gaps.push(super::common::Gap {
+                        prefix: "route-coverage:",
+                        text: format!(
+                            "a ServiceConfig or App at {at} is one of several conditional values; registrations made through it after that point are not extracted"
+                        ),
+                        scope: None,
+                    });
+                    return None;
+                }
+            }
+        }
+        let reused = self.join.as_ref().and_then(|join| {
+            candidates
+                .iter()
+                .copied()
+                .find(|k| self.accs[*k].ids.is_some() && !join.shared.contains(k))
+        });
+        let merged = reused.unwrap_or_else(|| self.new_acc(Some(at)));
+        let mut normalize = reused.map(|k| self.accs[k].normalize);
+        for &k in candidates.iter().filter(|&&k| k != merged) {
+            // 후보는 합친 App으로 이어진다 — 따로 내면 같은 등록이 두 App의 것이 된다. 다른 가지가 제 App으로 쓴
+            // 후보만 따로 남는다.
+            let apart = self.used_apart(k, branches);
+            match &mut self.join {
+                Some(join) if apart => {
+                    join.apart.insert(k);
+                }
+                Some(join) => join.consumed.push(k),
+                None if apart => {}
+                None => self.accs[k].superseded = true,
+            }
+            let mut sources = self.accs[k].absorbed.clone();
+            sources.insert(k);
+            self.accs[merged].absorbed.extend(sources);
+            // 후보의 목록은 잠깐 꺼냈다가 돌려놓는다 — 복사하지 않고 두 누적기를 함께 본다.
+            let services = std::mem::take(&mut self.accs[k].services);
+            let defaults = std::mem::take(&mut self.accs[k].defaults);
+            let acc = &mut self.accs[merged];
+            acc.absorb(&services);
+            // default_service는 App마다 한두 개다 — 색인 없이 새 후보의 것만 견준다.
+            for default in &defaults {
+                if !acc.defaults.contains(default) {
+                    acc.defaults.push(default.clone());
+                }
+            }
+            let own = self.accs[k].normalize;
+            normalize = Some(match normalize {
+                Some(seen) if seen != own => Normalize::Unknown,
+                _ => own,
+            });
+            self.accs[k].services = services;
+            self.accs[k].defaults = defaults;
+        }
+        if let Some(join) = &mut self.join {
+            join.results.insert(merged);
+        }
+        let loc = self.loc(at);
+        let acc = &mut self.accs[merged];
+        // 결과가 된 누적기는 안쪽 식이나 앞선 합류점이 소비했더라도 이제 그 이름의 App이다.
+        acc.superseded = false;
+        acc.normalize = normalize.unwrap_or_default();
+        acc.absorb(&[Rc::new(Svc::Unknown {
+            loc,
+            what: "a conditional or repeated registration".to_string(),
+        })]);
+        Some(Val::App(merged))
+    }
+
+    /// 합치는 가지 가운데 누적기 `k`를 이름으로 읽고도 그 가지의 값이 `k`에서 이어진 것이 아닌 가지가 있는가 —
+    /// 그 가지에서 `k`는 합친 결과와 다른 제 App이다.
+    ///
+    /// `let a = App::new()…; if x { b = App::new(); HttpServer::new(move || a); } else { b = a; }`의 `a`는 `x`인
+    /// 경로에서 제 서버로 쓰이고 아닌 경로에서만 `b`로 이어진다 — 합친 `b`로 이어졌다고 `a`의 App을 내지 않으면
+    /// 실제로 서빙되는 App 하나가 사라진다. 어느 가지도 읽지 않은 후보(`if x { b = App::new(); } else { b = a; }`)는
+    /// 합친 결과로만 이어지니 따로 내지 않는다 — 따로 내면 같은 등록이 서버 둘의 것이 된다. 가지의 값이 `k`를
+    /// 이미 합친 누적기여도 그 가지에서 `k`는 그리로 이어진 것이다([`Acc::absorbed`]).
+    fn used_apart(&self, k: usize, branches: &[Option<&Val>]) -> bool {
+        self.arm_reads.len() == branches.len()
+            && branches.iter().zip(&self.arm_reads).any(|(value, reads)| {
+                let flows = matches!(value, Some(Val::App(v))
+                    if *v == k || self.accs[*v].absorbed.contains(&k));
+                reads.contains(&k) && !flows
+            })
+    }
+
+    /// 합친 App으로 이어졌다는 표시를 거둔다 — 표시는 "이 누적기를 가리키는 이름이 더 없다"는 뜻인데, 가지마다
+    /// 스코프를 따로 걷는 동안 누적기는 함께 쓰므로 한 가지의 소비가 다른 가지의 이름에도 보인다. 그 이름으로
+    /// 읽히거나 합류점의 결과가 되면 여전히 App이다. 소비한 뒤 같은 경로에서 다시 읽는 코드는 옮겨 간 값을 쓰는
+    /// 것이라 컴파일되지 않으니, 되살아나는 것은 다른 경로의 이름뿐이다.
+    fn revive(&mut self, value: Option<&Val>) {
+        if let Some(Val::App(k)) = value {
+            self.accs[*k].superseded = false;
+        }
+    }
+
+    /// 팩토리 함수가 돌려준 App을 호출 지점의 App으로 복사한다 — 호출 지점마다 이어지는
+    /// 등록이 다르니 누적기를 나눈다.
+    fn instantiate(&mut self, k: usize, at: Span) -> usize {
+        let n = self.new_acc(Some(at));
+        self.accs[k].instantiated = true;
+        self.accs[n].services = self.accs[k].services.clone();
+        self.accs[n].defaults = self.accs[k].defaults.clone();
+        self.accs[n].normalize = self.accs[k].normalize;
+        n
+    }
+
+    /// 누적기가 만들어진 뒤에 열린 조건 영역 안이면 한계 항목을 (영역마다 한 번) 넣는다.
+    fn mark_conditional(&mut self, k: usize) {
+        let extra = self
+            .regions
+            .iter()
+            .find(|r| !self.accs[k].regions.contains(&r.id))
+            .cloned();
+        if let Some(r) = extra {
+            if self.accs[k].marked.insert(r.id) {
+                self.accs[k].push(Rc::new(Svc::Unknown {
+                    loc: r.loc,
+                    what: r.what.to_string(),
+                }));
+            }
+        }
+    }
+
+    /// 누적기에 서비스를 등록한다.
+    fn register(&mut self, k: usize, svcs: Vec<Svc>) {
+        self.mark_conditional(k);
+        for svc in svcs {
+            self.accs[k].push(Rc::new(svc));
+        }
+    }
+
+    fn register_unknown(&mut self, k: usize, span: Span, what: &str) {
+        let loc = self.loc(span);
+        self.register(
+            k,
+            vec![Svc::Unknown {
+                loc,
+                what: what.to_string(),
+            }],
+        );
+    }
+
+    /// 크레이트 함수의 반환 값(스코프·리소스·App 등)을 평가한다. `#[cfg]`로 갈린 동명
+    /// 정의는 모두 걷는다.
     fn eval_fn(&mut self, id: &str) -> Option<Val> {
         if let Some(v) = self.memo.get(id) {
             return v.clone();
@@ -438,234 +925,349 @@ impl Eval<'_> {
         if self.stack.iter().any(|s| s == id) {
             return None;
         }
-        let site = self.fns.get(id)?;
+        let fns = self.fns;
+        let sites = fns.get(id)?;
         self.stack.push(id.to_string());
-        let mut env = BTreeMap::new();
-        let mut result = None;
-        for stmt in &site.item.block.stmts {
-            match stmt {
-                syn::Stmt::Local(l) => {
-                    if let (Some(name), Some(init)) = (pat_ident(&l.pat), &l.init) {
-                        if let Some(v) = self.eval(site, &env, &init.expr) {
-                            env.insert(name, v);
-                        }
-                    }
-                }
-                syn::Stmt::Expr(syn::Expr::Return(r), _) => {
-                    result = r.expr.as_ref().and_then(|e| self.eval(site, &env, e));
-                    break;
-                }
-                syn::Stmt::Expr(e, None) => result = self.eval(site, &env, e),
-                _ => {}
-            }
+        let mut results: Vec<Option<Val>> = Vec::new();
+        for site in sites {
+            results.push(self.eval_site(site, None));
         }
         self.stack.pop();
+        let result = if results.len() == 1 {
+            results.pop().flatten()
+        } else if results.iter().any(Option::is_some) {
+            let saved = std::mem::replace(&mut self.cur, Cur::of(&sites[0]));
+            let refs: Vec<Option<&Val>> = results.iter().map(Option::as_ref).collect();
+            let merged = self.merge(None, &refs, sites[0].item.sig.ident.span(), Region::Cfg);
+            self.cur = saved;
+            merged
+        } else {
+            None
+        };
         self.memo.insert(id.to_string(), result.clone());
         result
     }
 
-    /// 식을 평가한다.
-    fn eval(&mut self, site: &FnSite, env: &BTreeMap<String, Val>, e: &syn::Expr) -> Option<Val> {
-        match e {
-            syn::Expr::Paren(p) => self.eval(site, env, &p.expr),
-            syn::Expr::Group(g) => self.eval(site, env, &g.expr),
-            syn::Expr::Path(p) => env.get(&p.path.get_ident()?.to_string()).cloned(),
-            syn::Expr::Call(c) => self.eval_call(site, env, c),
-            syn::Expr::MethodCall(m) => {
-                let recv = self.eval(site, env, &m.receiver)?;
-                let args: Vec<&syn::Expr> = m.args.iter().collect();
-                Some(self.apply(site, env, recv, &m.method.to_string(), &args, m.span()))
+    /// 함수 정의 하나를 구문 순서대로 걷는다. `bind`는 호출 지점이 넘긴 손잡이를 받을
+    /// 매개변수 위치다(`fn install(v: u8, cfg: &mut ServiceConfig)`의 1).
+    fn eval_site(&mut self, site: &FnSite, bind: Option<(usize, Val)>) -> Option<Val> {
+        let saved_cur = std::mem::replace(&mut self.cur, Cur::of(site));
+        let saved_scopes = std::mem::take(&mut self.scopes);
+        let saved_returns = std::mem::take(&mut self.returns);
+        // 이 함수의 코드를 감싸는 조건 — 블록 안 선언의 `#[cfg]`를 여기에 견준다.
+        let own = crate::modtree::cfg_of(&site.item.attrs);
+        for cfg in self.ctx.module_cfgs(&site.module).into_iter().chain(own) {
+            self.scopes.enter_cfg(cfg);
+        }
+        self.scopes.push();
+        for (i, input) in site.item.sig.inputs.iter().enumerate() {
+            let syn::FnArg::Typed(t) = input else {
+                continue;
+            };
+            self.scopes.bind_pat(&t.pat);
+            if let Some((at, v)) = &bind {
+                if *at == i {
+                    if let Some(name) = pat_ident(&t.pat) {
+                        self.scopes.bind(name, Slot::Val(v.clone()));
+                    }
+                }
+            }
+        }
+        let tail = flow::block(self, &site.item.block);
+        let ends_in_return = matches!(
+            site.item.block.stmts.last(),
+            Some(syn::Stmt::Expr(syn::Expr::Return(_), _))
+        );
+        let mut values = std::mem::replace(&mut self.returns, saved_returns);
+        if !ends_in_return {
+            values.push(tail);
+        }
+        let result = match values.len() {
+            0 => None,
+            1 => values.pop().flatten(),
+            _ if values.iter().any(Option::is_some) => {
+                let refs: Vec<Option<&Val>> = values.iter().map(Option::as_ref).collect();
+                self.merge(None, &refs, site.item.sig.ident.span(), Region::Branch)
             }
             _ => None,
+        };
+        self.scopes = saved_scopes;
+        self.cur = saved_cur;
+        result
+    }
+
+    /// 인자를 평가한다 — 값은 손잡이가 넘어가는지 보는 데 쓴다.
+    fn arg_values<'e>(
+        &mut self,
+        args: impl IntoIterator<Item = &'e syn::Expr>,
+    ) -> Vec<Option<Val>> {
+        args.into_iter().map(|a| flow::eval(self, a)).collect()
+    }
+
+    /// 따라가지 못하는 호출에 App·ServiceConfig가 넘어갔다 — 거기서 등록이 더 붙을 수 있다.
+    fn handles_escaped(&mut self, values: &[Option<Val>], span: Span) {
+        for v in values {
+            match v {
+                Some(Val::Config(k)) => self.register_unknown(
+                    *k,
+                    span,
+                    "a configuration call the analyzer could not resolve",
+                ),
+                Some(Val::App(_)) => {
+                    let at = self.at(&self.loc(span));
+                    self.out_gaps.push(super::common::Gap {
+                        prefix: "route-coverage:",
+                        text: format!(
+                            "an App passed to a function at {at} may receive more registrations there"
+                        ),
+                        scope: None,
+                    });
+                }
+                _ => {}
+            }
         }
     }
 
     /// 생성 호출 — App·Scope·Resource·Route 생성자와 크레이트 함수.
-    fn eval_call(
-        &mut self,
-        site: &FnSite,
-        env: &BTreeMap<String, Val>,
-        c: &syn::ExprCall,
-    ) -> Option<Val> {
+    fn eval_call(&mut self, c: &syn::ExprCall) -> Option<Val> {
         let syn::Expr::Path(p) = &*c.func else {
+            flow::eval(self, &c.func);
+            let values = self.arg_values(&c.args);
+            self.handles_escaped(&values, c.span());
             return None;
         };
         let segs = path_segments(&p.path);
-        let module = site.module.clone();
-        if let Some(id) = self.ctx.resolve_vertex(&module, &segs) {
+        let target = match self.scopes.lookup(&segs) {
+            // 지역 이름(클로저·지역 fn)을 부른다 — 모듈의 동명 함수가 아니다.
+            Looked::Slot(_) | Looked::Shadowed => {
+                let values = self.arg_values(&c.args);
+                self.handles_escaped(&values, c.span());
+                return None;
+            }
+            Looked::Use(full) => full,
+            Looked::Free => segs.clone(),
+        };
+        if c.args.len() == 1 && (p.path.is_ident("Ok") || p.path.is_ident("Some")) {
+            return flow::eval(self, &c.args[0]);
+        }
+        let module = self.cur.module.clone();
+        let file = self.cur.file.clone();
+        let mut values: Option<Vec<Option<Val>>> = None;
+        if let Some(id) = self.ctx.resolve_item(&module, &target) {
             if self.fns.contains_key(&id) {
-                if let Some(v) = self.eval_fn(&id) {
-                    return Some(v);
+                let vals = self.arg_values(&c.args);
+                // 설정 함수에 ServiceConfig를 넘기는 호출 — 넘긴 인자 위치의 매개변수에 묶는다.
+                let passed = vals.iter().enumerate().find_map(|(i, v)| match v {
+                    Some(Val::Config(k)) => Some((i, *k)),
+                    _ => None,
+                });
+                if let Some((i, k)) = passed {
+                    self.config_fn(&id, k, Some(i), c.span());
+                    return None;
                 }
+                match self.eval_fn(&id) {
+                    Some(Val::App(k)) => return Some(Val::App(self.instantiate(k, c.span()))),
+                    Some(v) => return Some(v),
+                    None => {}
+                }
+                values = Some(vals);
             }
         }
         let args: Vec<&syn::Expr> = c.args.iter().collect();
-        let loc = Loc {
-            file: site.file.clone(),
-            span: c.span(),
-        };
-        let pa = |ev: &mut Self, e: &syn::Expr| path_arg(ev.ctx, &site.module, &site.file, e);
-        if self.is_actix(&module, &segs, &["App", "new"]) {
-            return Some(Val::App(AppVal::default()));
+        if self.is_actix(&segs, &["App", "new"]) {
+            return Some(Val::App(self.new_acc(Some(c.span()))));
         }
-        if self.is_actix(&module, &segs, &["scope"])
-            || self.is_actix(&module, &segs, &["Scope", "new"])
+        if self.is_actix(&segs, &["scope"]) || self.is_actix(&segs, &["Scope", "new"]) {
+            if let [prefix] = args.as_slice() {
+                return Some(Val::Scope(Rc::new(ScopeVal {
+                    prefix: path_arg(self.ctx, &self.scopes, &module, &file, prefix),
+                    guard: Guard::default(),
+                    services: Vec::new(),
+                    normalize: None,
+                    defaults: Vec::new(),
+                })));
+            }
+        }
+        if self.is_actix(&segs, &["resource"])
+            || self.is_actix(&segs, &["Resource", "new"])
+            || self.is_actix(&segs, &["service"])
         {
-            let [prefix] = args.as_slice() else {
-                return None;
-            };
-            return Some(Val::Scope(ScopeVal {
-                prefix: pa(self, prefix),
-                guard: Guard::default(),
-                services: Vec::new(),
-                normalize: None,
-                defaults: Vec::new(),
-            }));
+            if let [paths] = args.as_slice() {
+                return Some(Val::Resource(Rc::new(ResourceVal {
+                    paths: self.resource_paths(paths),
+                    loc: self.loc(paths.span()),
+                    guard: Guard::default(),
+                    routes: Vec::new(),
+                })));
+            }
         }
-        if self.is_actix(&module, &segs, &["resource"])
-            || self.is_actix(&module, &segs, &["Resource", "new"])
-            || self.is_actix(&module, &segs, &["service"])
-        {
-            let [paths] = args.as_slice() else {
-                return None;
-            };
-            return Some(Val::Resource(ResourceVal {
-                paths: self.resource_paths(site, paths),
-                loc: Loc {
-                    file: site.file.clone(),
-                    span: paths.span(),
-                },
-                guard: Guard::default(),
-                routes: Vec::new(),
-            }));
+        if self.is_actix(&segs, &["redirect"]) || self.is_actix(&segs, &["Redirect", "new"]) {
+            if let [from, _] = args.as_slice() {
+                return Some(Val::Resource(Rc::new(ResourceVal {
+                    paths: vec![path_arg(self.ctx, &self.scopes, &module, &file, from)],
+                    loc: self.loc(from.span()),
+                    guard: Guard::default(),
+                    routes: vec![RouteVal::any(HandlerRef::Unknown)],
+                })));
+            }
         }
-        if self.is_actix(&module, &segs, &["redirect"])
-            || self.is_actix(&module, &segs, &["Redirect", "new"])
-        {
-            let [from, _] = args.as_slice() else {
-                return None;
-            };
-            return Some(Val::Resource(ResourceVal {
-                paths: vec![pa(self, from)],
-                loc: Loc {
-                    file: site.file.clone(),
-                    span: from.span(),
-                },
-                guard: Guard::default(),
-                routes: vec![RouteVal::any(HandlerRef::Unknown)],
-            }));
-        }
-        if is_api(
-            self.imports(&module),
-            &segs,
-            "actix_files",
-            &["Files", "new"],
-        ) {
-            let [prefix, _] = args.as_slice() else {
-                return None;
-            };
-            return Some(Val::Files(pa(self, prefix)));
+        if self.is_api(&segs, "actix_files", &["Files", "new"]) {
+            if let [prefix, _] = args.as_slice() {
+                return Some(Val::Files(Rc::new(path_arg(
+                    self.ctx,
+                    &self.scopes,
+                    &module,
+                    &file,
+                    prefix,
+                ))));
+            }
         }
         let name = segs.last()?.clone();
         if let Some((_, verb)) = METHOD_MACROS.iter().find(|(m, _)| *m == name) {
-            if self.is_actix(&module, &segs, &["web", name.as_str()]) && args.is_empty() {
-                return Some(Val::Route(RouteVal {
+            if self.is_actix(&segs, &["web", name.as_str()]) && args.is_empty() {
+                return Some(Val::Route(Rc::new(RouteVal {
                     guard: Guard {
                         methods: Some([verb.to_string()].into()),
                         narrowed: false,
                     },
                     handler: HandlerRef::Unknown,
-                }));
+                })));
             }
         }
-        if self.is_actix(&module, &segs, &["web", "route"])
-            || self.is_actix(&module, &segs, &["Route", "new"])
-        {
-            return Some(Val::Route(RouteVal::any(HandlerRef::Unknown)));
+        if self.is_actix(&segs, &["web", "route"]) || self.is_actix(&segs, &["Route", "new"]) {
+            return Some(Val::Route(Rc::new(RouteVal::any(HandlerRef::Unknown))));
         }
-        if self.is_actix(&module, &segs, &["web", "method"]) {
-            let [m] = args.as_slice() else { return None };
-            return Some(Val::Route(RouteVal {
-                guard: method_guard(m),
-                handler: HandlerRef::Unknown,
-            }));
+        if self.is_actix(&segs, &["web", "method"]) {
+            if let [m] = args.as_slice() {
+                return Some(Val::Route(Rc::new(RouteVal {
+                    guard: self.method_guard(m),
+                    handler: HandlerRef::Unknown,
+                })));
+            }
         }
-        if self.is_actix(&module, &segs, &["web", "to"]) {
-            let [h] = args.as_slice() else { return None };
-            return Some(Val::Route(RouteVal::any(handler_ref(
-                &site.module,
-                &site.file,
-                h,
-            ))));
+        if self.is_actix(&segs, &["web", "to"]) {
+            if let [h] = args.as_slice() {
+                return Some(Val::Route(Rc::new(RouteVal::any(handler_ref(
+                    &self.scopes,
+                    &module,
+                    &file,
+                    h,
+                )))));
+            }
         }
-        let _ = (env, loc);
+        let values = match values {
+            Some(v) => v,
+            None => self.arg_values(&c.args),
+        };
+        self.handles_escaped(&values, c.span());
         None
     }
 
+    /// 메서드 호출 — 수신자 값에 체인 메서드를 적용한다.
+    fn eval_method(&mut self, m: &syn::ExprMethodCall) -> Option<Val> {
+        let args: Vec<&syn::Expr> = m.args.iter().collect();
+        match flow::eval(self, &m.receiver) {
+            Some(recv) => {
+                // App의 빌더 메서드는 `self`를 받는다 — `let mut b = a.wrap(..);` 뒤로 `a`는 옮겨 간 이름이다.
+                // 빌려 보기만 하는 메서드(`a.type_id()`)까지 옮겼다고 보면 뒤의 `a.route(..)`가 사라진다.
+                let method = m.method.to_string();
+                if self.consumes(&method) {
+                    if let Some(source) = flow::whole_name(&m.receiver) {
+                        self.moved(&source);
+                    }
+                }
+                Some(self.apply(recv, &method, &args, m.span()))
+            }
+            None => {
+                let values = self.arg_values(args);
+                self.handles_escaped(&values, m.span());
+                None
+            }
+        }
+    }
+
     /// `web::resource`의 경로 — 리터럴 하나 또는 배열·`vec!` 원소들.
-    fn resource_paths(&mut self, site: &FnSite, e: &syn::Expr) -> Vec<PathArg> {
+    fn resource_paths(&mut self, e: &syn::Expr) -> Vec<PathArg> {
+        let module = self.cur.module.clone();
+        let file = self.cur.file.clone();
+        let parsed;
         let elems: Vec<&syn::Expr> = match e {
             syn::Expr::Array(a) => a.elems.iter().collect(),
-            syn::Expr::Reference(r) => return self.resource_paths(site, &r.expr),
+            syn::Expr::Reference(r) => return self.resource_paths(&r.expr),
+            syn::Expr::Paren(p) => return self.resource_paths(&p.expr),
+            syn::Expr::Macro(m) if m.mac.path.is_ident("vec") => {
+                let parser = Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated;
+                match m.mac.parse_body_with(parser) {
+                    Ok(list) => {
+                        parsed = list;
+                        parsed.iter().collect()
+                    }
+                    Err(_) => vec![e],
+                }
+            }
             _ => vec![e],
         };
         elems
             .into_iter()
-            .map(|x| path_arg(self.ctx, &site.module, &site.file, x))
+            .map(|x| path_arg(self.ctx, &self.scopes, &module, &file, x))
             .collect()
     }
 
     /// 체인 메서드를 값에 적용한다. 모르는 메서드는 투명하다(`wrap`·`app_data` 등).
-    fn apply(
-        &mut self,
-        site: &FnSite,
-        env: &BTreeMap<String, Val>,
-        recv: Val,
-        name: &str,
-        args: &[&syn::Expr],
-        span: proc_macro2::Span,
-    ) -> Val {
-        let loc = Loc {
-            file: site.file.clone(),
-            span,
-        };
+    fn apply(&mut self, recv: Val, name: &str, args: &[&syn::Expr], span: Span) -> Val {
+        let loc = self.loc(span);
+        let module = self.cur.module.clone();
+        let file = self.cur.file.clone();
         match recv {
-            Val::App(mut a) => {
+            Val::App(k) | Val::Config(k) => {
                 match (name, args) {
                     ("service", [x]) => {
-                        let svcs = self.services_of(site, env, x);
-                        a.services.extend(svcs);
+                        let svcs = self.services_of(x);
+                        self.register(k, svcs);
                     }
-                    ("route", [p, r]) => a.services.push(self.route_resource(site, env, p, r)),
-                    ("configure", [f]) => {
-                        let (svcs, defaults) = self.configure(site, f);
-                        a.services.extend(svcs);
-                        a.defaults.extend(defaults);
+                    ("route", [p, r]) => {
+                        let svc = self.route_resource(p, r);
+                        self.register(k, vec![svc]);
                     }
-                    ("default_service", [_]) => a.defaults.push(loc),
-                    ("wrap", [mw]) => {
+                    ("configure", [f]) => self.configure_into(k, f),
+                    ("default_service", [x]) => {
+                        self.arg_values([*x]);
+                        self.mark_conditional(k);
+                        self.accs[k].defaults.push(loc);
+                    }
+                    ("wrap", [mw]) if matches!(recv, Val::App(_)) => {
                         if let Some(n) = normalize_of(mw) {
-                            a.normalize = n;
+                            self.accs[k].normalize = n;
                         }
                     }
-                    _ => {}
+                    _ => {
+                        let values = self.arg_values(args.iter().copied());
+                        // 자기 자신에게 다시 넘기는 손잡이는 없다 — 다른 손잡이만 본다.
+                        self.handles_escaped(&values, span);
+                    }
                 }
-                Val::App(a)
+                recv
             }
-            Val::Scope(mut s) => {
+            Val::Scope(rc) => {
+                let mut s = Rc::unwrap_or_clone(rc);
                 match (name, args) {
                     ("service", [x]) => {
-                        let svcs = self.services_of(site, env, x);
-                        s.services.extend(svcs);
+                        let svcs = self.services_of(x);
+                        s.services.extend(svcs.into_iter().map(Rc::new));
                     }
-                    ("route", [p, r]) => s.services.push(self.route_resource(site, env, p, r)),
+                    ("route", [p, r]) => {
+                        let svc = self.route_resource(p, r);
+                        s.services.push(Rc::new(svc));
+                    }
                     ("configure", [f]) => {
-                        let (svcs, defaults) = self.configure(site, f);
-                        s.services.extend(svcs);
-                        s.defaults.extend(defaults);
+                        let k = self.new_acc(None);
+                        self.configure_into(k, f);
+                        let acc = std::mem::take(&mut self.accs[k]);
+                        s.services.extend(acc.services);
+                        s.defaults.extend(acc.defaults);
                     }
                     ("default_service", [_]) => s.defaults.push(loc),
-                    ("guard", [g]) => s.guard = s.guard.and(&guard_of(g)),
+                    ("guard", [g]) => s.guard = s.guard.and(&self.guard_of(g)),
                     ("wrap", [mw]) => {
                         if let Some(n) = normalize_of(mw) {
                             s.normalize = Some(n);
@@ -673,20 +1275,24 @@ impl Eval<'_> {
                     }
                     _ => {}
                 }
-                Val::Scope(s)
+                Val::Scope(Rc::new(s))
             }
-            Val::Resource(mut r) => {
+            Val::Resource(rc) => {
+                let mut r = Rc::unwrap_or_clone(rc);
                 match (name, args) {
-                    ("route", [x]) => match self.eval(site, env, x) {
-                        Some(Val::Route(rv)) => r.routes.push(rv),
+                    ("route", [x]) => match flow::eval(self, x) {
+                        Some(Val::Route(rv)) => r.routes.push((*rv).clone()),
                         _ => r.routes.push(RouteVal::any(HandlerRef::Unknown)),
                     },
                     ("to" | "finish", [h]) => {
                         r.routes
-                            .push(RouteVal::any(handler_ref(&site.module, &site.file, h)))
+                            .push(RouteVal::any(handler_ref(&self.scopes, &module, &file, h)))
                     }
-                    ("default_service", [x]) => r.routes.push(self.default_route(site, env, x)),
-                    ("guard", [g]) => r.guard = r.guard.and(&guard_of(g)),
+                    ("default_service", [x]) => {
+                        let route = self.default_route(x);
+                        r.routes.push(route);
+                    }
+                    ("guard", [g]) => r.guard = r.guard.and(&self.guard_of(g)),
                     (m, [h]) => {
                         if let Some((_, verb)) = METHOD_MACROS
                             .iter()
@@ -697,106 +1303,60 @@ impl Eval<'_> {
                                     methods: Some([verb.to_string()].into()),
                                     narrowed: false,
                                 },
-                                handler: handler_ref(&site.module, &site.file, h),
+                                handler: handler_ref(&self.scopes, &module, &file, h),
                             });
                         }
                     }
                     _ => {}
                 }
-                Val::Resource(r)
+                Val::Resource(Rc::new(r))
             }
-            Val::Route(mut rv) => {
+            Val::Route(rc) => {
+                let mut rv = Rc::unwrap_or_clone(rc);
                 match (name, args) {
-                    ("to", [h]) => rv.handler = handler_ref(&site.module, &site.file, h),
-                    ("method", [m]) => rv.guard = rv.guard.and(&method_guard(m)),
-                    ("guard", [g]) => rv.guard = rv.guard.and(&guard_of(g)),
+                    ("to", [h]) => rv.handler = handler_ref(&self.scopes, &module, &file, h),
+                    ("method", [m]) => rv.guard = rv.guard.and(&self.method_guard(m)),
+                    ("guard", [g]) => rv.guard = rv.guard.and(&self.guard_of(g)),
                     _ => {}
                 }
-                Val::Route(rv)
+                Val::Route(Rc::new(rv))
             }
             other => other,
         }
     }
 
     /// `default_service(web::to(h))`처럼 핸들러가 보이면 그 핸들러의 ANY 라우트.
-    fn default_route(
-        &mut self,
-        site: &FnSite,
-        env: &BTreeMap<String, Val>,
-        x: &syn::Expr,
-    ) -> RouteVal {
-        match self.eval(site, env, x) {
-            Some(Val::Route(rv)) => RouteVal::any(rv.handler),
+    fn default_route(&mut self, x: &syn::Expr) -> RouteVal {
+        match flow::eval(self, x) {
+            Some(Val::Route(rv)) => RouteVal::any(rv.handler.clone()),
             _ => RouteVal::any(HandlerRef::Unknown),
         }
     }
 
     /// `App::route(path, route)` — 라우트 가드를 리소스 수준으로 옮긴다(app.rs:227-233).
-    fn route_resource(
-        &mut self,
-        site: &FnSite,
-        env: &BTreeMap<String, Val>,
-        p: &syn::Expr,
-        r: &syn::Expr,
-    ) -> Svc {
-        let route = match self.eval(site, env, r) {
-            Some(Val::Route(rv)) => rv,
+    fn route_resource(&mut self, p: &syn::Expr, r: &syn::Expr) -> Svc {
+        let route = match flow::eval(self, r) {
+            Some(Val::Route(rv)) => (*rv).clone(),
             _ => RouteVal::any(HandlerRef::Unknown),
         };
+        let module = self.cur.module.clone();
+        let file = self.cur.file.clone();
         Svc::Resource(ResourceVal {
-            paths: vec![path_arg(self.ctx, &site.module, &site.file, p)],
-            loc: Loc {
-                file: site.file.clone(),
-                span: p.span(),
-            },
+            paths: vec![path_arg(self.ctx, &self.scopes, &module, &file, p)],
+            loc: self.loc(p.span()),
             guard: route.guard.clone(),
             routes: vec![RouteVal::any(route.handler)],
         })
     }
 
-    /// `.service(x)`의 서비스들 — 매크로 핸들러, 리소스·스코프 식, 튜플.
-    fn services_of(
-        &mut self,
-        site: &FnSite,
-        env: &BTreeMap<String, Val>,
-        x: &syn::Expr,
-    ) -> Vec<Svc> {
-        let loc = Loc {
-            file: site.file.clone(),
-            span: x.span(),
-        };
-        match x {
-            syn::Expr::Tuple(t) => {
-                return t
-                    .elems
-                    .iter()
-                    .flat_map(|e| self.services_of(site, env, e))
-                    .collect()
-            }
-            syn::Expr::Paren(p) => return self.services_of(site, env, &p.expr),
-            syn::Expr::Path(p)
-                if p.path
-                    .get_ident()
-                    .is_none_or(|i| !env.contains_key(&i.to_string())) =>
-            {
-                let segs = path_segments(&p.path);
-                if let Some(id) = self.ctx.resolve_vertex(&site.module, &segs) {
-                    if self.macros.contains_key(&id) {
-                        self.registered.insert(id.clone());
-                        return vec![Svc::Macro(id)];
-                    }
-                }
-                return vec![Svc::Unknown {
-                    loc,
-                    what: "a service the analyzer could not resolve".to_string(),
-                }];
-            }
-            _ => {}
-        }
-        match self.eval(site, env, x) {
-            Some(Val::Resource(r)) => vec![Svc::Resource(r)],
-            Some(Val::Scope(s)) => vec![Svc::Scope(s)],
-            Some(Val::Files(p)) => vec![Svc::Files { prefix: p }],
+    /// 평가한 값을 등록할 서비스로 바꾼다.
+    fn svc_of(&self, v: Option<Val>, loc: Loc) -> Vec<Svc> {
+        match v {
+            Some(Val::Resource(r)) => vec![Svc::Resource((*r).clone())],
+            Some(Val::Scope(s)) => vec![Svc::Scope((*s).clone())],
+            Some(Val::Files(p)) => vec![Svc::Files {
+                prefix: (*p).clone(),
+            }],
             _ => vec![Svc::Unknown {
                 loc,
                 what: "a service the analyzer could not evaluate".to_string(),
@@ -804,285 +1364,254 @@ impl Eval<'_> {
         }
     }
 
-    /// `.configure(f)` — `fn f(cfg: &mut ServiceConfig)` 또는 클로저 본문의 등록.
-    fn configure(&mut self, site: &FnSite, f: &syn::Expr) -> (Vec<Svc>, Vec<Loc>) {
-        let loc = Loc {
-            file: site.file.clone(),
-            span: f.span(),
-        };
-        let unknown = |what: &str| {
-            (
-                vec![Svc::Unknown {
-                    loc: loc.clone(),
-                    what: what.to_string(),
-                }],
-                Vec::new(),
-            )
-        };
+    /// `.service(x)`의 서비스들 — 매크로 핸들러, 리소스·스코프 식, 튜플.
+    fn services_of(&mut self, x: &syn::Expr) -> Vec<Svc> {
+        let loc = self.loc(x.span());
+        match x {
+            syn::Expr::Tuple(t) => {
+                return t.elems.iter().flat_map(|e| self.services_of(e)).collect()
+            }
+            syn::Expr::Paren(p) => return self.services_of(&p.expr),
+            syn::Expr::Path(p) if p.qself.is_none() => {
+                let segs = path_segments(&p.path);
+                let unresolved = |loc: Loc| {
+                    vec![Svc::Unknown {
+                        loc,
+                        what: "a service the analyzer could not resolve".to_string(),
+                    }]
+                };
+                // 지역 이름이 먼저다 — 지역 값이면 그 값, 값을 모르는 지역 이름이면 모듈의
+                // 동명 매크로 핸들러가 아니다.
+                let target = match self.scopes.lookup(&segs) {
+                    Looked::Slot(Slot::Val(v)) => {
+                        let v = v.clone();
+                        return self.svc_of(Some(v), loc);
+                    }
+                    Looked::Slot(Slot::Alias(target)) => target.clone(),
+                    Looked::Slot(_) | Looked::Shadowed => return unresolved(loc),
+                    Looked::Use(full) => full,
+                    Looked::Free => segs,
+                };
+                let module = self.cur.module.clone();
+                if let Some(id) = self.ctx.resolve_item(&module, &target) {
+                    if self.macros.contains_key(&id) {
+                        self.registered.insert(id.clone());
+                        return vec![Svc::Macro(id)];
+                    }
+                }
+                return unresolved(loc);
+            }
+            _ => {}
+        }
+        let v = flow::eval(self, x);
+        self.svc_of(v, loc)
+    }
+
+    /// `.configure(f)` — `fn f(cfg: &mut ServiceConfig)` 또는 클로저 본문의 등록을
+    /// 누적기 `k`에 쌓는다.
+    fn configure_into(&mut self, k: usize, f: &syn::Expr) {
         match f {
+            syn::Expr::Paren(p) => self.configure_into(k, &p.expr),
+            syn::Expr::Reference(r) => self.configure_into(k, &r.expr),
             syn::Expr::Closure(c) => {
                 let Some(param) = c.inputs.first().and_then(pat_ident) else {
-                    return unknown("a configure closure without a named parameter");
+                    self.register_unknown(
+                        k,
+                        f.span(),
+                        "a configure closure without a named parameter",
+                    );
+                    return;
                 };
-                let mut acc = Config::default();
-                self.config_expr(site, &param, &c.body, &mut acc);
-                (acc.services, acc.defaults)
+                let kept = self.returns.len();
+                self.scopes.push();
+                for input in &c.inputs {
+                    self.scopes.bind_pat(input);
+                }
+                self.scopes.bind(param, Slot::Val(Val::Config(k)));
+                flow::eval(self, &c.body);
+                self.scopes.pop();
+                self.returns.truncate(kept);
             }
             syn::Expr::Path(p) => {
                 let segs = path_segments(&p.path);
-                match self.ctx.resolve_vertex(&site.module, &segs) {
+                let target = match self.scopes.lookup(&segs) {
+                    Looked::Slot(Slot::Alias(target)) => Some(target.clone()),
+                    Looked::Slot(_) | Looked::Shadowed => None,
+                    Looked::Use(full) => Some(full),
+                    Looked::Free => Some(segs),
+                };
+                let module = self.cur.module.clone();
+                let id = target.and_then(|t| self.ctx.resolve_item(&module, &t));
+                match id {
                     Some(id) if self.fns.contains_key(&id) => {
-                        let mut acc = Config::default();
-                        self.config_fn(&id, &mut acc);
-                        (acc.services, acc.defaults)
+                        self.config_fn(&id, k, None, f.span())
                     }
-                    _ => unknown("a configure function the analyzer could not resolve"),
+                    _ => self.register_unknown(
+                        k,
+                        f.span(),
+                        "a configure function the analyzer could not resolve",
+                    ),
                 }
             }
-            _ => unknown("a configure argument the analyzer could not evaluate"),
+            _ => self.register_unknown(
+                k,
+                f.span(),
+                "a configure argument the analyzer could not evaluate",
+            ),
         }
     }
 
-    /// `fn f(cfg: &mut ServiceConfig)`의 본문을 평가해 등록을 모은다.
-    fn config_fn(&mut self, id: &str, acc: &mut Config) {
+    /// 설정 함수의 본문을 걸어 등록을 누적기 `k`에 쌓는다. `at`은 호출 지점이
+    /// ServiceConfig를 넘긴 인자 위치다 — 없으면 타입이 `ServiceConfig`인 첫 매개변수다.
+    fn config_fn(&mut self, id: &str, k: usize, at: Option<usize>, call: Span) {
         if self.stack.iter().any(|s| s == id) {
+            self.register_unknown(
+                k,
+                call,
+                "a recursive configuration call the analyzer does not follow",
+            );
             return;
         }
-        let Some(site) = self.fns.get(id) else { return };
-        let Some(param) = site.item.sig.inputs.iter().find_map(|a| match a {
-            syn::FnArg::Typed(t) => pat_ident(&t.pat),
-            syn::FnArg::Receiver(_) => None,
-        }) else {
-            return;
-        };
+        let fns = self.fns;
+        let Some(sites) = fns.get(id) else { return };
         self.stack.push(id.to_string());
-        for stmt in &site.item.block.stmts {
-            if let syn::Stmt::Expr(e, _) = stmt {
-                self.config_expr(site, &param, e, acc);
+        // `#[cfg]`로 갈린 정의가 여럿이면 어느 쪽 등록이 있을지는 빌드에 달렸다.
+        let conditional = sites.len() > 1;
+        for site in sites {
+            let typed = |i: &syn::FnArg| matches!(i, syn::FnArg::Typed(_));
+            let by_type = site.item.sig.inputs.iter().position(|i| match i {
+                syn::FnArg::Typed(t) => type_mentions(&t.ty, "ServiceConfig"),
+                syn::FnArg::Receiver(_) => false,
+            });
+            let index = at
+                .or(by_type)
+                .or_else(|| site.item.sig.inputs.iter().position(typed));
+            let Some(index) = index else {
+                self.register_unknown(
+                    k,
+                    call,
+                    "a configuration function without a parameter to bind",
+                );
+                continue;
+            };
+            if conditional {
+                self.region(true, Region::Cfg, site.item.sig.ident.span());
+            }
+            self.eval_site(site, Some((index, Val::Config(k))));
+            if conditional {
+                self.region(false, Region::Cfg, site.item.sig.ident.span());
             }
         }
         self.stack.pop();
     }
 
-    /// ServiceConfig 식 하나 — `cfg.service(..)` 체인, 블록, 다른 설정 함수 호출.
-    fn config_expr(&mut self, site: &FnSite, param: &str, e: &syn::Expr, acc: &mut Config) {
-        let env = BTreeMap::new();
-        match e {
-            syn::Expr::Block(b) => {
-                for stmt in &b.block.stmts {
-                    if let syn::Stmt::Expr(x, _) = stmt {
-                        self.config_expr(site, param, x, acc);
-                    }
-                }
-            }
-            syn::Expr::MethodCall(m) => {
-                // 체인을 뿌리부터 적용한다: cfg.service(a).service(b)
-                let mut calls = Vec::new();
-                let mut cur: &syn::Expr = e;
-                while let syn::Expr::MethodCall(mc) = cur {
-                    calls.push(mc);
-                    cur = &mc.receiver;
-                }
-                let rooted = matches!(cur, syn::Expr::Path(p) if p.path.is_ident(param));
-                if !rooted {
-                    let _ = m;
-                    return;
-                }
-                for mc in calls.into_iter().rev() {
-                    let args: Vec<&syn::Expr> = mc.args.iter().collect();
-                    match (mc.method.to_string().as_str(), args.as_slice()) {
-                        ("service", [x]) => {
-                            let svcs = self.services_of(site, &env, x);
-                            acc.services.extend(svcs);
-                        }
-                        ("route", [p, r]) => {
-                            let svc = self.route_resource(site, &env, p, r);
-                            acc.services.push(svc);
-                        }
-                        ("configure", [f]) => {
-                            let (svcs, defaults) = self.configure(site, f);
-                            acc.services.extend(svcs);
-                            acc.defaults.extend(defaults);
-                        }
-                        ("default_service", [_]) => acc.defaults.push(Loc {
-                            file: site.file.clone(),
-                            span: mc.span(),
-                        }),
-                        _ => {}
-                    }
-                }
-            }
-            syn::Expr::Call(c) => {
-                // 설정 함수에 cfg를 넘기는 호출 — `items::config(cfg)`
-                let passes = c.args.iter().any(|a| {
-                    let a = match a {
-                        syn::Expr::Reference(r) => &*r.expr,
-                        other => other,
-                    };
-                    matches!(a, syn::Expr::Path(p) if p.path.is_ident(param))
-                });
-                if let (true, syn::Expr::Path(p)) = (passes, &*c.func) {
-                    let segs = path_segments(&p.path);
-                    if let Some(id) = self.ctx.resolve_vertex(&site.module, &segs) {
-                        if self.fns.contains_key(&id) {
-                            self.config_fn(&id, acc);
-                            return;
-                        }
-                    }
-                    acc.services.push(Svc::Unknown {
-                        loc: Loc {
-                            file: site.file.clone(),
-                            span: c.span(),
-                        },
-                        what: "a configuration call the analyzer could not resolve".to_string(),
-                    });
-                }
-            }
-            syn::Expr::If(_)
-            | syn::Expr::Match(_)
-            | syn::Expr::ForLoop(_)
-            | syn::Expr::While(_)
-                if mentions_ident(e, param) =>
+    /// `Method::GET`·`http::Method::POST` 같은 method 식. 지역 이름이나 사용자 상수는
+    /// 철자로 동사를 정하지 않는다(narrowed).
+    fn method_guard(&mut self, e: &syn::Expr) -> Guard {
+        let syn::Expr::Path(p) = e else {
+            return Guard::narrowed();
+        };
+        let segs = path_segments(&p.path);
+        let target = match self.scopes.lookup(&segs) {
+            Looked::Slot(_) | Looked::Shadowed => return Guard::narrowed(),
+            Looked::Use(full) => full,
+            Looked::Free => segs,
+        };
+        let module = self.cur.module.clone();
+        let full = self.imports(&module).expand(&target);
+        match full.as_slice() {
+            [.., ty, verb]
+                if ty == "Method"
+                    && (HTTP_METHODS.contains(&verb.as_str()) || verb == "CONNECT") =>
             {
-                acc.services.push(Svc::Unknown {
-                    loc: Loc {
-                        file: site.file.clone(),
-                        span: e.span(),
-                    },
-                    what: "a conditional or repeated registration".to_string(),
-                });
+                Guard {
+                    methods: Some([verb.clone()].into()),
+                    narrowed: false,
+                }
             }
-            _ => {}
+            _ => Guard::narrowed(),
+        }
+    }
+
+    /// 가드 식 — `guard::Get()`·`guard::Method(..)`·`guard::Any(a).or(b)`·`guard::All(a).and(b)`.
+    /// method가 아닌 가드(`Header`·`Host`·`fn_guard` 등)는 narrowed다.
+    ///
+    /// 가드 생성자는 `use`로 펼친 원래 이름으로 읽는다 — `use actix_web::guard::Post as Get;`
+    /// 뒤의 `Get()`은 POST다. actix의 `guard` 모듈로 확인되지 않는 이름은 narrowed다.
+    fn guard_of(&mut self, e: &syn::Expr) -> Guard {
+        match e {
+            syn::Expr::Call(c) => {
+                let syn::Expr::Path(p) = &*c.func else {
+                    return Guard::narrowed();
+                };
+                let segs = path_segments(&p.path);
+                let (target, local_glob) = match self.scopes.lookup(&segs) {
+                    Looked::Slot(_) | Looked::Shadowed => return Guard::narrowed(),
+                    Looked::Use(full) => (full, false),
+                    Looked::Free => (segs, self.scopes.globbed_from("actix_web")),
+                };
+                let module = self.cur.module.clone();
+                let imports = self.imports(&module);
+                let full = imports.expand(&target);
+                let from_guard = match full.as_slice() {
+                    [krate, .., module, _] => krate == "actix_web" && module == "guard",
+                    [_] => local_glob || imports.globbed_from("actix_web"),
+                    _ => false,
+                };
+                let Some(last) = full.last().filter(|_| from_guard) else {
+                    return Guard::narrowed();
+                };
+                let upper = last.to_ascii_uppercase();
+                match last.as_str() {
+                    "Method" if c.args.len() == 1 => self.method_guard(&c.args[0]),
+                    "Any" | "All" if c.args.len() == 1 => self.guard_of(&c.args[0]),
+                    _ if c.args.is_empty()
+                        && (HTTP_METHODS.contains(&upper.as_str()) || upper == "CONNECT") =>
+                    {
+                        Guard {
+                            methods: Some([upper].into()),
+                            narrowed: false,
+                        }
+                    }
+                    _ => Guard::narrowed(),
+                }
+            }
+            syn::Expr::MethodCall(m)
+                if m.args.len() == 1 && (m.method == "or" || m.method == "and") =>
+            {
+                let a = self.guard_of(&m.receiver);
+                let b = self.guard_of(&m.args[0]);
+                if m.method == "and" {
+                    return a.and(&b);
+                }
+                match (a.methods, b.methods) {
+                    (Some(x), Some(y)) if !a.narrowed && !b.narrowed => Guard {
+                        methods: Some(x.union(&y).cloned().collect()),
+                        narrowed: false,
+                    },
+                    _ => Guard::narrowed(),
+                }
+            }
+            syn::Expr::Paren(p) => self.guard_of(&p.expr),
+            _ => Guard::narrowed(),
         }
     }
 }
 
-/// ServiceConfig 누적.
-#[derive(Default)]
-struct Config {
-    services: Vec<Svc>,
-    defaults: Vec<Loc>,
-}
-
-/// 식이 식별자 `name`을 쓰는가.
-fn mentions_ident(e: &syn::Expr, name: &str) -> bool {
+/// 타입이 이름 `name`인 경로 세그먼트를 담는가(`&mut web::ServiceConfig`).
+fn type_mentions(ty: &syn::Type, name: &str) -> bool {
     struct Finder<'n>(&'n str, bool);
     impl Visit<'_> for Finder<'_> {
         fn visit_path(&mut self, p: &syn::Path) {
-            if p.is_ident(self.0) {
+            if p.segments.iter().any(|s| s.ident == self.0) {
                 self.1 = true;
             }
             syn::visit::visit_path(self, p);
         }
     }
     let mut f = Finder(name, false);
-    f.visit_expr(e);
+    f.visit_type(ty);
     f.1
-}
-
-/// 메서드 체인의 뿌리가 식별자면 그 이름(`app.route(..)`의 `app`).
-fn chain_root_ident(e: &syn::Expr) -> Option<String> {
-    let mut cur = e;
-    while let syn::Expr::MethodCall(m) = cur {
-        cur = &m.receiver;
-    }
-    match cur {
-        syn::Expr::Path(p) => p.path.get_ident().map(|i| i.to_string()),
-        _ => None,
-    }
-}
-
-/// 메서드 체인의 뿌리가 `tail` 호출(예: `App::new()`)인가.
-fn chain_root_is(imports: &Imports, e: &syn::Expr, tail: &[&str]) -> bool {
-    let mut cur = e;
-    while let syn::Expr::MethodCall(m) = cur {
-        cur = &m.receiver;
-    }
-    matches!(cur, syn::Expr::Call(c) if matches!(&*c.func, syn::Expr::Path(p)
-        if is_api(imports, &path_segments(&p.path), "actix_web", tail)))
-}
-
-/// `Method::GET`·`http::Method::POST` 같은 method 식.
-fn method_guard(e: &syn::Expr) -> Guard {
-    match e {
-        syn::Expr::Path(p) => {
-            let last = p
-                .path
-                .segments
-                .last()
-                .map(|s| s.ident.to_string())
-                .unwrap_or_default();
-            if HTTP_METHODS.contains(&last.as_str()) || last == "CONNECT" {
-                Guard {
-                    methods: Some([last].into()),
-                    narrowed: false,
-                }
-            } else {
-                Guard {
-                    methods: None,
-                    narrowed: true,
-                }
-            }
-        }
-        _ => Guard {
-            methods: None,
-            narrowed: true,
-        },
-    }
-}
-
-/// 가드 식 — `guard::Get()`·`guard::Method(..)`·`guard::Any(a).or(b)`·`guard::All(a).and(b)`.
-/// method가 아닌 가드(`Header`·`Host`·`fn_guard` 등)는 narrowed다.
-fn guard_of(e: &syn::Expr) -> Guard {
-    let narrowed = Guard {
-        methods: None,
-        narrowed: true,
-    };
-    match e {
-        syn::Expr::Call(c) => {
-            let syn::Expr::Path(p) = &*c.func else {
-                return narrowed;
-            };
-            let last = p
-                .path
-                .segments
-                .last()
-                .map(|s| s.ident.to_string())
-                .unwrap_or_default();
-            let upper = last.to_ascii_uppercase();
-            match last.as_str() {
-                "Method" if c.args.len() == 1 => method_guard(&c.args[0]),
-                "Any" | "All" if c.args.len() == 1 => guard_of(&c.args[0]),
-                _ if c.args.is_empty()
-                    && (HTTP_METHODS.contains(&upper.as_str()) || upper == "CONNECT") =>
-                {
-                    Guard {
-                        methods: Some([upper].into()),
-                        narrowed: false,
-                    }
-                }
-                _ => narrowed,
-            }
-        }
-        syn::Expr::MethodCall(m)
-            if m.args.len() == 1 && (m.method == "or" || m.method == "and") =>
-        {
-            let a = guard_of(&m.receiver);
-            let b = guard_of(&m.args[0]);
-            if m.method == "and" {
-                return a.and(&b);
-            }
-            match (a.methods, b.methods) {
-                (Some(x), Some(y)) if !a.narrowed && !b.narrowed => Guard {
-                    methods: Some(x.union(&y).cloned().collect()),
-                    narrowed: false,
-                },
-                _ => narrowed,
-            }
-        }
-        syn::Expr::Paren(p) => guard_of(&p.expr),
-        _ => narrowed,
-    }
 }
 
 /// `NormalizePath::trim()`·`NormalizePath::new(TrailingSlash::X)`·`::default()`.
@@ -1165,6 +1694,7 @@ fn parse_macro(
         loc,
         methods: Some(methods),
         narrowed,
+        usr: None,
     })
 }
 
@@ -1186,6 +1716,9 @@ struct Emit<'a, 'o> {
     macros: &'a BTreeMap<String, Vec<MacroReg>>,
     /// base 선언의 접미사 스코프 원소(없으면 스코프 불가).
     bases: Vec<Option<String>>,
+    /// 지금까지 편 서비스 항목 수와, 상한을 넘어 멈췄는지.
+    visits: usize,
+    capped: bool,
 }
 
 impl Emit<'_, '_> {
@@ -1199,14 +1732,19 @@ impl Emit<'_, '_> {
     /// 서비스 목록을 등록 순서대로 편다. `order`가 있으면 리소스마다 index 하나.
     fn services(
         &mut self,
-        svcs: &[Svc],
+        svcs: &[Rc<Svc>],
         prefix: &JPath,
         guard: &Guard,
         normalize: Normalize,
         mut order: Option<(&str, &mut u64)>,
     ) {
         for svc in svcs {
-            match svc {
+            self.visits += 1;
+            if self.visits > MAX_EMIT_VISITS {
+                self.capped = true;
+                return;
+            }
+            match &**svc {
                 Svc::Resource(r) => {
                     let idx = order.as_mut().map(|(g, i)| {
                         let n = **i;
@@ -1243,7 +1781,7 @@ impl Emit<'_, '_> {
                             prefix,
                             normalize,
                             idx,
-                            Some(Handler::Usr(id.clone())),
+                            reg.usr.clone().map(Handler::Usr),
                         );
                     }
                 }

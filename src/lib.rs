@@ -14,6 +14,7 @@ pub mod config;
 pub mod deps;
 pub mod export;
 pub(crate) mod fanout;
+pub(crate) mod gitexec;
 pub mod graph;
 pub mod harvest;
 pub mod mcp;
@@ -23,4 +24,5 @@ pub mod sarif;
 #[cfg(feature = "semantic")]
 pub mod sem;
 pub mod source;
+pub(crate) mod subprocess;
 pub mod traversal;

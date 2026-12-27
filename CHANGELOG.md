@@ -14,7 +14,8 @@
 `use crate::types::Foo`(이름 있는 struct)의 `Foo()`는 이제 fn이다), 임포트 표가 수렴하는 동안 거둬진 앞 바퀴의
 대상(rustc가 쓰이지 않는다고 경고하는 정점으로 가던 거짓 간선)이다. 그 밖에 거짓 간선을 지워 보존이 좁아지는
 곳은 아래 항목마다 적었다(타입 경로의 앞부분, 파일을 찾지 못한 `mod`, 선언 타입의 const 제네릭 매개변수와 표현식 자리,
-별칭 제네릭 bound가 크레이트 루트로 넘어가던 해석과 2018 판 앞 `::` bound가 같은 이름의 로컬 모듈로 가던 해석, 별칭
+별칭 제네릭 bound가 크레이트 루트로 넘어가던 해석과 2018 판 앞 `::` bound가 같은 이름의 로컬 모듈로 가던 해석, 2018 판
+하위 모듈의 `use` 경로가 크레이트 루트로 넘어가던 해석, 별칭
 제네릭 매개변수의 `#[cfg]`, 어느 빌드도 켜지 않는 조건 아래의 `deps` 사용 증거). 반례
 말뭉치(크레이트 10개와 zerocopy 0.8.50, 대안 임포트·조건 전파는 크레이트 17개)에서 이름공간·대안 임포트 변경으로
 사라진 간선은 어느 빌드에도 없는 tokio 간선 6개(조건이 출발 모듈의 조건과 모순)뿐이다. Rust 라이브러리 호출자를
@@ -270,6 +271,188 @@
 - CI: `semantic-lint` 잡이 `--features semantic`으로 clippy를 돌리고, test 잡이 자기 분석 dead 결과를 알려진 목록
   (`scripts/self-dead.expected`)과 대조한다(`scripts/verify-self-dead.sh`). 커버리지 잡의 `taiki-e/install-action`을
   v2.90.3(`cfdb7ed`)으로 올렸다(dependabot PR #55와 같은 핀).
+
+### 병렬 리뷰(2026-12-26) 수정
+
+네 모델 감사가 재현한 Critical·High와 합의된 P0/P1을 고친다. 공통 원칙은 둘이다: 증명하지 못한 것을 확정
+사실(`dynamic: false`, 확정 간선)로 내지 않고, 읽지 못한 것은 조용히 버리지 않고 limitation으로 센다. 같은 소스에서
+dead·cycles·rules·deps·schema·routes 결과가 바뀔 수 있다 — 항목마다 방향을 적었다.
+
+- **자식 프로세스·git**: change-impact와 reach·`graph --out`이 git 실행기를 하나(`gitexec`)로 쓴다. 저장소를 고르는
+  환경 변수(`GIT_DIR`·`GIT_INDEX_FILE`·`GIT_WORK_TREE`·`GIT_CONFIG_KEY_n` 등 `git rev-parse --local-env-vars` 목록)를
+  지우고, 시스템·사용자 설정과 모든 전송·lazy fetch를 끈다. 이전에는 pre-commit hook에서 돌린 change-impact가 사용자의
+  index에 base 트리를 써 건드리지 않은 파일이 base 내용으로 커밋됐고, 링크드 worktree의 HEAD가 detach됐다.
+  `--working-tree`는 index와 두 커밋 트리의 gitlink를 먼저 세어 서브모듈이 있으면 시작 전에 거부한다(이전에는 서브모듈의
+  filter 명령을 돌린 뒤에 거부했다). reach는 git이 고른 작업 트리가 `--dir`의 조상이 아니면 revision을 싣지 않고
+  `revision-unverified`로 알린다. 모든 자식(git·cargo·rustc·rustup·MCP 재실행)은 기한(`RUSTOGRAPH_SUBPROCESS_TIMEOUT_SECS`로
+  조정)과 표준 출력 256 MiB·표준 오류 1 MiB 상한 안에서 돌고, 넘으면 죽이고 회수한다 — FIFO를 가리키는
+  `include.path` 하나가 CLI와 MCP 서버를 무기한 세우지 못한다.
+- **`routes --role server`**: axum·actix 평가기가 블록마다 스코프를 쌓고 문장을 순서대로 걷는다. 서빙 지점에서 그
+  시점의 값을 기록하므로 서빙 뒤에 다시 묶은 라우터가 서빙된 것으로 나오지 않고, `if`·`match`·반복·`unsafe`·클로저·
+  `tokio::select!` 안의 등록을 가지마다 평가한다(값이 갈리면 `route-coverage:`). 함수 안의 `const`·`let`·매개변수·블록
+  `use`가 모듈의 같은 이름을 가린다. 테스트 전용 판정은 cfg를 평가한다 — `#[cfg(not(test))]` 운영 코드를 버리지 않고,
+  `#[cfg]`로 갈린 동명 상수·임포트·함수는 하나를 고르지 않는다. 함수 안의 `#[cfg]` 상수는 선언이 하나이고
+  테스트 밖에서 늘 참일 때만 값이 된다(`#[cfg(unix)] const P` 하나도 확정하지 않는다). 모듈·연관 상수와 static도
+  증명할 때만 값이 된다 — 조건이 테스트 밖에서 늘 참이거나, 그 이름의 조건부 선언들이 모든 빌드를 나눠 가짐이
+  증명되고 모두 같은 리터럴이며 그 이름의 조건부 임포트 대안이 없어야 한다. `#[cfg(windows)] const PATH` 옆 `#[cfg(not(windows))] use defaults::PATH;`는
+  `/win`으로 확정하지 않고 동적 사실과 `route-coverage:`로 남긴다. 같은 이름을 `#[cfg(test)]`와
+  `#[cfg(not(test))]`로 갈라 선언한 모듈은 테스트 선언의 라우트·상수·임포트를 싣지 않는다. actix에서 가지마다 다른
+  `App`(`if debug { app = App::new(); }`)은 후보의 등록을 모은 App 하나로 잇고 한계를 남긴다 — 뒤의 공통 등록이
+  사라지지 않는다. 분기가 이어지면 합친 App 하나를 계속 쓴다(분기마다 목록을 복사해 견주지 않는다) — 다시 쓰는
+  App은 합치는 자리에서 한 이름만 가리키는 것뿐이라, `if z { let tmp = a; a = b; b = tmp; }`로 맞바꾼 두 App의 등록이
+  한 그룹으로 섞이지 않는다. 합친 App으로 이어진 App이라도 다른 가지가 그대로 들고 있다가 뒤에서 다시 쓰면 살아 있는
+  App이다 — `if z { a = a.route("/early", ..); } else { a = if y { a } else { App::new() }; }` 뒤의 등록과 `if z {} else
+  if x { 맞바꿈 }` 뒤의 두 App이 가지 순서와 무관하게 남는다. 다른 이름으로 옮긴 App(`let mut b = a;`, `b = a;`,
+  `let mut b = a.route(..);`, 가지의 값으로 옮긴 `let mut b = if y { a } else { App::new() };`)은 옛 이름의 것이
+  아니다 — 옮긴 뒤 `b`를 가지마다 갈아 대입해도 `a`의 App이 미들웨어
+  없는 서버 하나로 더 나오지 않는다(같은 자리의 등록이 `strict`와 `optional` 두 사실로 나왔다). 한 가지에서만 옮겨도
+  같다(`if x { b = App::new(); } else { b = a; }`) — 옮기지 않은 가지가 `a`를 제 이름으로 서빙하거나 이어 쓸 때만
+  `a`의 App이 따로 남는다. 값을 옮기지 않는 자리(`let _ = a;`·`_ = a;`·`let ref r = a;`·`&a`, App 빌더가 아닌 메서드
+  호출 `a.type_id()`)는 App을 옮기지 않는다 — 그 뒤 `a.route(..).wrap(..)`가 앞선 등록까지 감싼다. 블록의 `#[cfg]` `use`는 감싸는 함수·문장·모듈의 조건과 함께 본다 — 어느 빌드에도 없는
+  선언(`#[cfg(not(windows))] fn` 안의 `#[cfg(windows)] use`)은 무시하고, 일부 빌드에만 있는 선언이 묶은 이름은 바깥
+  값으로도 임포트로도 확정하지 않는다(동적 사실과 `route-coverage:`). `#[cfg(test)]`가 붙은 `match` 팔의 등록은 읽지
+  않는다. axum 메서드 필터 상수(`on(FILTER, h)`)는 경로 상수와 같은 증명 규칙이다 — `const`와 `static`을 한 이름의
+  선언으로 함께 보고, 증명하지 못하면 `ANY`와 `route-coverage:`다(`#[cfg(windows)] const FILTER = GET` 옆
+  `#[cfg(not(windows))] static FILTER = POST`가 `GET`으로 확정됐다). 조건부 선언이 둘 이상이라는 것은 증명이 아니다 —
+  경로·메서드 필터 상수 모두, 조건 없는 선언이 있거나 조건들이 모든 빌드를 나눠 가짐이 증명될 때(`cfg(X)`와
+  `cfg(not(X))`, 그것을 더 쪼갠 분할)만 값을 확정한다(`#[cfg(windows)]`·`#[cfg(target_os = "android")]` 두 선언은
+  linux의 값을 말하지 않는다 — **`unix`·`windows`처럼 나머지 빌드를 남기는 쌍의 같은 값도 이제 dynamic·`ANY`다**). actix 매크로
+  핸들러의 `symbol.usr`은 그래프에 실제로 있는 정점 ID다 — `#[cfg]`로 갈린 모듈의 핸들러는 선언별 ID(`api::@…::h`)로
+  나와 `reach --roots-from`이 `root-not-found`(종료 64)로 끝나지 않는다. 정점을 찾지 못한 핸들러는 usr 없이 낸다.
+  같은 파일을 두 모듈로 실으면 클로저 핸들러의 usr는 읽은 모듈의 것이다. 평탄화 예산을 넘으면
+  `route-template-expansion-capped:`를 낸다.
+- **`routes --role client`**: 테스트 전용 상수는 버리고, `#[cfg]`로 값이 갈리거나 `static mut`인 상수는 접지 않고
+  `pathAnchor: base`와 limitation으로 남긴다. 지역 클로저·fn·매개변수·블록 `use`가 임포트한 API 이름을 가린다. 래퍼 메서드
+  호출은 실제로 가는 메서드를 먼저 정한다(고유 메서드 우선, 트레이트 구현이 여럿이면 세지 않고 limitation). 수정
+  추적은 읽기 전용 메서드 목록 밖의 모든 호출을 수정으로 본다. URL 파서가 거부하는 완전한 리터럴은 보낼 수 없는
+  요청으로 센다 — 괄호 안이 IPv6 주소가 아닌 host(`[1]`)와 0번 포트도 같다. 읽지 못한 매크로가 HTTP 클라이언트를
+  언급하면 센다. 함수 안의 `#[cfg]` 상수와 갈린 모듈 선언은 서버 쪽과 같은 규칙이다. 함수 래퍼는 호출이 처음 해석된
+  함수로 맞춘다(블록 안의 `use crate::other::send;`가 가리킨 `send`를 루트의 래퍼 `send`로 읽지 않는다). `&mut self`나
+  `&mut T` 매개변수를 패턴으로 푼 이름(`let Api { base } = self; base.pop();`)이 바꾼 필드는 접지 않는다 — `let alias =
+  self;`·`let alias = &mut *self;`처럼 별칭을 거쳐도 같다. `#[cfg(test)]`가 붙은 문장(`#[cfg(test)] let url = …;`)은 읽지
+  않고, 그 밖의 조건이 붙은 `let`은 값을 모르는 이름으로 묶는다. 모듈·연관 상수의 `#[cfg]`는 서버 쪽과 같은 증명 규칙을
+  따른다(증명하지 못하면 `pathAnchor: base`와 limitation). 블록의 상수는 같은 블록에서 뒤에 적힌 아이템을 본다(`const
+  TARGET: &str = URL;` 뒤의 `const URL`). 이름은 어휘 깊이 순으로 푼다 — 안쪽 블록의 `use crate::send;`가 바깥 함수의
+  매개변수 `send`를 가린다. 블록의 `#[cfg]` `use`는 감싸는 함수·문장·모듈의 조건과 함께 본다 — 어느 빌드에도 없는
+  선언은 무시하고, 일부 빌드에만 있는 선언이 묶은 이름은 풀지 않고 `route-call-coverage:`(… bound by a block `use`
+  that only some builds compile)로 센다. `#[cfg(test)]`가 붙은 `match` 팔은 읽지 않는다. 패턴으로 꺼낸 이름을 다른
+  지역 이름으로 옮겨 받아 바꿔도(`let Api { base } = self; let alias = base; alias.pop();`) 그 필드는 접지 않는다 —
+  `if`·`match`·블록의 값으로 받은 이름(`let alias = if flag { base } else { return };`)도 같고, 이름을 거치지 않고 그
+  식을 곧바로 바꿔도(`(if flag { base } else { return }).pop()`, `&mut *(..)` 인자) 같다. 참조 캐스트를 거쳐도
+  같다(`(base as &mut String).pop()`). 값을 복사해 만든 것(`base.clone()`·`to_owned()`·`to_string()`·
+  `String::from(base)`)은 별칭이 아니다 — 그 복사본을 바꿔도 필드는 그대로 접는다. 가지의 값을 모을 때 테스트
+  전용 `match` 팔(`#[cfg(test)] true => base`)은 뺀다. 트레이트의 테스트 전용
+  기본 메서드는 읽지 않고, 테스트 전용 문장·`match` 팔 안의 수정은 운영 값을 지우지 않는다. `#[cfg]`로 갈린 문자열
+  상수는 조건들이 모든 빌드를 나눠 가짐이 증명될 때만 값을 확정한다(선언이 둘이라는 것만으로는 아니다).
+  같은 파일을
+  두 모듈로 실으면 그 파일의 호출은 모듈마다의 함수가 소유한다. 긴 메서드 사슬의 수신자 타입은 고리마다 한 번만
+  푼다(12,000고리에 100초가 걸렸다). 공백뿐이거나 제어 문자·줄 구분자(U+2028·U+2029 포함)가 든 `--service`와 래퍼
+  `service`는 사용 오류(2)다 — isthmus가 그런 문서를 통째로 거부한다.
+- **`schema`**: 문서 주석을 읽지 않고, 맥락 없는 리터럴은 SQL 문장 머리로 시작할 때만 받는다("Failed to delete file
+  from disk"가 테이블 `disk`를 만들었다). 보간 자리·이어 붙는 경계에 닿은 이름(`logs_{t}`)은 동적 사실이다. `WITH …
+  UPDATE`와 데이터 변경 CTE의 쓰기 대상을 낸다. `use sqlx::query`는 적힌 모듈·블록 안에서만 이름을 묶는다 —
+  같은 이름의 매개변수와 `let`이 그 이름을 가리고, `let`은 초기식 뒤부터 가린다. SQL 동사로 시작하는 영어 문장
+  ("Select an item from the list")은 SQL이 아니다 — 같은 모양의 암묵 별칭(`SELECT id userid FROM active_users WHERE
+  id IS NOT NULL`)은 `FROM` 뒤에 SQL로만 읽히는 근거(비교 연산자·바인드 자리, `IS [NOT] NULL`, `ORDER BY`·`GROUP BY`,
+  `JOIN … ON`, `IN (`, `LIMIT n`)가 있으면 SQL이다. `concat!`·`format!`을 접은 결과에도 바깥 `+` 결합의 경계가 닿는다.
+  `concat!`은 안쪽부터 접는다(`concat!(concat!("… FROM event", "s"), "_2026")`은 `events_2026`), 다른 매크로의 인자로 쓰인
+  `concat!`도 접은 뒤 읽는다(`format!(concat!("… JOIN logs_", "{}"), t)`의 `logs_`는 동적 사실이다). let 체인의 패턴은 그
+  뒤 피연산자부터 이름을 가리고(`if let Some(query) = handler && { query(..); true }`), 다른 경로에서 들여온 같은
+  이름(`use crate::other::query;`)은 글롭과 바깥 스코프의 `use sqlx::query;`를 가린다 — 가려진 호출의 리터럴은 맥락
+  없는 문자열로 읽는다. 한정 경로의 첫 이름도 같다(`use sqlx as sql;` 아래 블록의 `use crate::other as sql;`이나 지역
+  `mod sql`은 그 블록의 `sql::query(..)`를 가린다). 형식 문자열에 보간되는 인자는 제 보간 자리의 앞뒤를 물려받는다 —
+  `format!("{}{}", concat!("… JOIN whole", "_arg"), t)`의 `whole_arg`는 `t`와 맞닿은 이름의 앞부분이라 동적 사실이다
+  (**정적 `whole_arg`가 사라진다**). `write!`처럼 같은 문법을 받는 매크로, 자리 번호·이름 붙은 인자도 같고, 공백·괄호로
+  떨어진 인자는 그대로 정적이다. 형식 문자열의 맨 처음·맨 끝 보간 자리는 바깥 `+`의 경계도 물려받는다
+  (`format!("{}", "… JOIN part") + t`의 `part`는 동적 사실이다). 앞 `::`가 붙은 경로는 외부 크레이트다 — `use
+  crate::other as sqlx;` 아래의 `::sqlx::query("from real")`은 SQL 인자다. 2015 판 타깃에서는 그 경로를 크레이트
+  루트부터 읽는다 — 루트가 `mod sqlx`·`use other as sqlx;`·`extern crate other as sqlx;`로 그 이름을 묶었으면
+  `::sqlx::query(..)`는 SQL API가 아니다. 그 크레이트의 `use sqlx::query;`·`use sqlx as db;`도 루트의 이름을 따른다.
+  `#[cfg]`가 붙은 선언은 그 빌드에서만 이름을 묶는다(크레이트 루트·모듈·블록 모두) — 어느 빌드에도 없는 선언
+  (`#[cfg(any())] mod sqlx {}`)은 무시하고, 테스트 빌드에만 있는 선언(`#[cfg(test)] mod sqlx { .. }`·`#[cfg(test)] use
+  crate::mock::query;`)은 테스트 전용 코드(`#[cfg(test)]`·`#[test]` 아이템 안)에서만 가린다. 일부 빌드에만 있는
+  선언(`#[cfg(feature = "mock")] mod sqlx { .. }`)이 가린 이름은 어느 쪽인지 모르는 것이라, 그 호출의 인자를 확정한
+  관계로도 조용한 누락으로도 두지 않고 동적 사실(`unjoined-dynamic-relations:`)로 남긴다 — 2015 판에서 한 파일을
+  실을 수 있는 루트들의 답이 갈리거나 루트 파일을 읽지 못한 경우도 같다(**SQL API가 아니라고 버리던 호출이 동적
+  사실이 된다**). 그것만으로 SQL 문장인 리터럴은 전처럼 정적으로 읽는다. **`#[cfg(feature = "pg")] use sqlx::query;`
+  옆에 `#[cfg(not(feature = "pg"))] use crate::mock::query;`를 둔 모듈의 `query("…")`는 정적 관계에서 동적 사실로
+  바뀐다.** `use sqlx;`로 크레이트 이름을 그대로 들인 뒤의 `sqlx::query(..)`는 SQL 인자다(다른 경로의 임포트로 읽혀
+  사라졌다).
+  `#[sea_orm(ignore)]`·`#[sqlx(skip)]` 필드는 컬럼이 아니고, diesel `#[sql_name]`과 스키마 한정자가 실제 이름이다 —
+  **`table! { public.users .. }`를 가리키는 `users::table`의 채널이 `users`에서 `public.users`로 바뀐다.** `#[path]`로 여러
+  모듈이 싣는 파일은 사실을 소유 정점마다 낸다. 제어 문자·앞뒤 공백이 든 정적 이름은 동적으로 낮춘다. 공백뿐인
+  `--service`는 사용 오류(2)다. `limitationScopes`는 1,000개·원소 10,000개 안에서만 싣고 넘는 한계는 문서 전체에 건다.
+- **수확(harvest)**: 문장에 단 `#[cfg]`가 간선 조건에 실리고, 조건부 `let`은 `not (cfg)`로 바깥 아이템을 남긴다. 함수
+  본문 안의 `use`와 블록 지역 아이템이 모듈의 같은 이름을 가린다(거짓 순환과 unreachable이 사라진다). 같은 블록에
+  `#[cfg]`로 갈린 같은 이름의 `use`는 선언 순서와 무관하게 모두 제 조건으로 남고, 블록 안의 `use`도 재노출을 제공한
+  크레이트의 사용 증거다 — 트레이트를 들여와 메서드로만 쓰거나(`use facade::Ping; 1u8.ping()`) `as _`로 들여와도 같다.
+  블록의 조건부 `use`·글롭·지역 아이템은 제 조건에서만 이름을 가리고, 나머지 빌드의 대상은 바깥 스코프에서 찾아 그
+  조건으로 잇는다(`#[cfg(test)] use fake::run;` 아래의 `run()`은 `not (test)`로 바깥 `run`에 닿는다). `Type::assoc()`는
+  고유 함수가 있으면 그것만 확정으로 잇고(조건부 고유 함수는 그 조건에서만 가린다 — impl을 감싼 모듈의 `#[cfg]`도 그
+  조건이다), 트레이트 impl이 여럿이면 추정으로 낮춘다. 글롭이 들이는 이름은 그 모듈의 선언이 있는 빌드에서만
+  가린다(`mod mock { #[cfg(test)] pub fn run() {} }`를 `use crate::mock::*;`로 들인 블록의 `run()`은 일반 빌드에서 바깥
+  `run`이다). 글롭의 후보는 저마다 제 조건을 갖는다 — 직접 선언한 `#[cfg(test)] pub fn run`의 조건을 같은 이름의
+  재노출(`#[cfg(not(test))] pub use crate::prod::run;`)에 달지 않고, 재노출뿐인 이름도 그 조건에서만 바깥 이름을
+  가린다. `#[cfg]`를 단 선언이 여럿인 아이템 옆의 글롭 임포트는 선언들이 모든 빌드를 덮지 못할 때 나머지 빌드의
+  대상이다(`#[cfg(unix)] fn sys`·`#[cfg(windows)] fn sys` 옆 `use crate::plat::*;` — 선언이 하나일 때만 보던 것을
+  넓혔다). 블록의 `use`·아이템과 지역 묶음은 더 안쪽 것이 이긴다 — `let run = || {}; { use crate::prod::run;
+  run(); }`의 호출은 `prod::run`이고, 본문의 `use`는 같은 이름의 매개변수를 가린다(같은 블록의 앞선 `let`과 더 안쪽의
+  묶음은 여전히 `use`를 가린다). `#[cfg]`가 붙은 `let`의 조건은 그 `let`이 가리는 이름(같은 블록과 바깥)에만 싣는다 —
+  더 안쪽 블록의 `use`가 들인 대상은 그 조건과 무관하다. 블록 `use` 경로의 첫 이름은 그 블록과 바깥 블록이 묶은
+  이름이 먼저다(`use crate::prod; use prod::run;` — 적힌 순서와 무관하다). 블록의 `use`는 경로가 가리키는
+  이름공간에만 이름을 묶는다 — 함수만 들인 `use crate::mock::prod;`는 `use prod::run;`·`prod::run()`의 앞부분
+  `prod`(타입 이름공간)를 가리지 않고, 모듈만 들인 `use`는 같은 이름의 함수 호출을 가리지 않는다. 이름공간은 선언마다
+  따진다 — `#[cfg(test)] pub mod prod`와 `#[cfg(not(test))] pub fn prod`를 둔 모듈에서 들인 `prod`는 테스트 빌드에서만
+  앞부분 `prod`를 가리고, 타입 별칭·트레이트를 들인 `use crate::types::run;`(`pub type run = u8;`)은 `run()` 호출을
+  가리지 않는다. 블록이 묶은 이름 하나를 다시 들이는 `use run as go;`(앞의 `use crate::prod::run;`이나 글롭이 묶은
+  `run`)는 그 이름이 차지한 이름공간을 모두 잇는다 — 타입 이름공간만 보는 것은 여러 세그먼트 경로의 앞부분뿐이다.
+  블록 `use`가 서로를 잇는 사슬은 길이와 무관하게 끝까지 따라간다 — 풀어 둔 결과를 다시 쓰고, 서로를 가리키는
+  `use`는 순환으로 알아본다. 상한(겹친 128단계)을 넘은 임포트는 대상을 정하지 않고 풀지 못한 임포트로 센다(풀지
+  못한 앞부분을 풀린 것으로 쳐 바깥의 같은 이름으로 잇지 않는다). 글롭이 내는
+  앞부분 이름은 그 멤버가 있는 빌드에서만 바깥 이름을 가린다(`mod mock { #[cfg(test)] pub use crate::stub as prod; }`를
+  `use crate::mock::*;`로 들인 블록의 `use prod::run;`은 일반 빌드에서 바깥 `prod::run`이다). self 타입을 알아도 이은 간선이
+  없으면 이름 팬아웃으로 돌아간다(트레이트 기본 메서드·Deref 대상이 unreachable이었다). 2018 이후 에디션에서 `use`가
+  아닌 경로를 크레이트 루트로 넘기지 않는다(프렐류드 `Result`·`drop`이 루트의 같은 이름 아이템에 닿았다). 하위 모듈의
+  `use` 경로(모듈의 `use`와 블록의 `use`)도 넘기지 않는다 — 루트에 `mod facade {}`가 있어도 하위 모듈의 `use
+  facade::Ping;`은 외부 크레이트라, 재노출을 제공한 의존이 `deps`에서 unused로 나오지 않는다(**루트의 같은 이름
+  아이템으로 가던 간선은 사라진다** — 2015 판과 크레이트 루트의 `use`는 그대로다). `impl<T> Ext
+  for T`의 `T`를 같은 이름 구조체로 읽지 않는다. 식별자 패턴으로만 쓰인 const와 연관 상수 초기식에 간선을 둔다. 아이템
+  위치 매크로 호출은 펼치지 못하므로 건수를 limitation으로 센다.
+- **모듈 트리·deps**: 같은 부모가 같은 이름의 모듈을 `#[cfg]`로 갈라 두 번 선언하면 모든 선언의 합집합으로 싣는다 —
+  뒤의 선언이 앞의 것을 덮어써 `dead --exclude-tests`가 실제로 도는 함수를 unreachable로 냈다. 인라인과 파일 형태가
+  섞여도(`#[cfg(test)] mod api { .. }` 옆 `#[cfg(not(test))] #[path = "prod.rs"] mod api;`) 같다. 갈린 선언 아래의 자식
+  모듈은 제 선언의 조건과 기준 디렉터리를 물려받는다 — `#[path]` 선언이 여럿이면 선언마다의 디렉터리다. 인라인으로
+  갈린 선언(`#[cfg(test)] #[path = "fake"] mod api { pub mod child; }` 옆 `#[path = "real"]` 선언)도 선언 순서와 무관하게
+  `fake/child.rs`와 `real/child.rs`를 따로 읽는다. 갈린 선언의
+  아이템과 임포트는 제 선언의 조건을 싣고 이름 표에 오른다: `#[cfg(test)]` 선언의 `pub fn run`이 `#[cfg(not(test))]`
+  선언의 `pub use crate::prod::run;`을 가리지 않는다. 재노출을 제공한 직접 의존(`facade::ping()`)은 그 크레이트 루트로 참조 간선을
+  받아 `deps`가 unused로 보고하지 않는다.
+- **MCP·dead**: JSON 타입이 틀린 도구 인자와 객체가 아닌 `arguments`는 `isError: true`다(이전에는 `"retainPublic":
+  "true"`가 false로 읽혔다). 명시적 `null`도 같다 — 기본값을 쓰려면 키를 뺀다. `dead --format json`과 MCP `rustograph_dead`가 문서 단위 limitation을 판정 자신의 것 뒤에
+  싣는다 — 텍스트·JSON·MCP가 같은 집합을 낸다.
+- **스냅샷·래퍼 파일**: `--graph`는 512 MiB 이하의 정규 파일만 읽는다(FIFO에 무기한 멈추지 않는다). `--wrappers`도
+  64 MiB 이하의 정규 파일만 읽는다. 스냅샷의 정점에 없는 root와 끝점이 정점에 없는 간선은 버리고 건수를 limitation으로 싣는다.
+- **`--semantic` 캐시·`--target`**: 캐시 키가 내용 해시다(크기가 같고 mtime이 보존된 편집에 적중하지 않는다). `.rs`가
+  아닌 `#[path]` 모듈 파일, 상위 디렉터리·`CARGO_HOME`의 `.cargo/config[.toml]`, `rust-toolchain(.toml)`,
+  `CARGO_BUILD_RUSTFLAGS`·`CARGO_BUILD_TARGET`·`CARGO_TARGET_*_RUSTFLAGS`, 워크스페이스 루트 밖 로컬 `path` 의존이 키에
+  들어간다. `--target`이 의미 엔진과 캐시 키에 닿는다 — 호스트의 해석이 다른 타깃의 확정 간선이 되지 않는다. 캐시는
+  심볼릭 링크를 따라 읽거나 쓰지 않고, 상한까지만 읽고, 같은 디렉터리의 임시 파일을 거쳐 쓰며, 새 `.rustograph/`에
+  `.gitignore`를 둔다. 캐시는 수확이 실제로 읽은 파일 가운데 키가 못 보는 것을 정점이 없어도 모두 적고 적중 전에
+  다시 잰다 — `#[cfg]`로 갈린 `#[path]` 선언의 빈 파일에 함수를 더해도, `#[path]`가 가리킨 없던 파일이 생겨도
+  빗나간다. 파일을 찾지 못한 `mod child;`의 후보 경로(`child.rs`·`child/mod.rs`)도 없는 상태로 적어, 키가 훑지 않는
+  디렉터리(`src/.generated/`)에 그 파일이 생기면 빗나간다. 키 형식이 바뀌어 이전 캐시는 한 번 빗나간다.
+- **스택 안전**: 깊게 중첩된 소스 파일 하나(괄호·단항·이항·메서드 사슬·`else if`·블록·제네릭·인라인 모듈 수만 겹)가
+  스택 오버플로(SIGABRT, 종료 134)로 CLI와 MCP 서버를 죽이지 않는다. 바이너리는 분석을 512 MiB 스택 스레드에서 돌리고
+  (`cli::run_process`), 구문 중첩이 분석 상한(비용 16,384)을 넘는 파일은 파싱하지 않는다 — 그런 모듈 파일 수를
+  limitation으로 세고, `schema`는 `unparsed-sources`로, `routes`는 `route-coverage:`·`route-call-coverage:`로 알리며(크기
+  상한을 넘은 파일도 이제 라우트 문서에 적는다 — 이전에는 조용히 빠졌다), `--out`은 기존 출력을 교체하지 않는다.
+  분석 스레드를 만들지 못하면 작은 스택으로 돌리지 않고 사유와 함께 종료 2다. 자식 프로세스의 출력 파이프를 읽다
+  난 오류는 출력의 끝으로 읽지 않고 실패로 전한다. 라이브러리를 직접 부르는 호출자는 상한만 적용받는다.
+- Rust 라이브러리 호출자: `source::Options`에 `target` 필드, `modtree::Module`에 `file_cfgs`·`inline_dir`·`file_dirs`,
+  `modtree::ModTree`에 `unread_path_targets`·`probed_mod_files`·`item_bundle_cfgs`, `harvest::Harvest`에
+  `conditional_methods`·`item_macros`, `harvest::ModuleDecls`에 `assoc_bodies`, `harvest::ImplBlock`에 `consts`가 생겼다.
+  `sem::Engine::load`가 타깃 인자를 받는다. `graph::Document::drop_dangling`이 새로 생겼다
+  ([0.8 migration](docs/MIGRATING-0.8.md)).
 
 ## [0.7.0] - 2026-11-03
 

@@ -1056,3 +1056,166 @@ fn name_fan_out_stays_within_the_calling_crates_dependencies() {
         d.limitations
     );
 }
+
+/// 캐시 유무에 따라 정점이 달라지지 않는다. `#[cfg]`로 갈린 `#[path]` 선언의 두 파일이 비어 있을 때 만든
+/// 캐시는, 정점이 없던 `real.inc`에 함수를 더한 뒤 적중하면 안 된다 — 예전에는 `--no-cache`에만 `added`가 있었다.
+#[test]
+fn semantic_cache_misses_when_a_read_file_without_vertices_changes() {
+    let dir = std::env::temp_dir().join(format!("rustograph-sem-readcache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname='semread'\nversion='0.1.0'\nedition='2021'\n[workspace]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/main.rs"),
+        "#[cfg(test)]\n#[path = \"fake.rs\"]\nmod backend;\n#[cfg(not(test))]\n#[path = \"real.inc\"]\nmod backend;\nfn main() {}\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("src/fake.rs"), "").unwrap();
+    std::fs::write(dir.join("src/real.inc"), "").unwrap();
+    let load = |cache: bool| {
+        source::load(
+            &dir,
+            &Options {
+                symbol_level: true,
+                semantic: true,
+                cache,
+                ..Default::default()
+            },
+        )
+    };
+    let has_added = |d: &Document| d.vertices.iter().any(|v| v.id.ends_with("::added"));
+    let first = load(true);
+    let cache_file = dir.join(".rustograph/semantic-cache.json");
+    let cached = cache_file.is_file();
+    std::fs::write(dir.join("src/real.inc"), "pub fn added() {}\n").unwrap();
+    let (again, fresh) = (load(true), load(false));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!has_added(&first.unwrap()));
+    assert!(cached, "the first run writes the cache");
+    assert!(
+        has_added(&fresh.unwrap()),
+        "--no-cache sees the new function"
+    );
+    assert!(has_added(&again.unwrap()), "the cached run must see it too");
+}
+
+/// 수확 때 파일이 없던 조건부 `mod child;`의 파일이 나중에 생겨도 캐시 유무에 따라 정점이 달라지지 않는다.
+/// 그 파일이 지문 걷기가 들어가지 않는 숨김 디렉터리(`#[path = ".generated"]`)에 생기면 키는 그대로다 — 예전에는
+/// `--no-cache`에만 `child`와 `added`가 있었다.
+#[test]
+fn semantic_cache_misses_when_a_missing_module_file_is_created() {
+    let dir = std::env::temp_dir().join(format!("rustograph-sem-probed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname='semprobed'\nversion='0.1.0'\nedition='2021'\n[workspace]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/main.rs"),
+        "#[path = \".generated\"]\nmod api {\n    #[cfg(test)]\n    pub mod child;\n}\nfn main() {}\n",
+    )
+    .unwrap();
+    let load = |cache: bool| {
+        source::load(
+            &dir,
+            &Options {
+                symbol_level: true,
+                semantic: true,
+                cache,
+                ..Default::default()
+            },
+        )
+    };
+    let has = |d: &Document, id: &str| d.vertices.iter().any(|v| v.id == id);
+    let first = load(true);
+    let cached = dir.join(".rustograph/semantic-cache.json").is_file();
+    std::fs::create_dir_all(dir.join("src/.generated")).unwrap();
+    std::fs::write(dir.join("src/.generated/child.rs"), "pub fn added() {}\n").unwrap();
+    let (again, fresh) = (load(true), load(false));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (first, again, fresh) = (first.unwrap(), again.unwrap(), fresh.unwrap());
+    assert!(!has(&first, "semprobed::api::child"));
+    assert!(cached, "the first run writes the cache");
+    for (label, doc) in [("--no-cache", &fresh), ("cached", &again)] {
+        assert!(has(doc, "semprobed::api::child"), "{label}");
+        assert!(has(doc, "semprobed::api::child::added"), "{label}");
+    }
+}
+
+/// `--target`은 의미 해석에도 닿는다 — 호스트 설정으로 푼 본문을 다른 타깃의 확정 간선으로 쓰지 않는다.
+/// `#[cfg(unix)] use u::pick;`과 windows 쪽이 갈린 호출은 요청한 타깃의 대안에 붙는다. 예전에는 타깃을 주어도
+/// 호스트의 `pick` 하나만 조건 없이 확정했고, 두 함수가 모두 무조건부라 사후 타깃 필터로도 고쳐지지 않았다.
+#[test]
+fn semantic_resolution_follows_the_requested_target() {
+    let (other, wanted, host_pick) = if cfg!(windows) {
+        (
+            "x86_64-unknown-linux-gnu",
+            "semtarget::u::pick",
+            "semtarget::w::pick",
+        )
+    } else {
+        (
+            "x86_64-pc-windows-msvc",
+            "semtarget::w::pick",
+            "semtarget::u::pick",
+        )
+    };
+    let dir = std::env::temp_dir().join(format!("rustograph-sem-target-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    // 의미 엔진은 정규화된 경로로 본문을 맞춘다 — 링크를 거친 임시 경로(`/var` → `/private/var`)면 본문이
+    // syn 폴백으로 떨어져 이 검사가 엔진을 보지 못한다.
+    let dir = dir.canonicalize().unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname='semtarget'\nversion='0.1.0'\nedition='2021'\n[workspace]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/main.rs"),
+        "mod u { pub fn pick() {} }\nmod w { pub fn pick() {} }\n#[cfg(unix)]\nuse u::pick;\n#[cfg(windows)]\nuse w::pick;\nfn main() { pick() }\n",
+    )
+    .unwrap();
+    let load = |target: Option<&str>| {
+        source::load(
+            &dir,
+            &Options {
+                symbol_level: true,
+                semantic: true,
+                cache: false,
+                target: target.map(str::to_string),
+                ..Default::default()
+            },
+        )
+    };
+    let (host, cross) = (load(None), load(Some(other)));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (host, cross) = (host.unwrap(), cross.unwrap());
+    for doc in [&host, &cross] {
+        assert!(
+            doc.limitations
+                .iter()
+                .any(|l| l.starts_with("semantic analysis: 1 call/reference edges resolved")),
+            "the engine must resolve main's body: {:?}",
+            doc.limitations
+        );
+    }
+    assert!(call(&host, "semtarget::main", host_pick).is_some());
+    assert!(
+        call(&cross, "semtarget::main", wanted).is_some(),
+        "{:?}",
+        cross.edges
+    );
+    assert!(
+        call(&cross, "semtarget::main", host_pick).is_none(),
+        "the host alternative must not be a firm edge for {other}"
+    );
+}

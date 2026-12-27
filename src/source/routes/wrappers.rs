@@ -208,10 +208,15 @@ fn parse_wrapper(position: usize, w: &Value) -> Result<Wrapper, String> {
             "\"pathAnchor\" must be root or base, not {path_anchor:?}"
         ));
     }
+    // isthmus는 사실의 `service`에 문서 `service`와 같은 규칙을 건다 — 공백뿐이거나 제어 문자·줄
+    // 구분자가 든 값은 그 래퍼의 호출이 사실이 되는 순간 문서를 통째로 거부시킨다.
     let service = match obj.get("service") {
         None => None,
-        Some(_) => Some(text("service")?),
+        Some(_) => Some(text("service")?).filter(|s| super::validate::is_safe_non_empty(s)),
     };
+    if obj.contains_key("service") && service.is_none() {
+        return Err("\"service\" must be a non-blank string without control characters".into());
+    }
     Ok(Wrapper {
         position,
         language: text("language")?,

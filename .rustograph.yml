@@ -28,11 +28,13 @@ components:
   cfgeval: ["rustograph::cfgeval/**"]
   fanout: ["rustograph::fanout/**"]
   deps_report: ["rustograph::deps/**"]
+  subprocess: ["rustograph::subprocess/**"]
+  gitexec: ["rustograph::gitexec/**"]
 deps:
   app: [cli]
-  cli: [source, analysis, traversal, change, rules, export, sarif, config, graph, mcp, cli_args, deps_report]
+  cli: [source, analysis, traversal, change, rules, export, sarif, config, graph, mcp, cli_args, deps_report, gitexec]
   mcp: [cli_args, analysis, change, rules, export, config, graph, deps_report]
-  change: [analysis, graph, source, traversal]
+  change: [analysis, graph, source, traversal, gitexec, subprocess]
   cli_args: [source, export, graph]
   source: [graph, harvest, modtree, cargo_meta, sem, cfgeval, fanout]
   # sem은 ra_ap 경계 — source만 호출하고, syn 경계·도메인 위층은 모른다.
@@ -44,9 +46,11 @@ deps:
   rules: [graph, config]
   export: [graph]
   sarif: [graph, rules]
-  cargo_meta: []
-  modtree: []
-  # cfgeval은 순수 평가기 — graph의 타깃 필터가 쓰는 유일한 소비자다.
+  # 자식 프로세스는 공용 실행기(기한·출력 상한)로만 띄운다.
+  cargo_meta: [subprocess]
+  # modtree는 `#[cfg]`로 갈린 선언들이 모든 빌드를 덮는지 증명할 때만 순수 평가기를 쓴다 — 위 그림의 방향이다.
+  modtree: [cfgeval]
+  # cfgeval은 순수 평가기 — graph의 타깃 필터와 수확 경계(modtree·source)의 조건 증명이 쓴다.
   cfgeval: []
   # fanout은 이름 팬아웃 정책(후보 규칙·폭 상한) — syn 수확과 의미 해석 폴백이 같은 규칙을 쓴다.
   fanout: []
@@ -55,6 +59,9 @@ deps:
   # 호출자 문서를 받지 않고 자체 syn 수확을 쓰니 source를 거른다.
   deps_report: [graph, cargo_meta, source]
   config: []
+  # subprocess는 std뿐인 실행기, gitexec는 그 위의 git 격리 — 둘 다 도메인을 모른다.
+  subprocess: []
+  gitexec: [subprocess]
 deny:
   # 도메인은 수확 경계와 CLI를 절대 모른다 — 순수성이 테스트 가능성이다.
   graph: [cli, source, harvest, modtree, cargo_meta, analysis, traversal, rules, export, sarif, config, app, sem]

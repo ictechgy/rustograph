@@ -242,6 +242,7 @@ fn document_impl(
             extra_roots: a.get_all("root").iter().map(|s| s.to_string()).collect(),
             semantic,
             cache: !a.has("no-cache"),
+            target: a.get("target").map(str::to_string),
         };
         if want_inputs {
             source::load_with_inputs(&dir, &opts)?

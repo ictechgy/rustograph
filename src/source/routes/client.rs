@@ -168,6 +168,13 @@ pub(crate) fn client_routes_with_inputs(
     }
     let collected = std::mem::take(&mut *sh.out.borrow_mut());
     let mut limitations = coverage(&members, &collected);
+    if parts.unread_files > 0 {
+        limitations.push(format!(
+            "route-call-coverage: {} module file(s) were not parsed (larger than {} MiB, or syntax nested past the analysis limit); requests made in them are not reported",
+            parts.unread_files,
+            crate::source::MAX_SOURCE_BYTES >> 20
+        ));
+    }
     limitations.extend(wrapper_gaps(&sh, &wrappers, &collected));
     let (facts, missing) = facts(&ctx, &collected.calls, &mut limitations)?;
     if missing > 0 {
@@ -199,7 +206,23 @@ pub(crate) fn client_routes_with_inputs(
 }
 
 /// 래퍼 선언의 service가 문서 service와 다르면 isthmus가 문서를 거부한다 — 먼저 막는다.
+///
+/// 이름 자체의 규칙(공백뿐·제어 문자)도 여기서 본다 — CLI와 래퍼 파일 파서를 거치지 않고 옵션을
+/// 직접 만든 라이브러리 호출자도 isthmus가 거부할 문서를 받지 않는다.
 fn check_services(wrappers: &[Wrapper], service: Option<&str>) -> Result<(), String> {
+    if service.is_some_and(|s| !super::validate::is_safe_non_empty(s)) {
+        return Err("service must be a non-blank name without control characters".to_string());
+    }
+    if let Some(w) = wrappers.iter().find(|w| {
+        w.service
+            .as_deref()
+            .is_some_and(|s| !super::validate::is_safe_non_empty(s))
+    }) {
+        return Err(format!(
+            "wrappers[{}] declares a service that is blank or holds control characters",
+            w.position
+        ));
+    }
     let Some(doc) = service else { return Ok(()) };
     for w in wrappers {
         if let Some(s) = &w.service {
@@ -300,6 +323,42 @@ fn coverage(members: &[Member], c: &Collected) -> Vec<String> {
             c.unproven
         ));
     }
+    if !c.unstable_consts.is_empty() {
+        out.push(format!(
+            "route-call-coverage: {} constant(s) or static(s) used in a URL have cfg-dependent declarations or are `static mut` ({}); their value is not folded and the calls keep pathAnchor base or are dynamic",
+            c.unstable_consts.len(),
+            c.unstable_consts
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if c.unparsed_macros > 0 {
+        out.push(format!(
+            "route-call-coverage: {} macro invocation(s) that mention an HTTP client could not be parsed; requests inside them are not reported",
+            c.unparsed_macros
+        ));
+    }
+    if !c.conditional_imports.is_empty() {
+        out.push(format!(
+            "route-call-coverage: {} name(s) are bound by a block `use` that only some builds compile ({}); calls and URL values through them are cfg-dependent and are not resolved",
+            c.conditional_imports.len(),
+            c.conditional_imports
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if c.ambiguous_wrapper_calls > 0 {
+        out.push(format!(
+            "route-call-coverage: {} method call(s) match a declared wrapper name on a type with several trait implementations of that method; the callee is ambiguous and they are not reported",
+            c.ambiguous_wrapper_calls
+        ));
+    }
     if c.unrequestable > 0 {
         out.push(format!(
             "route-call-coverage: {} call(s) pass a relative URL with no base or a non-http(s) URL, which the client rejects before sending; they are not reported",
@@ -360,7 +419,7 @@ fn facts(
             unlocated += 1;
             continue;
         };
-        let symbol = ctx.owner_of(&c.loc).map(|id| FactSymbol {
+        let symbol = ctx.owner_in(&c.loc, &c.module).map(|id| FactSymbol {
             qualified_name: id.clone(),
             usr: id,
         });
@@ -432,7 +491,17 @@ fn to_fact(
 }
 
 /// 사실의 결정적 정렬 키.
-fn fact_key(f: &CallFact) -> (String, u32, u32, Option<String>, Option<String>, bool) {
+fn fact_key(
+    f: &CallFact,
+) -> (
+    String,
+    u32,
+    u32,
+    Option<String>,
+    Option<String>,
+    bool,
+    Option<String>,
+) {
     (
         f.location.path.clone(),
         f.location.line,
@@ -440,5 +509,7 @@ fn fact_key(f: &CallFact) -> (String, u32, u32, Option<String>, Option<String>, 
         f.method.clone(),
         f.channel.clone(),
         f.dynamic,
+        // 같은 파일을 두 모듈로 실으면 같은 자리의 호출이 함수마다 하나씩이다 — 소유 정점이 다르면 다른 사실이다.
+        f.symbol.as_ref().map(|s| s.usr.clone()),
     )
 }

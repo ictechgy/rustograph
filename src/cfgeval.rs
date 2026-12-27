@@ -607,6 +607,121 @@ fn bare_name(name: &str, f: &Facts) -> Option<bool> {
     None
 }
 
+/// 파싱한 cfg 술어 — [`exhaustive`]가 진리표로 평가한다.
+enum Pred {
+    Lit(bool),
+    /// bare 이름이나 `key = "value"` — 서로 독립인 명제로 본다.
+    Atom(usize),
+    All(Vec<Pred>),
+    Any(Vec<Pred>),
+    Not(Box<Pred>),
+}
+
+impl Pred {
+    /// 명제 `i`의 참·거짓이 `assignment`의 `i`번째 비트일 때의 값.
+    fn holds(&self, assignment: u32) -> bool {
+        match self {
+            Pred::Lit(v) => *v,
+            Pred::Atom(i) => assignment >> i & 1 == 1,
+            Pred::All(ps) => ps.iter().all(|p| p.holds(assignment)),
+            Pred::Any(ps) => ps.iter().any(|p| p.holds(assignment)),
+            Pred::Not(p) => !p.holds(assignment),
+        }
+    }
+}
+
+/// [`exhaustive`]가 진리표를 펼치는 명제 수의 상한 — 넘으면 증명하지 못한 것이다.
+const MAX_EXHAUSTIVE_ATOMS: usize = 10;
+
+/// 술어 하나를 파싱한다 — 문법은 [`pred`]와 같다. 명제는 `atoms`의 번호로 바꾸고, `fixed`에 있는 bare 이름은
+/// 그 값의 리터럴이다.
+fn parse<'a>(
+    toks: &'a [Tok],
+    atoms: &mut BTreeMap<String, usize>,
+    fixed: &[(&str, bool)],
+    depth: usize,
+) -> Option<(Pred, &'a [Tok])> {
+    if depth > MAX_CFG_DEPTH {
+        return None;
+    }
+    let (Tok::Ident(name), rest) = toks.split_first()? else {
+        return None;
+    };
+    let mut atom = |key: String| {
+        let next = atoms.len();
+        Pred::Atom(*atoms.entry(key).or_insert(next))
+    };
+    if let Some((Tok::Eq, rest)) = rest.split_first() {
+        let (Tok::Str(val), rest) = rest.split_first()? else {
+            return None;
+        };
+        return Some((atom(format!("{name}={val:?}")), rest));
+    }
+    let Some((Tok::LParen, mut rest)) = rest.split_first() else {
+        let lit = match name.as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            other => fixed.iter().find(|(n, _)| *n == other).map(|(_, v)| *v),
+        };
+        return Some((lit.map_or_else(|| atom(name.clone()), Pred::Lit), rest));
+    };
+    let mut inner = Vec::new();
+    loop {
+        if let Some((Tok::RParen, r)) = rest.split_first() {
+            rest = r;
+            break;
+        }
+        let (p, r) = parse(rest, atoms, fixed, depth + 1)?;
+        inner.push(p);
+        match r.split_first() {
+            Some((Tok::Comma, r)) => rest = r,
+            Some((Tok::RParen, r)) => {
+                rest = r;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    let p = match name.as_str() {
+        "all" => Pred::All(inner),
+        "any" => Pred::Any(inner),
+        "not" if inner.len() == 1 => Pred::Not(Box::new(inner.pop()?)),
+        _ => return None,
+    };
+    Some((p, rest))
+}
+
+/// 조건들 가운데 하나는 어느 빌드에서나 참임이 증명되는가 — `#[cfg]`로 갈린 동명 선언들이 빈틈없이 모든 빌드를
+/// 덮는가다. `fixed`는 값이 정해진 bare 이름이다(테스트가 아닌 빌드만 볼 때 `("test", false)`).
+///
+/// 선언이 둘 이상이라는 것만으로는 덮지 못한다: `#[cfg(windows)]`·`#[cfg(target_os = "android")]` 두 선언은
+/// linux에 없고, 그 빌드에서 같은 이름은 글롭이 들인 다른 아이템일 수 있다. 증명은 진리표다 — 조건에 나오는 명제
+/// (bare 이름, `key = "value"`)를 서로 독립으로 보고 모든 조합에서 조건 하나가 참인지 본다. 실제로는 함께 참일 수
+/// 없는 조합(`unix`와 `windows`)까지 따지므로 덮는다고 잘못 답하는 일은 없고, 그런 관계에 기대는 분할
+/// (`unix`·`windows`·…를 늘어놓은 것)은 증명하지 못한 것으로 남는다. 읽지 못한 조건이 하나라도 있거나 명제가
+/// [`MAX_EXHAUSTIVE_ATOMS`]를 넘어도 그렇다.
+pub fn exhaustive<'a>(
+    conditions: impl IntoIterator<Item = &'a str>,
+    fixed: &[(&str, bool)],
+) -> bool {
+    let mut atoms = BTreeMap::new();
+    let mut preds = Vec::new();
+    for condition in conditions {
+        let parsed = lex(condition).and_then(|toks| {
+            let (p, rest) = parse(&toks, &mut atoms, fixed, 0)?;
+            rest.is_empty().then_some(p)
+        });
+        match parsed {
+            Some(p) => preds.push(p),
+            None => return false,
+        }
+    }
+    if preds.is_empty() || atoms.len() > MAX_EXHAUSTIVE_ATOMS {
+        return false;
+    }
+    (0..1u32 << atoms.len()).all(|assignment| preds.iter().any(|p| p.holds(assignment)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -824,6 +939,46 @@ mod tests {
     /// pred는 괄호 중첩마다 재귀한다 — `not(`가 수만 번 겹친 저장 문서(--graph)의 cfg
     /// 하나로 `--exclude-tests`·`--target` 평가가 스레드 스택을 넘겨 abort했다. 상한까지는
     /// 지금처럼 평가하고, 넘으면 문법 오류처럼 미지(keep)로 닫는다.
+    #[test]
+    fn exhaustive_needs_a_proof_over_every_build() {
+        let all = |cs: &[&str]| exhaustive(cs.iter().copied(), &[]);
+        // 서로 여집합인 쌍과 그것을 더 쪼갠 분할.
+        assert!(all(&["windows", "not (windows)"]));
+        assert!(all(&["not(unix)", "unix"]));
+        assert!(all(&[
+            "all(unix , feature = \"a\")",
+            "all(unix , not(feature = \"a\"))",
+            "not(unix)"
+        ]));
+        assert!(all(&["any(unix , windows)", "not(any(unix , windows))"]));
+        assert!(all(&["true"]));
+        // 선언이 여럿이라는 것만으로는 덮지 못한다.
+        assert!(!all(&["windows", "target_os = \"android\""]));
+        assert!(!all(&["unix", "windows"]));
+        assert!(!all(&["feature = \"a\"", "not(feature = \"b\")"]));
+        assert!(!all(&[
+            "target_os = \"linux\"",
+            "not(target_os = \"macos\")"
+        ]));
+        assert!(!all(&[]));
+        // 읽지 못한 조건은 증명이 아니다.
+        assert!(!all(&["unix", "not(unix", "not(unix)"]));
+        assert!(!all(&["frob(unix)", "not(unix)", "unix"]));
+        // 테스트가 아닌 빌드만 볼 때 `not(test)`는 늘 참이고 `test`는 덮는 것이 없다.
+        let off = |cs: &[&str]| exhaustive(cs.iter().copied(), &[("test", false)]);
+        assert!(off(&["not(test)"]));
+        assert!(off(&["all(not(test) , unix)", "not(unix)"]));
+        assert!(!off(&["test", "unix"]));
+        assert!(!all(&["not(test)"]));
+        // 명제가 상한을 넘으면 증명하지 못한 것이다.
+        let many: Vec<String> = (0..=MAX_EXHAUSTIVE_ATOMS)
+            .map(|i| format!("f{i}"))
+            .collect();
+        let mut wide: Vec<&str> = many.iter().map(String::as_str).collect();
+        wide.push("not(f0)");
+        assert!(!all(&wide));
+    }
+
     #[test]
     fn nesting_beyond_the_limit_is_unknown() {
         let f = Facts::test_off();

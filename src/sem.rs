@@ -223,12 +223,20 @@ impl Engine {
     /// 준비된다. 산출물은 `target/rust-analyzer`에 모아 분석 대상의 target을
     /// 더럽히지 않는다. 로드 실패는 오류 — syn으로 조용히 떨어지면
     /// --semantic이 거짓말이 된다.
-    pub fn load(dir: &Path, sites: &BTreeMap<String, Vec<Site>>) -> Result<Engine, String> {
+    ///
+    /// `target`은 본문을 풀 타깃 트리플이다(`--target`) — 없으면 호스트다. 호스트 설정으로 푼 본문을 다른
+    /// 타깃의 확정 간선으로 쓰면 `#[cfg(unix)] use u::pick;`과 windows 쪽이 갈린 호출이 반대 대안에 붙었다.
+    pub fn load(
+        dir: &Path,
+        sites: &BTreeMap<String, Vec<Site>>,
+        target: Option<&str>,
+    ) -> Result<Engine, String> {
         // sysroot 없이는 std 매크로(println! 류)조차 해석되지 않는다 —
         // 확장 실패는 인자 속 호출까지 통째로 잃으므로 반드시 켠다.
         let cargo_config = CargoConfig {
             sysroot: Some(RustLibSource::Discover),
             target_dir_config: TargetDirectoryConfig::UseSubdirectory,
+            target: target.map(str::to_string),
             ..CargoConfig::default()
         };
         let load_config = LoadCargoConfig {

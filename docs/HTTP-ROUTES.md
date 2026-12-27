@@ -78,7 +78,7 @@ dispatch 하나만 선언한다). 둘 다 없으면 사실 0건과 `route-covera
   `NormalizePath::trim_trailing_slash(svc)`)이 있으면 trim은 끝 슬래시 없는 템플릿을, append는 끝 슬래시 있는 템플릿을
   `optional`로 낸다. `Router::layer`·`MethodRouter::layer` 인자나 변수로 넘긴 레이어처럼 라우팅 전에 동작한다는 증거가
   없으면 효과가 없다고 본다(틀리면 선언이 strict로 남아 소비자는 끝 슬래시 불일치 경고를 낸다 — 거짓 error가 아니다).
-- **location**: `.route()`의 경로 인자(줄, 그 줄의 UTF-8 바이트 오프셋 + 1인 열 — GRAPH-EXCHANGE 계약이며 schema·client 사실과 같은 환산이다). 경로 인자가 `&str` 상수면 그 값을 쓴다.
+- **location**: `.route()`의 경로 인자(줄, 그 줄의 UTF-8 바이트 오프셋 + 1인 열 — GRAPH-EXCHANGE 계약이며 schema·client 사실과 같은 환산이다). 경로 인자가 `&str` 상수면 그 값을 쓴다 — `#[cfg]`가 붙은 상수는 조건이 테스트 밖에서 늘 참이거나, 그 이름의 조건부 선언들이 모든 빌드를 나눠 가짐이 증명되고(`cfg(X)`와 `cfg(not(X))`, 그것을 더 쪼갠 분할 — `windows`·`target_os = "android"`나 `unix`·`windows`처럼 나머지 빌드를 남기는 선언들은 아니다) 모두 같은 값이며 조건부 임포트 대안이 없을 때만이다(아니면 dynamic 사실). 메서드 필터 상수(`on(FILTER, h)`)도 같은 규칙이고 `const`와 `static`을 한 이름의 선언으로 함께 본다(증명하지 못하면 `ANY`와 `route-coverage:`). 블록의 `#[cfg]` `use`는 감싸는 함수·문장·모듈의 조건과 함께 본다 — 어느 빌드에도 없는 선언은 무시하고, 일부 빌드에만 있는 선언이 묶은 이름은 dynamic 사실이다. `#[cfg(test)]`가 붙은 문장과 `match` 팔은 읽지 않는다.
 
 ## actix-web
 
@@ -117,7 +117,19 @@ dispatch 하나만 선언한다). 둘 다 없으면 사실 0건과 `route-covera
   빈 값 변형은 내지 않는다(그 요청은 트림돼 꼬리 파라미터에 닿지 않는다). Always면 끝 슬래시 있는 템플릿이 `optional`.
   `{**}`로 끝나면 생략.
 - **App 평가**: `App::new()`에서 시작하는 체인마다, 그리고 함수 본문 최상위의 `let app = App::new()…;`와 그 재대입
-  (`app = app.route(..)`)을 따라간다. 함수 인자로 넘긴 App은 그 함수가 더 등록할 수 있어 `route-coverage:`로 센다.
+  (`app = app.route(..)`)을 따라간다. 가지마다 다른 App이 남으면(`if debug { app = App::new(); }`) 후보들의 등록을
+  모은 App 하나로 잇고 `route-coverage:`를 남긴다. 합치는 자리에서 두 이름이 함께 가리키는 App은 다시 쓰지 않고 새
+  App으로 합친다 — `let tmp = a; a = b; b = tmp;`로 맞바꾼 두 App이 한 그룹이 되지 않는다. 합친 App으로 이어진 App도
+  다른 가지가 그대로 들고 있다가 뒤에서 다시 쓰면 따로 남는 App이다(`if z { a = a.route(..); } else { a = if y { a }
+  else { App::new() }; }` 뒤의 등록). 다른 이름으로 옮긴 App(`let mut b = a;`, `b = a;`, `let mut b = a.route(..);`,
+  가지의 값으로 옮긴 `let mut b = if y { a } else { App::new() };`)은 옛 이름이 더는 들고 있지 않다 — 옮긴 뒤 갈린
+  App을 옛 이름의 것으로 되살리지 않는다. 한 가지에서만 옮겨도 같다(`if x { b = App::new(); } else { b = a; }`) —
+  옮기지 않은 가지가 `a`를 제 이름으로 서빙하거나 이어 쓸 때만 `a`의 App이 따로 남는다. 값을 옮기지 않는 자리
+  (`let _ = a;`·`_ = a;`·`let ref r = a;`·`&a`)와 App 빌더(`route`·`service`·`wrap`·`wrap_fn`·`app_data`·`data`·
+  `data_factory`·`configure`·`default_service`·`external_resource`)가 아닌 메서드 호출(`a.type_id()`)은 App을 옮기지
+  않는다. 함수 인자로 넘긴 App은 그 함수가 더 등록할 수 있어 `route-coverage:`로
+  센다. 매크로 핸들러의 `symbol.usr`은 그래프의 정점 ID 그대로다 — `#[cfg]`로 갈라 두 번 선언한
+  모듈의 핸들러는 선언별 ID(`api::@…::h`)이고, 정점을 찾지 못하면 usr 없이 낸다.
 - **location**: 매크로 속성의 경로 리터럴, `App::route`·`web::resource`의 경로 인자.
 - 어느 App에도 등록되지 않은 매크로 핸들러와 리터럴이 아닌 스코프 아래 선언은 `pathAnchor: "base"`(order 없음)와
   `unresolved-route-prefix:`·`route-dispatch-order-unknown:`(`templateSuffixes` 스코프)이다.
@@ -128,6 +140,7 @@ dispatch 하나만 선언한다). 둘 다 없으면 사실 0건과 `route-covera
 |---|---|
 | 워크스페이스에 axum·actix-web 의존이 없음 | 사실 0건 + `route-coverage:` |
 | 확인한 메이저 밖의 버전 | `route-framework-version-unknown:` |
+| 64 MiB를 넘거나 구문 중첩이 분석 상한을 넘어 파싱하지 않은 모듈 파일 | 그 파일의 등록·핸들러는 빠지고 파일 수를 `route-coverage:`로 낸다 |
 | 리터럴·`&str` 상수가 아닌 경로 | dynamic 사실(원문 요약 — 공백류를 한 칸으로 접고 제어 문자·NEL·U+2028/2029를 지운 한 줄, UTF-16 2,048 단위 이하. 템플릿으로 못 바꾼 리터럴 경로도 같다) + `route-coverage:` |
 | 평가하지 못한 nest·merge·서비스·설정 함수 | 그 자리 접두사가 리터럴이면 `templatePrefixes` 스코프의 `route-coverage:`, 아니면 스코프 없음 |
 | 조건·반복 안의 actix `ServiceConfig` 등록 | `route-coverage:` |

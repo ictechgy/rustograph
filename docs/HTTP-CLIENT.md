@@ -19,7 +19,8 @@ rustograph routes --role client [--dir DIR] [--out FILE] [--wrappers http-wrappe
 - `location`: 호출식이 시작하는 줄(`wrapper.location` — 메서드 체인은 수신자 시작)과 UTF-8 바이트 열 + 1.
 - dynamic 사실은 `channel: null`이다 — 원문 식은 URL의 userinfo·query를 담을 수 있어 싣지 않는다. 증명한 리터럴
   접두사만 마스킹한 `channelPrefix`로 싣는다.
-- `authority`: base가 리터럴이고 root 앵커일 때만 싣는 소문자 `host[:port]`(userinfo 제거, 포트는 적힌 대로).
+- `authority`: base가 리터럴이고 root 앵커일 때만 싣는 소문자 `host[:port]`(userinfo 제거, 포트는 적힌 대로). 괄호
+  안은 IPv6 주소, 포트는 1–65535여야 한다 — `https://[1]/x`와 `http://h:0/x`는 보낼 수 없는 요청으로 센다.
 - `baseRef`: base URL이 구조체 필드(`app::api::ApiClient::base_url`)나 상수·static(`app::HOST`)에서 오면 그 id다.
   필드 id는 그래프 정점이 아니다 — workspace 매니페스트 `match.baseRefs`에 쓰는 안정 이름이다.
 
@@ -61,9 +62,21 @@ WHATWG 결합은 http(s)에서 RFC 3986과 같다. 다른 점은 셋이고 모�
 - 문자열: 리터럴, `format!`/`format_args!`(위치·이름·인라인 캡처 인자, `{{`·`}}`), `concat!`, `a + b`,
   `to_string`·`to_owned`·`into`·`as_str`·`clone`·`String::from` 같은 전달, 워크스페이스 `const`·`static`·연관 상수
   (`Self::BASE`)를 따라간다. `{:?}`처럼 서식 지정이 있으면 그 값은 모르는 값이고, `{:>1$}`처럼 인자 순서를 바꾸는
-  서식은 문자열 전체를 모른다.
+  서식은 문자열 전체를 모른다. `#[cfg]`가 붙은 상수는 증명할 때만 값이다 — 조건이 테스트 밖에서 늘 참이거나
+  (`#[cfg(not(test))]`), 그 이름의 조건부 선언들이 모든 빌드를 나눠 가짐이 증명되고(`cfg(X)`와 `cfg(not(X))` —
+  `unix`·`windows`처럼 나머지 빌드를 남기는 쌍은 아니다) 모두 같은 값이며 조건부 임포트 대안이 없어야 한다. 그 밖에는
+  `pathAnchor: base`와 limitation으로 남긴다. `#[cfg(test)]` 문장과 `match` 팔, 트레이트의 테스트 전용 기본 메서드는
+  읽지 않는다. 블록의 `#[cfg]` `use`는
+  감싸는 함수·문장·모듈의 조건과 함께 본다 — 어느 빌드에도 없는 선언은 무시하고, 일부 빌드에만 있는 선언이 묶은
+  이름은 풀지 않고 `route-call-coverage:`로 센다.
 - 지역 변수: 스코프 스택(블록·클로저·`for`·`match` 팔·`if let`/`while let`·let-else)으로 그림자를 따르고, 함수 안에서
-  대입·`&mut`·`push_str` 같은 수정 메서드가 닿는 이름은 믿지 않는다. 매개변수는 출처(`Origin::Param`)를 단 값이다.
+  대입·`&mut`·`push_str` 같은 수정 메서드가 닿는 이름은 믿지 않는다. 값을 그대로 옮겨 받은 이름의 수정은 원래
+  이름의 수정이다(`let alias = base; alias.pop();`, `if`·`match`·블록의 값으로 받은 `let alias = if flag { base } else {
+  return };`도 같다) — `&mut` 참조를 패턴으로 푼 이름이면 그 필드를 접지 않는다. 이름을 거치지 않고 가지·블록 식을
+  곧바로 바꾸는 것(`(if flag { base } else { return }).pop()`)도 같은 수정이고, 테스트 전용 `match` 팔이 내는 값은
+  운영 빌드의 별칭이 아니다. 참조 캐스트(`base as &mut String`)는 같은 값이고, 복사해 만든 값(`clone`·`cloned`·
+  `copied`·`to_owned`·`to_string`·`to_vec`·`String::from`)은 별칭이 아니다.
+  매개변수는 출처(`Origin::Param`)를 단 값이다.
 - query 꼬리(`compose.suffix`): 끝에 붙은 지역 변수의 `if`/`match` 모든 가지가 `?` 리터럴로 시작하거나 빈 문자열
   (`String::new()` 포함)이면 떼고 `queryTailStripped`를 단다. `else` 없는 `if`는 증명하지 못한다.
 - 구조체 필드 base: 크레이트의 모든 구조체 리터럴(`Self { .. }` 포함)이 그 필드를 **같은 리터럴·상수 값**으로 채우면
@@ -98,14 +111,17 @@ WHATWG 결합은 http(s)에서 RFC 3986과 같다. 다른 점은 셋이고 모�
 - 선언된 래퍼 본문의 dynamic 호출은 내지 않는다(래퍼 호출 사실이 대신한다). 선언되지 않은 함수가 매개변수를 URL
   전체·base 뒤 꼬리로 흘려보내거나 동사 매개변수를 넘기면 `http-wrapper-undeclared:`로 센다(세그먼트 일부를 채우는
   매개변수는 래퍼 선언으로 풀리지 않아 세지 않는다).
-- 정점·구조체에 닿지 않는 선언과 호출 0건 선언은 `http-wrapper-unresolved:`다. `--service`와 다른 `service`를 선언한
+- 함수 래퍼는 호출이 해석된 함수로 맞춘다 — 블록 안의 `use crate::other::send;`로 들인 `send`는 루트의 래퍼 `send`가
+  아니다.
+- 정점·구조체에 닿지 않는 선언과 호출 0건 선언은 `http-wrapper-unresolved:`다. `--service`와 래퍼 `service`는 공백뿐이
+  아니고 제어 문자·줄 구분자(U+2028·U+2029)가 없어야 한다(아니면 종료 2). `--service`와 다른 `service`를 선언한
   래퍼가 있으면 isthmus가 문서를 거부하므로 먼저 사용법 오류로 막는다.
 
 ## limitation
 
 | 접두사 | 뜻 |
 |---|---|
-| `route-call-coverage:` | 모델링하지 않는 클라이언트 사용 수(크레이트별), 증명하지 못한 수신자의 요청 모양 호출 수, 보내기 전 거부되는 URL 수, 확인한 버전 밖(reqwest 0.12·0.13, ureq 3 밖)의 의존, 위치를 못 찾은 호출, cargo metadata 한계 |
+| `route-call-coverage:` | 모델링하지 않는 클라이언트 사용 수(크레이트별), 증명하지 못한 수신자의 요청 모양 호출 수, 보내기 전 거부되는 URL 수, 확인한 버전 밖(reqwest 0.12·0.13, ureq 3 밖)의 의존, 위치를 못 찾은 호출, 일부 빌드에만 있는 블록 `use`가 묶은 이름 수, cargo metadata 한계, 64 MiB를 넘거나 구문 중첩이 분석 상한을 넘어 파싱하지 않은 모듈 파일 수(그 파일의 요청은 보고하지 않는다) |
 | `ambiguous-base-join:` | 미상 base 뒤 상대 경로 수 |
 | `http-wrapper-undeclared:` | 선언되지 않은 래퍼 싱크 수 |
 | `http-wrapper-unresolved:` | 정점에 닿지 않거나 호출이 0건인 rust 래퍼 선언(`wrappers[n]`) |

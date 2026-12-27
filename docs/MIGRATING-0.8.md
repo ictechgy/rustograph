@@ -276,6 +276,37 @@ alike. Add the new fields, or end such patterns with `..`.
   and later.
 - `harvest::Harvest` adds `foreign_self_impls`, the number of impl blocks whose
   self type is not a workspace vertex. `Harvest::default()` starts it at zero.
+- `harvest::Harvest` also adds `item_macros`, the number of item-position
+  macro invocations (they are not expanded), and `conditional_methods`, an
+  input the caller fills before harvesting bodies: the ID of each method
+  vertex that exists only under a `#[cfg]` (its own or an enclosing module's)
+  mapped to that condition. A conditional inherent method hides a same-name
+  trait implementation only under its condition. Left empty, every inherent
+  method counts as unconditional. `Harvest::default()` starts both empty.
+- `harvest::ModuleDecls` adds `assoc_bodies` (the initializers of associated
+  constants, harvested like bodies) and `harvest::ImplBlock` adds `consts`
+  (the block's associated constants).
+- `sem::Engine::load` (the `semantic` feature) takes a third argument,
+  `target: Option<&str>`: the target triple to resolve bodies for, `None` for
+  the host. Pass what the caller got from `--target`; `source::Options` adds
+  the matching `target: Option<String>` field, which also enters the cache
+  key. A struct literal of `Options` must add the field or end with
+  `..Default::default()`.
+- `modtree::Module` adds `file_cfgs` (each source file of the module mapped
+  to the `#[cfg]` of the declaration that loads it, when one parent declares
+  the same module name more than once), `inline_dir` (the directory an inline
+  declaration's children load from) and `file_dirs` (the same per file
+  declaration, for a module declared through several `#[path]` attributes).
+  `modtree::ModTree` adds `unread_path_targets` (`#[path]` targets that could
+  not be read), `probed_mod_files` (the candidate files of `mod x;`
+  declarations that were not found, which the semantic cache watches) and
+  `item_bundle_cfgs` (module path → the declaration `#[cfg]` of each of its
+  items, in item order, filled by the caller before `fill_items` for a module
+  that several `#[cfg]` declarations make up). Build both types with
+  `Module::new` and `ModTree::default()`.
+- `graph::Document::drop_dangling` is new (additive): it removes edges and
+  roots that name a vertex the document does not contain and returns how many
+  of each it removed.
 - `harvest::impls` keeps its signature but now also returns the method bodies
   of such impl blocks, owned by the module that declares the impl. The source
   harvest, which knows the trait-declared methods, keeps those firm edges on the

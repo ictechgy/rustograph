@@ -1456,7 +1456,8 @@ fn main() {
             "condstd::real::Clock::now",
             EdgeKind::Call
         ),
-        Some(None)
+        // 호출 문장 자체의 `#[cfg]`가 간선 조건이다 — 그 조건이 꺼진 빌드에는 이 호출이 없다.
+        under("not (feature = \"x\")")
     );
     assert!(!dead_ids(&doc).contains(&"condstd::real::Clock::now".to_string()));
 }

@@ -1,7 +1,8 @@
 //! Git 변경을 revision별 소스 수확과 연결한다. 두 그래프의 간선을 합치지 않는다.
 use crate::analysis::{self, ImpactResult};
 use crate::graph::Kind;
-use crate::{source, traversal::sha256::Sha256};
+use crate::subprocess::{self, Limits};
+use crate::{gitexec, source, traversal::sha256::Sha256};
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -35,9 +36,9 @@ pub(crate) fn isolated_json(request: &Request<'_>) -> Result<String, String> {
     if request.working_tree {
         command.arg("--working-tree");
     }
-    let output = command
-        .output()
-        .map_err(|e| format!("start isolated change analysis: {e}"))?;
+    // 자식이 멈추면 단일 스레드 MCP 서버가 다음 요청을 영영 받지 못한다 — 기한과 출력 상한 안에서 돈다.
+    let output = subprocess::run(&mut command, &Limits::analysis_child())
+        .map_err(|e| format!("isolated change analysis {e}"))?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
     }
@@ -127,7 +128,10 @@ impl Checkout {
         ));
         create_private_checkout(&dir).map_err(|e| format!("create isolated snapshot: {e}"))?;
         let owned = Self(dir);
-        let result = guarded_git(repo)?
+        let mut clone = guarded_git(Target::Discover(repo))?;
+        // 로컬 경로 clone만 `file` 전송을 쓴다 — 다른 모든 git 호출은 전송이 전부 막혀 있다.
+        gitexec::allow_local_clone(&mut clone);
+        clone
             .args([
                 "clone",
                 "--local",
@@ -137,20 +141,21 @@ impl Checkout {
                 "--",
             ])
             .arg(git_path(repo))
-            .arg(&owned.0)
-            .output()
-            .map_err(|e| format!("start git clone: {e}"))?;
+            .arg(&owned.0);
+        let result = gitexec::run(&mut clone).map_err(|e| format!("git clone {e}"))?;
         if !result.status.success() {
             return Err(format!(
                 "capture Git snapshot: {}",
                 String::from_utf8_lossy(&result.stderr)
             ));
         }
-        git(
-            &owned.0,
+        // 임시 clone의 저장소와 작업 트리를 직접 지정한다 — git hook이 내보낸 `GIT_DIR`·`GIT_INDEX_FILE`을
+        // 지운 것과 겹치는 방어라, 이 checkout이 호출한 저장소의 HEAD·index를 고칠 길이 없다.
+        git_in(
+            Target::Explicit(&owned.0),
             &[
                 "-c",
-                "core.hooksPath=",
+                "submodule.recurse=false",
                 "checkout",
                 "--detach",
                 revision,
@@ -276,6 +281,17 @@ pub fn analyze(request: &Request<'_>) -> Result<Report, String> {
         .map_err(|_| "analysis directory must be inside the Git repository")?;
     let base = revision(&root, request.base)?;
     let head = revision(&root, request.head.unwrap_or("HEAD"))?;
+    // 서브모듈은 작업 트리를 읽는 어떤 명령보다 먼저 찾는다 — index·트리 객체만 읽어 filter를 거치지
+    // 않는다. `git diff <base>`는 서브모듈이 더러운지 보려고 그 안에서 서브모듈 자신의 설정(filter
+    // 명령)으로 git을 띄우므로, 작업 트리 비교는 시작 전에 거부한다.
+    let submodules = gitexec::count_gitlinks(&git(&root, &["ls-files", "--stage", "-z"])?)
+        .max(tree_gitlinks(&root, &base)?)
+        .max(tree_gitlinks(&root, &head)?);
+    if submodules > 0 && request.working_tree {
+        return Err(format!(
+            "the repository records {submodules} Git submodule(s); --working-tree would make Git run inside them under their own configuration, so the work tree is not compared; commit the superproject and compare revisions with --head, or analyze the submodule separately"
+        ));
+    }
     let initial_working_digest = if request.working_tree {
         Some(content_digest(&root)?)
     } else {
@@ -288,6 +304,8 @@ pub fn analyze(request: &Request<'_>) -> Result<Report, String> {
         "--name-status",
         "-z",
         "--find-renames",
+        // 서브모듈 안에서 git을 띄우지 않는다 — 위의 사전 검사와 겹치는 방어다.
+        "--ignore-submodules=all",
         base.as_str(),
     ];
     if !request.working_tree {
@@ -350,6 +368,11 @@ pub fn analyze(request: &Request<'_>) -> Result<Report, String> {
         "Snapshots are harvested independently; before and after edges are never combined into a path.".into(),
         "Preparation includes local snapshot copies, Cargo metadata, content hashing and two fresh source harvests; no compilation or test execution is implied.".into(),
     ];
+    if submodules > 0 {
+        limitations.push(format!(
+            "{submodules} Git submodule(s) are recorded; their content and pointer changes are not analyzed (Git is never run inside a submodule)."
+        ));
+    }
     if changes.iter().any(|c| {
         c.old_path
             .iter()
@@ -547,6 +570,14 @@ fn revision(root: &Path, value: &str) -> Result<String, String> {
         ],
     )
 }
+/// 커밋 트리에 기록된 gitlink(서브모듈) 수 — 트리 객체만 읽는다. `ls-tree -r -z` 레코드는
+/// `<mode> <type> <object>\t<path>`라 index 레코드와 같은 방식으로 센다.
+fn tree_gitlinks(root: &Path, revision: &str) -> Result<usize, String> {
+    Ok(gitexec::count_gitlinks(&git(
+        root,
+        &["ls-tree", "-r", "-z", revision, "--"],
+    )?))
+}
 fn git_path(path: &Path) -> String {
     let text = path.to_string_lossy();
     if let Some(unc) = text.strip_prefix("\\\\?\\UNC\\") {
@@ -555,11 +586,22 @@ fn git_path(path: &Path) -> String {
         text.strip_prefix("\\\\?\\").unwrap_or(&text).to_owned()
     }
 }
+/// git이 대상 저장소를 정하는 방법.
+#[derive(Clone, Copy)]
+enum Target<'a> {
+    /// 이 디렉터리에서 저장소를 찾는다(`-C`) — 사용자의 저장소를 읽는 명령.
+    Discover(&'a Path),
+    /// 탐색 없이 이 작업 트리와 그 안의 `.git`만 쓴다 — 임시 clone에 쓰는 명령.
+    Explicit(&'a Path),
+}
+
 fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let result = guarded_git(root)?
-        .args(args)
-        .output()
-        .map_err(|e| format!("start git: {e}"))?;
+    git_in(Target::Discover(root), args)
+}
+fn git_in(target: Target<'_>, args: &[&str]) -> Result<Vec<u8>, String> {
+    let mut command = guarded_git(target)?;
+    command.args(args);
+    let result = gitexec::run(&mut command).map_err(|e| format!("git {e}"))?;
     if !result.status.success() {
         return Err(format!(
             "Git input failed: {}",
@@ -568,100 +610,31 @@ fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     }
     Ok(result.stdout)
 }
-fn git_command() -> Result<Command, String> {
-    // 체크아웃이 사용자의 필터·hook·fsmonitor 명령을 선택하지 않게 raw Git 내용을 쓴다.
-    let search = std::env::var_os("PATH")
-        .or_else(|| {
-            if cfg!(unix) {
-                Some("/bin:/usr/bin".into())
-            } else {
-                None
-            }
-        })
-        .ok_or("Git requires an absolute PATH entry")?;
-    let file = format!("git{}", std::env::consts::EXE_SUFFIX);
-    let program = std::env::split_paths(&search)
-        .filter(|p| p.is_absolute())
-        .map(|p| p.join(&file))
-        .find(|p| {
-            let Ok(meta) = std::fs::metadata(p) else {
-                return false;
-            };
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                meta.is_file() && meta.permissions().mode() & 0o111 != 0
-            }
-            #[cfg(not(unix))]
-            {
-                meta.is_file()
-            }
-        })
-        .ok_or("Git executable was not found in absolute PATH entries")?;
-    let mut command = Command::new(program);
-    command
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=",
-            "-c",
-            "core.untrackedCache=false",
-            "-c",
-            "log.showSignature=false",
-        ])
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env(
-            "GIT_CONFIG_GLOBAL",
-            if cfg!(windows) { "NUL" } else { "/dev/null" },
-        )
-        .env_remove("GIT_CONFIG")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null());
+/// 격리한 git 명령([`gitexec::command`]) — 체크아웃·환경이 사용자의 필터·hook·fsmonitor 명령이나 다른
+/// 저장소를 고르지 못한다.
+fn git_command(target: Target<'_>) -> Result<Command, String> {
+    let program = gitexec::program().ok_or(
+        "Git executable was not found in absolute PATH entries; install Git or add its directory to PATH",
+    )?;
+    let mut command = gitexec::command(&program);
+    match target {
+        Target::Discover(root) => {
+            command.arg("-C").arg(root);
+        }
+        Target::Explicit(tree) => {
+            command.arg("-C").arg(tree);
+            gitexec::explicit_repository(&mut command, tree);
+        }
+    }
     Ok(command)
 }
-fn guarded_git(root: &Path) -> Result<Command, String> {
+fn guarded_git(target: Target<'_>) -> Result<Command, String> {
     // 작업 트리를 읽지 않는 설정 조회부터 하고, diff/checkout 직전에 로컬 필터도 끈다.
-    let keys = git_command()?
-        .arg("-C")
-        .arg(root)
-        .args(["config", "-z", "--includes", "--name-only", "--list"])
-        .output()
-        .map_err(|e| format!("read Git filter configuration: {e}"))?;
-    if !keys.status.success() {
-        return Err("cannot inspect Git filter configuration".into());
-    }
-    let mut command = git_command()?;
-    command.arg("-C").arg(root);
-    for key in keys.stdout.split(|b| *b == 0) {
-        if key.len() < 7 || !key[..7].eq_ignore_ascii_case(b"filter.") {
-            continue;
-        }
-        let rest = &key[7..];
-        let Some(dot) = rest.iter().rposition(|b| *b == b'.') else {
-            continue;
-        };
-        if ![b"clean".as_slice(), b"smudge", b"process"]
-            .iter()
-            .any(|kind| rest[dot + 1..].eq_ignore_ascii_case(kind))
-        {
-            continue;
-        }
-        let name = std::str::from_utf8(&rest[..dot])
-            .map_err(|_| "unsupported Git filter driver name; use a raw source checkout")?;
-        if name.contains('=')
-            || name
-                .chars()
-                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
-        {
-            return Err("unsupported Git filter driver name; use a raw source checkout".into());
-        }
-        for setting in ["clean=", "smudge=", "process=", "required=false"] {
-            command.arg("-c").arg(format!("filter.{name}.{setting}"));
-        }
-    }
+    let drivers = gitexec::filter_drivers(git_command(target)?)
+        .map_err(|_| "unsupported Git filter driver name; use a raw source checkout")?
+        .ok_or("cannot inspect Git filter configuration; run inside a Git repository whose configuration Git can read")?;
+    let mut command = git_command(target)?;
+    gitexec::override_filters(&mut command, &drivers);
     Ok(command)
 }
 fn git_text(root: &Path, args: &[&str]) -> Result<String, String> {

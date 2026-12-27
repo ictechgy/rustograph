@@ -117,10 +117,10 @@ fn diesel_table_macro_emits_relation_and_columns() {
 fn model_attributes_emit_relation_and_columns() {
     let d = doc();
     // #[diesel(table_name = users)] + column_name 재명명.
-    assert!(has_fact(&d, "users", Some("id"), false));
-    assert!(has_fact(&d, "users", Some("nick_name"), false));
+    assert!(has_fact(&d, "public.users", Some("id"), false));
+    assert!(has_fact(&d, "public.users", Some("nick_name"), false));
     assert!(
-        !has_fact(&d, "users", Some("nick"), false),
+        !has_fact(&d, "public.users", Some("nick"), false),
         "renamed column must not leak"
     );
     // sea-orm 문자열 형태.
@@ -132,7 +132,7 @@ fn diesel_dsl_paths_emit_relation_and_columns() {
     let d = doc();
     // `x::table` → 관계, `x::dsl::y`·`x::columns::y` → 관계+컬럼.
     // DSL 경로는 위치가 겹치는 별개 사실로 둘 다 낸다.
-    assert!(has_fact(&d, "users", Some("id"), false));
+    assert!(has_fact(&d, "public.users", Some("id"), false));
     assert!(has_fact(&d, "audit_log", Some("message"), false));
 }
 
@@ -568,17 +568,21 @@ fn usr_of(
     channel: &str,
     method: Option<&str>,
 ) -> Option<String> {
-    let f = d["facts"]
-        .as_array()
-        .unwrap()
+    // 같은 채널·컬럼의 사실이 여럿이면(선언 `table!`과 그 DSL 모듈을 쓰는 구조체)
+    // usr를 실은 것을 고른다.
+    let matching = |f: &&serde_json::Value| {
+        f["location"]["path"]
+            .as_str()
+            .is_some_and(|p| p.ends_with(path))
+            && f["channel"].as_str() == Some(channel)
+            && f["method"].as_str() == method
+    };
+    let all = d["facts"].as_array().unwrap();
+    let f = all
         .iter()
-        .find(|f| {
-            f["location"]["path"]
-                .as_str()
-                .is_some_and(|p| p.ends_with(path))
-                && f["channel"].as_str() == Some(channel)
-                && f["method"].as_str() == method
-        })
+        .filter(matching)
+        .find(|f| f.get("symbol").is_some())
+        .or_else(|| all.iter().find(matching))
         .unwrap_or_else(|| panic!("fact {channel} {method:?} not found"));
     f.get("symbol")
         .map(|s| s["usr"].as_str().unwrap().to_string())
@@ -611,7 +615,7 @@ fn usr_follows_the_enclosing_graph_item() {
         // 모듈 수준 const 초기화식.
         ("public.members", None, Some("schema_app::LIST_SQL")),
         // 구조체 어트리뷰트·필드 컬럼은 구조체 정점.
-        ("users", Some("nick_name"), Some("schema_app::User")),
+        ("public.users", Some("nick_name"), Some("schema_app::User")),
         ("sea_only", Some("id"), Some("schema_app::SeaOnly")),
         // cfg(test) 모듈도 그래프 정점이다(조건은 정점의 cfg로 남는다).
         (

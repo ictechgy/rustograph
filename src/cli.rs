@@ -68,6 +68,50 @@ are not graph vertices are listed without symbol and the command exits 64.
 exit codes: 0 ok · 1 strict violation found · 2 usage/analysis error
   (traversal output: 64 usage error with empty stdout, or root-not-found)";
 
+/// 바이너리가 분석을 돌리는 스레드의 스택 크기다.
+///
+/// 파서와 수확 방문자는 구문 중첩만큼 재귀한다. 수확은 중첩이 상한(`source::syntax_depth`)을 넘는
+/// 파일을 파싱하지 않지만, 상한 안의 가장 깊은 파일(디버그 빌드에서 약 160 MiB로 어림)은 기본 메인
+/// 스택(8 MiB, Windows 1 MiB)을 넘는다 — 그 차이를 이 스택이 메운다. 예약일 뿐 쓰는 만큼만 실제
+/// 메모리가 된다.
+pub const ANALYSIS_STACK_BYTES: usize = 512 * 1024 * 1024;
+
+/// 프로세스의 표준 출력·오류로 [`run`]을 깊은 스택 스레드에서 돌리고 종료 코드를 돌려준다 — 바이너리
+/// 진입점이 쓴다.
+///
+/// 메인 스레드에서 바로 돌리면 깊게 중첩된 소스 하나가 스택 오버플로(SIGABRT, 종료 134)로 프로세스를
+/// 죽여 0/1/2 종료 코드 계약이 깨졌고, MCP 서버는 요청 하나에 통째로 내려갔다. 스레드를 만들지 못하면
+/// (메모리 제한이 걸린 환경) 오류를 적고 종료 2다 — 기본 스택에서 돌리면 구문 깊이 상한 안의 파일이
+/// 스택을 넘긴다(상한은 이 스택을 전제로 잡았다). 분석 스레드의 panic은 그대로 다시 던져 종료
+/// 코드(101)를 바꾸지 않는다.
+pub fn run_process(args: Vec<String>) -> i32 {
+    run_on_stack(args, ANALYSIS_STACK_BYTES, &mut std::io::stderr())
+}
+
+/// [`run_process`]의 몸통 — 스택 크기와 실패를 적을 곳을 받아 스레드 생성 실패를 테스트할 수 있게 한다.
+fn run_on_stack(args: Vec<String>, stack_bytes: usize, failure: &mut dyn Write) -> i32 {
+    let spawned = std::thread::Builder::new()
+        // panic 메시지의 스레드 이름을 메인 스레드에서 돌리던 때와 같게 둔다.
+        .name("main".to_string())
+        .stack_size(stack_bytes)
+        .spawn(move || run(&args, &mut std::io::stdout(), &mut std::io::stderr()));
+    match spawned {
+        Ok(handle) => match handle.join() {
+            Ok(code) => code,
+            Err(panic) => std::panic::resume_unwind(panic),
+        },
+        Err(e) => {
+            let _ = writeln!(
+                failure,
+                "error: cannot start the analysis thread with a {} MiB stack: {e}; raise the \
+                 memory limit (ulimit -v, container limit) and run again",
+                stack_bytes >> 20
+            );
+            2
+        }
+    }
+}
+
 /// 명령을 실행하고 종료 코드를 돌려준다.
 /// os::exit 대신 반환값을 쓰는 것은 종료 코드 계약을 테스트하기 위함이다.
 pub fn run(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
@@ -231,14 +275,22 @@ fn routes_client(a: &Args) -> Result<(String, Option<source::HarvestInputs>), St
     let wrappers = match a.get("wrappers") {
         None => Vec::new(),
         Some(p) => {
-            let text = std::fs::read_to_string(p)
-                .map_err(|e| format!("cannot read --wrappers {p}: {e}"))?;
+            // `--graph`처럼 정규 파일만 상한까지 읽는다 — FIFO는 쓰는 쪽을 영원히 기다리고 장치
+            // (`/dev/zero`)는 상한까지 읽힌 뒤에야 형식 오류가 된다.
+            let text = config::read_bounded_text(
+                Path::new(p),
+                config::MAX_FILE_BYTES,
+                config::FileKinds::RegularOnly,
+            )
+            .map_err(|e| format!("cannot read --wrappers {p}: {e}"))?;
             source::routes::wrappers::parse(&text).map_err(|e| format!("--wrappers {p}: {e}"))?
         }
     };
     let service = match a.get("service") {
-        Some(s) if s.is_empty() || s.chars().any(char::is_control) => {
-            return Err("--service must be a non-empty name without control characters".into())
+        // 공백뿐이거나 제어 문자·줄 구분자(U+2028·U+2029)가 든 이름은 isthmus가 문서째 거부한다 —
+        // 내기 전에 막는다.
+        Some(s) if !source::routes::validate::is_safe_non_empty(s) => {
+            return Err("--service must be a non-blank name without control characters".into())
         }
         other => other.map(str::to_string),
     };
@@ -486,12 +538,8 @@ fn cmd_dead(a: &Args, out: &mut dyn Write) -> Result<i32, String> {
                 .ok();
             }
             writeln!(out, "{} unreachable", report.findings.len()).ok();
-            // 보고서가 문서에서 옮겨 온 limitation(`--focus` 경계)은 한 번만 쓴다.
-            let document_only = doc
-                .limitations
-                .iter()
-                .filter(|l| !report.limitations.contains(l));
-            for l in report.limitations.iter().chain(document_only) {
+            // 문서 단위 limitation은 보고서가 이미 담고 있다 — JSON·MCP와 같은 집합이다.
+            for l in &report.limitations {
                 writeln!(out, "limitation: {l}").ok();
             }
             Some(())
@@ -840,6 +888,23 @@ mod tests {
         assert_eq!(code, 0);
         assert_eq!(flag_out, command_out);
         assert_eq!(flag_out, format!("rustograph {VERSION}\n"));
+    }
+
+    /// 분석 스레드를 만들지 못하면 기본 스택으로 물러나지 않는다 — 구문 깊이 상한은 깊은 스택을 전제로
+    /// 잡았으므로, 작은 스택에서 돌리면 상한 안의 파일이 스택을 넘겨 프로세스가 죽는다. 사유를 적고 2다.
+    /// 주소 공간보다 큰 스택은 어느 플랫폼에서도 예약되지 않는다.
+    #[test]
+    fn a_failed_analysis_thread_is_an_error_not_a_small_stack_run() {
+        let unreservable = (usize::MAX >> 1) & !((1 << 20) - 1);
+        let mut failure = Vec::new();
+        let code = run_on_stack(vec!["help".to_string()], unreservable, &mut failure);
+        let message = String::from_utf8(failure).expect("utf8");
+        assert_eq!(code, 2, "{message}");
+        assert!(
+            message.starts_with("error: cannot start the analysis thread with a "),
+            "{message}"
+        );
+        assert!(message.contains("raise the memory limit"), "{message}");
     }
 
     #[test]
