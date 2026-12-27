@@ -1,8 +1,7 @@
 # Migrating to rustograph 0.8
 
-These notes cover changes on `main` after the v0.7.0 release. They have not
-shipped in a release yet; confirm the matching tag and assets on GitHub
-Releases before relying on them. CLI flags and defaults, graph document v1 and
+These notes cover changes on `main` after the v0.7.0 release. Confirm the matching tag and assets on GitHub
+Releases. CLI flags and defaults, graph document v1 and
 language-traversal v1 stay compatible: no document field is renamed or
 removed. The graph built from the same source changes in four ways:
 
