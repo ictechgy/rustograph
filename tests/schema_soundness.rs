@@ -464,3 +464,152 @@ pub fn nested_item(shadow: fn(&str)) {
         ])
     );
 }
+
+/// `concat!`은 안쪽부터 한 리터럴로 접힌다. 안쪽 `concat!`을 따로 읽으면 `events_2026`이 `events`가
+/// 되고, `format!`의 형식 문자열로 쓰인 `concat!`을 조각마다 읽으면 보간 자리에 닿은 `logs_`가 완성된
+/// 이름이 된다. 접은 결과가 바깥 `+`와 맞닿으면 그 경계도 열려 있다.
+#[test]
+fn nested_templates_are_folded_before_reading() {
+    let lib = r#"
+pub fn nested() -> &'static str {
+    concat!(concat!("SELECT * FROM event", "s"), "_2026")
+}
+pub fn deeper() -> &'static str {
+    std::concat!("SELECT * FROM ", concat!("au", core::concat!("dit", "_")), "log")
+}
+pub fn template(t: &str) -> String {
+    format!(concat!("SELECT * FROM stable JOIN logs_", "{}"), t)
+}
+pub fn qualified_template(t: &str) -> String {
+    std::format!(std::concat!("SELECT * FROM stable_q JOIN logs_q_", "{}"), t)
+}
+pub fn later_argument(t: &str) -> String {
+    format!("{}{}", concat!("SELECT * FROM stable_arg JOIN whole", "_arg"), t)
+}
+pub fn template_then_suffix(t: &str) -> String {
+    format!(concat!("SELECT * FROM stable_s JOIN prefix", "_s_")) + t
+}
+pub fn hole() -> &'static str {
+    concat!("SELECT * FROM stable_h JOIN part_", env!("CARGO_PKG_NAME"), concat!("_x WHERE id IN (SELECT id FROM whole", "_h)"))
+}
+"#;
+    let doc = doc_of("nested-templates", lib);
+    assert_eq!(
+        statics(&doc),
+        set(&[
+            "events_2026",
+            "audit_log",
+            "stable",
+            "stable_q",
+            "stable_arg",
+            "whole_arg",
+            "stable_s",
+            "stable_h",
+            "whole_h",
+        ]),
+        "{doc:#}"
+    );
+    // logs_{} 둘, prefix_s_ + t, part_ + env!.
+    assert_eq!(dynamics(&doc), 4, "{doc:#}");
+}
+
+/// 맥락 없는 문자열의 암묵 별칭(`SELECT id userid FROM …`)은 `FROM` 뒤에 SQL 근거가 있으면 SQL이다 —
+/// 산문 필터가 함께 버려 테이블이 사라졌었다. 근거 없는 같은 모양의 산문은 여전히 SQL이 아니다.
+#[test]
+fn implicit_column_aliases_with_sql_evidence_are_sql() {
+    let lib = r#"
+pub const ACTIVE: &str = "SELECT id userid FROM active_users WHERE id IS NOT NULL";
+pub const ORDERED: &str = "select id userid from ordered_users order by id";
+pub const BOUND: &str = "SELECT id userid FROM bound_users WHERE id = $1";
+pub const HELP: &str = "Select an item from the list";
+pub const MENU: &str = "Select one item from menu";
+pub const WHERE_PROSE: &str = "Select a file from disk where it exists";
+pub const REMOVE: &str = "Delete file from disk";
+"#;
+    let doc = doc_of("implicit-alias", lib);
+    assert_eq!(
+        statics(&doc),
+        set(&["active_users", "ordered_users", "bound_users"]),
+        "{doc:#}"
+    );
+    assert_eq!(dynamics(&doc), 0, "{doc:#}");
+}
+
+/// let 체인의 패턴은 그 뒤 피연산자부터 보이고, 다른 경로에서 들여온 같은 이름은 바깥의 SQL 임포트를
+/// 가린다. 둘 다 놓치면 콜백·다른 함수에 넘긴 문자열이 테이블이 된다. 가려지기 전의 호출과 실제 SQL
+/// 임포트, 이 모듈의 이름을 다시 들인 `use self::query;`는 그대로 읽는다.
+#[test]
+fn let_chains_and_foreign_imports_shadow_sql_api_names() {
+    let lib = r#"
+use sqlx::query;
+
+mod other {
+    pub fn query(_: &str) {}
+    pub fn query_as(_: &str) {}
+}
+
+pub fn chain(handler: Option<fn(&str) -> bool>) {
+    if let Some(query) = handler && { query("from ghost_chain"); true } { query("from ghost_chain_body"); }
+}
+pub fn chain_scrutinee(handler: Option<fn(&str) -> bool>) {
+    if query("from real_scrutinee").is_ok() && let Some(query) = handler && query("from ghost_chain_tail") {}
+    query("from real_after_chain");
+}
+pub fn while_chain(mut handler: Option<fn(&str) -> bool>) {
+    while let Some(query) = handler.take() && query("from ghost_while") {}
+}
+pub fn block_import() {
+    use crate::other::query;
+    query("from ghost_import");
+}
+pub fn renamed_import() {
+    use crate::other::query_as as query;
+    query("from ghost_renamed");
+}
+pub fn grouped_import() {
+    use crate::other::{query, query_as};
+    query("from ghost_grouped");
+    query_as("from ghost_grouped_as");
+}
+pub fn inner_block_import() {
+    query("from real_before_block");
+    {
+        use crate::other::query;
+        query("from ghost_inner_import");
+    }
+    query("from real_after_block");
+}
+pub fn anonymous_import() {
+    use crate::other::query as _;
+    query("from real_anonymous");
+}
+pub fn self_import_is_the_module_binding() {
+    use self::query;
+    query("from real_self_import");
+}
+pub fn foreign_import_keeps_plain_sql() {
+    use crate::other::query;
+    query("SELECT * FROM real_statement");
+}
+mod over_glob {
+    use sqlx::*;
+    use crate::other::query;
+    pub fn f() { query("from ghost_over_glob"); query_as("from real_glob"); }
+}
+"#;
+    let doc = doc_of("chain-import-shadow", lib);
+    assert_eq!(
+        statics(&doc),
+        set(&[
+            "real_scrutinee",
+            "real_after_chain",
+            "real_before_block",
+            "real_after_block",
+            "real_anonymous",
+            "real_self_import",
+            "real_statement",
+            "real_glob",
+        ]),
+        "{doc:#}"
+    );
+}
