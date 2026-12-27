@@ -13,6 +13,11 @@ struct Workspace {
 
 impl Workspace {
     fn new(tag: &str, files: &[(&str, &str)]) -> Workspace {
+        Workspace::with_edition(tag, "2021", files)
+    }
+
+    /// [`Workspace::new`]와 같되 `app` 패키지의 Rust 판을 정한다.
+    fn with_edition(tag: &str, edition: &str, files: &[(&str, &str)]) -> Workspace {
         let dir =
             std::env::temp_dir().join(format!("rg-schema-sound-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -24,7 +29,7 @@ impl Workspace {
         .unwrap();
         std::fs::write(
             dir.join("app/Cargo.toml"),
-            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"{edition}\"\n"),
         )
         .unwrap();
         for (path, text) in files {
@@ -821,4 +826,114 @@ pub fn absolute_alias_names_a_crate() {
         ]),
         "{doc:#}"
     );
+}
+
+/// 2015 판에서 앞 `::`가 붙은 경로는 크레이트 루트부터 읽는다 — 루트가 `mod sqlx`를 정의했으면 `::sqlx::query(..)`는
+/// 그 지역 함수다. 판을 가리지 않고 외부 크레이트로 읽으면 평범한 함수에 넘긴 `from ghost_…`가 테이블이 됐다.
+/// 선언이 호출보다 뒤에 적혀도, 루트의 `use`·`extern crate .. as`가 묶은 이름이어도, 루트가 아닌 모듈 파일의
+/// 호출이어도 같다. 2015 판의 `use sqlx::..` 경로도 루트부터 읽으니 하위 모듈이 들인 이름 역시 그 지역 모듈의
+/// 것이다. 루트가 그 이름을 묶지 않았으면 2015 판에서도 외부 크레이트고, 2018 판 이후는 루트의 이름과 무관하게
+/// 외부 크레이트다.
+#[test]
+fn absolute_sql_crate_paths_start_at_the_crate_root_in_edition_2015() {
+    let local = "mod sqlx { pub fn query(_: &str) {} pub fn sql_query(_: &str) {} }\n";
+    let calls = r#"
+mod db;
+pub fn function() { ::sqlx::query("from root_function"); }
+pub fn macro_path() { ::sqlx::query!("from root_macro"); }
+pub fn nested() { { let _ = || ::sqlx::query("from root_nested"); } }
+pub mod imported {
+    use sqlx::query;
+    pub fn function() { query("from use_function"); }
+    pub fn block() { use sqlx::query as q; q("from use_block"); }
+    pub fn alias() { use sqlx as db; db::query("from use_alias"); }
+    pub fn glob() { use sqlx::*; query_as("from use_glob"); }
+}
+"#;
+    let db = "use sqlx::query_scalar;\n\
+              pub fn in_module() { ::sqlx::query(\"from module_function\"); query_scalar(\"from module_use\"); }\n";
+    let all = [
+        "root_function",
+        "root_macro",
+        "root_nested",
+        "module_function",
+        "module_use",
+        "use_function",
+        "use_block",
+        "use_alias",
+        "use_glob",
+    ];
+    // 선언이 앞이든 뒤든 루트의 `mod sqlx`가 그 이름이다.
+    for (tag, lib) in [
+        ("edition-first", format!("{local}{calls}")),
+        ("edition-last", format!("{calls}{local}")),
+    ] {
+        let doc = Workspace::with_edition(tag, "2015", &[("lib.rs", &lib), ("db.rs", db)]).doc();
+        assert_eq!(statics(&doc), set(&[]), "{tag}: {doc:#}");
+        // 2018 판 이후 같은 소스의 `::sqlx`는 외부 크레이트다.
+        for edition in ["2018", "2021"] {
+            let doc = Workspace::with_edition(
+                &format!("{tag}-{edition}"),
+                edition,
+                &[("lib.rs", &lib), ("db.rs", db)],
+            )
+            .doc();
+            assert_eq!(statics(&doc), set(&all), "{tag} {edition}: {doc:#}");
+        }
+    }
+
+    // 루트의 `use`와 `extern crate .. as`가 묶은 이름.
+    let lib = r#"
+extern crate other_dep as diesel;
+extern crate sqlx as db;
+mod other { pub fn query(_: &str) {} }
+use other as sqlx;
+use sqlx::query;
+pub fn imported() { ::sqlx::query("from ghost_root_use"); query("from ghost_root_import"); }
+pub fn renamed_away() { ::diesel::sql_query("from ghost_extern_rename"); }
+pub fn renamed_to() { ::db::query("from real_extern_rename"); }
+"#;
+    let doc = Workspace::with_edition("edition-bound", "2015", &[("lib.rs", lib)]).doc();
+    assert_eq!(statics(&doc), set(&["real_extern_rename"]), "{doc:#}");
+
+    // 루트가 그 이름을 묶지 않았으면 2015 판에서도 외부 크레이트다 — 블록의 같은 이름은 `::` 경로를 가리지 않는다.
+    let lib = r#"
+extern crate sqlx;
+extern crate diesel;
+mod other { pub fn query(_: &str) {} }
+mod db;
+pub fn plain() { ::sqlx::query("from real_root"); }
+pub fn shadowed_in_block() {
+    use other as sqlx;
+    ::sqlx::query("from real_block");
+    sqlx::query("from ghost_block");
+}
+pub fn orm() { ::diesel::sql_query("from real_orm"); }
+pub mod imported { use sqlx::query; pub fn function() { query("from real_use"); } }
+"#;
+    let doc =
+        Workspace::with_edition("edition-free", "2015", &[("lib.rs", lib), ("db.rs", db)]).doc();
+    assert_eq!(
+        statics(&doc),
+        set(&[
+            "real_root",
+            "real_block",
+            "real_orm",
+            "real_use",
+            "module_function",
+            "module_use",
+        ]),
+        "{doc:#}"
+    );
+
+    // 한 파일을 두 루트가 실을 수 있고 답이 갈리면 어느 크레이트인지 모른다 — 루트 자신의 호출은 제 루트를 따른다.
+    let lib = format!("{local}mod db;\npub fn in_lib() {{ ::sqlx::query(\"from ghost_lib\"); }}\n");
+    let main = "mod db;\nfn main() { ::sqlx::query(\"from real_main\"); }\n";
+    let doc = Workspace::with_edition(
+        "edition-split",
+        "2015",
+        &[("lib.rs", &lib), ("main.rs", main), ("db.rs", db)],
+    )
+    .doc();
+    assert_eq!(statics(&doc), set(&["real_main"]), "{doc:#}");
 }

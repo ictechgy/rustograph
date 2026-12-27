@@ -171,8 +171,9 @@ pub(crate) fn facts_with_inputs(
     for (_, _, ast) in &files {
         collect_diesel_names(ast, &mut scan.diesel_tables, &mut scan.diesel_decls);
     }
+    let roots = CrateRoots::of(&meta, &files);
     for (file, src, ast) in &files {
-        scan_file(&mut scan, file, src, ast);
+        scan_file(&mut scan, file, src, ast, roots.names(file));
     }
     // 스캔한 원문·AST는 여기서 끝이다. 아래 정점 귀속 수확이 같은 파일을 다시 읽어
     // 파싱하므로, 쥔 채로 부르면 두 집합이 함께 살아 최대 메모리가 둘의 합이 된다.
@@ -668,17 +669,54 @@ struct UseBindings {
     other_imports: BTreeSet<String>,
 }
 
+impl UseBindings {
+    /// 크레이트 `krate`에서 들였다고 적은 이름을 SQL API가 아닌 이름으로 돌린다 — 그 `use` 경로의 첫 이름이
+    /// 외부 크레이트가 아닐 때다([`RootNames::shadowed`]).
+    fn demote(&mut self, krate: &str) {
+        let imported: Vec<String> = self
+            .db_imports
+            .iter()
+            .filter(|(_, (from, _))| *from == krate)
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in imported {
+            self.db_imports.remove(&name);
+            self.other_imports.insert(name);
+        }
+        let aliases: Vec<String> = self
+            .crate_aliases
+            .iter()
+            .filter(|(_, from)| **from == krate)
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in aliases {
+            self.crate_aliases.remove(&name);
+            self.other_imports.insert(name);
+        }
+        match krate {
+            "sqlx" => self.sqlx_glob = false,
+            "diesel" => self.diesel_glob = false,
+            _ => {}
+        }
+    }
+}
+
 /// 한 파일의 사실을 모은다. 모듈·블록에 들어설 때마다 그 스코프의 `use`와 지역
 /// 정의를 먼저 모아(뒤에 적힌 `use`도 앞의 사용처에 보인다) 이름을 그 스코프에서 푼다.
-fn scan_file(scan: &mut SchemaScan, file: &Path, src: &str, ast: &syn::File) {
+fn scan_file(scan: &mut SchemaScan, file: &Path, src: &str, ast: &syn::File, roots: RootNames<'_>) {
+    let shadowed = roots.shadowed();
     let mut ctx = FileCtx {
         scan,
         lines: LineIndex::new(src),
         file,
-        scopes: vec![Scope::of_items(&ast.items)],
+        roots,
+        shadowed,
+        scopes: Vec::new(),
         open: BTreeMap::new(),
         open_macros: BTreeMap::new(),
     };
+    let root = ctx.scope(Scope::of_items(&ast.items));
+    ctx.scopes.push(root);
     ctx.visit_file(ast);
 }
 
@@ -735,6 +773,10 @@ struct FileCtx<'a> {
     scan: &'a mut SchemaScan,
     lines: LineIndex<'a>,
     file: &'a Path,
+    /// 이 파일을 실을 수 있는 크레이트 루트들 — 앞 `::`가 붙은 경로의 첫 이름을 읽는 데 쓴다.
+    roots: RootNames<'a>,
+    /// 이 파일의 `use`가 SQL 크레이트로 읽으면 안 되는 크레이트 이름들([`RootNames::shadowed`]).
+    shadowed: Vec<&'static str>,
     /// 안쪽이 뒤인 스코프 스택 — 맨 앞은 파일의 루트 모듈이다.
     scopes: Vec<Scope>,
     /// `+`로 이어 붙는 문자열 리터럴(시작 바이트) → 열린 경계.
@@ -757,7 +799,8 @@ impl<'ast> Visit<'ast> for FileCtx<'ast> {
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
         match &node.content {
             Some((_, items)) => {
-                self.scopes.push(Scope::of_items(items));
+                let scope = self.scope(Scope::of_items(items));
+                self.scopes.push(scope);
                 syn::visit::visit_item_mod(self, node);
                 self.scopes.pop();
             }
@@ -766,7 +809,8 @@ impl<'ast> Visit<'ast> for FileCtx<'ast> {
     }
 
     fn visit_block(&mut self, node: &'ast syn::Block) {
-        self.scopes.push(Scope::of_block(node));
+        let scope = self.scope(Scope::of_block(node));
+        self.scopes.push(scope);
         syn::visit::visit_block(self, node);
         self.scopes.pop();
     }
@@ -1122,14 +1166,8 @@ fn crate_name<'a>(seg: &'a str, binds: &UseBindings) -> &'a str {
 /// 안쪽 임포트를 지나쳐 바깥 별칭으로 풀려, 평범한 함수에 넘긴 문자열이 확인된 SQL 인자로 읽혔다. 비한정 이름의
 /// [`resolve_scoped`]와 같은 규칙이다 — 같은 스코프에서는 크레이트 별칭이 먼저다.
 ///
-/// 앞 `::`가 붙은 경로(`absolute`)의 첫 이름은 스코프의 이름이 아니라 외부 크레이트다 — `use crate::other as
-/// sqlx;` 아래의 `::sqlx::query("from real")`은 진짜 sqlx를 부른다. 앞 `::`를 버리고 스코프의 `sqlx`로 읽으면
-/// 그 호출의 SQL이 평범한 함수의 인자로 남아 테이블이 빠졌다. 별칭도 풀지 않는다(`use sqlx as db;` 아래의
-/// `::db`는 크레이트 `db`다).
-fn crate_name_scoped<'a>(seg: &'a str, scopes: &[Scope], absolute: bool) -> Option<&'a str> {
-    if absolute {
-        return Some(seg);
-    }
+/// 앞 `::`가 붙은 경로는 이 스코프들에서 읽지 않는다([`FileCtx::crate_of`]).
+fn crate_name_scoped<'a>(seg: &'a str, scopes: &[Scope]) -> Option<&'a str> {
     for scope in scopes.iter().rev() {
         if let Some(k) = scope.binds.crate_aliases.get(seg) {
             return Some(k);
@@ -1144,7 +1182,196 @@ fn crate_name_scoped<'a>(seg: &'a str, scopes: &[Scope], absolute: bool) -> Opti
     Some(seg)
 }
 
+/// 2015 판 크레이트 루트 하나가 묶은 이름 — 그 판에서 앞 `::`가 붙은 경로의 첫 이름은 여기서 찾는다.
+struct LegacyRoot {
+    /// 루트 모듈의 `use`와 지역 정의.
+    scope: Scope,
+    /// `extern crate real as name;`이 묶은 이름 → 그 크레이트가 SQL 크레이트면 그 이름이다(아니면 None).
+    renamed: BTreeMap<String, Option<&'static str>>,
+}
+
+impl LegacyRoot {
+    fn of(ast: &syn::File) -> LegacyRoot {
+        let mut renamed = BTreeMap::new();
+        for item in &ast.items {
+            if let syn::Item::ExternCrate(x) = item {
+                if let Some((_, name)) = &x.rename {
+                    let real = match x.ident.to_string().as_str() {
+                        "sqlx" => Some("sqlx"),
+                        "diesel" => Some("diesel"),
+                        _ => None,
+                    };
+                    renamed.insert(name.to_string(), real);
+                }
+            }
+        }
+        let mut root = LegacyRoot {
+            scope: Scope::of_items(&ast.items),
+            renamed,
+        };
+        // 루트 자신의 `use sqlx::..`·`use sqlx as db;`도 루트의 이름을 따른다 — 루트가 `sqlx`를 다른 것으로
+        // 묶었으면 그 `use`는 SQL 크레이트의 것이 아니다.
+        for krate in SQL_CRATES {
+            if root.crate_of(krate) != Some(krate) {
+                root.scope.binds.demote(krate);
+            }
+        }
+        root
+    }
+
+    /// 루트에서 읽은 이름 `seg`의 크레이트 — 루트가 그 이름으로 다른 것을 묶었으면 None이다.
+    fn crate_of<'s>(&self, seg: &'s str) -> Option<&'s str> {
+        match self.renamed.get(seg) {
+            Some(real) => *real,
+            None => crate_name_scoped(seg, std::slice::from_ref(&self.scope)),
+        }
+    }
+}
+
+/// 파일 하나를 실을 수 있는 크레이트 루트들 — 앞 `::`가 붙은 경로(`::sqlx::query`)를 읽는 데 쓴다.
+///
+/// 2018 판 이후 그 경로의 첫 이름은 스코프의 이름이 아니라 외부 크레이트다 — `use crate::other as sqlx;` 아래의
+/// `::sqlx::query("from real")`은 진짜 sqlx를 부른다. 2015 판에서는 크레이트 루트의 이름이다: 루트가 `mod sqlx`를
+/// 정의했으면 `::sqlx::query("from ghost")`는 그 지역 함수를 부른다. 판을 가리지 않고 외부 크레이트로 읽으면 2015
+/// 판 크레이트의 평범한 함수에 넘긴 문자열이 테이블이 된다.
+#[derive(Default)]
+struct RootNames<'a> {
+    /// 2015 판 타깃의 루트들 — 루트 파일을 읽지 못했으면 None이다.
+    legacy: Vec<Option<&'a LegacyRoot>>,
+    /// 2018 판 이후의 타깃도 이 파일을 실을 수 있다.
+    modern: bool,
+}
+
+/// 이름으로 아는 SQL 크레이트.
+const SQL_CRATES: [&str; 2] = ["sqlx", "diesel"];
+
+impl RootNames<'_> {
+    /// 이 파일의 `use sqlx::..`·`use diesel::..`가 SQL 크레이트의 것이 아닌 크레이트 이름들. 2015 판의 `use`
+    /// 경로는 크레이트 루트부터 읽는다 — 루트가 `mod sqlx`를 정의한 크레이트에서는 하위 모듈의 `use
+    /// sqlx::query;`도 그 지역 함수를 들인다. 2018 판 이후의 타깃뿐이면 비어 있다.
+    fn shadowed(&self) -> Vec<&'static str> {
+        SQL_CRATES
+            .into_iter()
+            .filter(|krate| self.absolute(krate) != Some(*krate))
+            .collect()
+    }
+
+    /// 앞 `::`가 붙은 경로의 첫 이름 `seg`의 크레이트. 이 파일을 실을 수 있는 루트들의 답이 갈리거나 2015 판
+    /// 루트를 읽지 못했으면 어느 크레이트인지 모른다(None) — 가려진 이름처럼 SQL API로 보지 않는다.
+    fn absolute<'s>(&self, seg: &'s str) -> Option<&'s str> {
+        let mut answers: BTreeSet<Option<&'s str>> = BTreeSet::new();
+        if self.modern || self.legacy.is_empty() {
+            answers.insert(Some(seg));
+        }
+        for root in &self.legacy {
+            answers.insert(root.and_then(|r| r.crate_of(seg)));
+        }
+        match answers.len() {
+            1 => answers.into_iter().next().flatten(),
+            _ => None,
+        }
+    }
+}
+
+/// 타깃 하나의 루트.
+struct TargetRoot {
+    /// 엔트리 소스 파일(정규 경로).
+    src: PathBuf,
+    /// 2015 판 타깃인가.
+    legacy: bool,
+    /// 2015 판 타깃의 루트가 묶은 이름 — 루트 파일을 읽지 못했으면 None이다.
+    root: Option<LegacyRoot>,
+}
+
+/// 워크스페이스 멤버 패키지(루트 디렉터리)마다의 타깃 루트 — 파일이 어느 판의 어느 루트 아래인지 찾는 색인이다.
+struct CrateRoots {
+    packages: Vec<(PathBuf, Vec<TargetRoot>)>,
+}
+
+impl CrateRoots {
+    fn of(meta: &cargo_meta::Metadata, files: &[(PathBuf, String, syn::File)]) -> CrateRoots {
+        let mut packages: BTreeMap<PathBuf, Vec<TargetRoot>> = BTreeMap::new();
+        for package in meta.packages.iter().filter(|p| p.workspace_member) {
+            for target in &package.targets {
+                let src = target
+                    .src
+                    .canonicalize()
+                    .unwrap_or_else(|_| target.src.clone());
+                let Some(dir) = package_root(&src) else {
+                    continue;
+                };
+                let legacy = target.edition == "2015";
+                let root = files
+                    .iter()
+                    .find(|(file, _, _)| legacy && *file == src)
+                    .map(|(_, _, ast)| LegacyRoot::of(ast));
+                packages
+                    .entry(dir)
+                    .or_default()
+                    .push(TargetRoot { src, legacy, root });
+            }
+        }
+        CrateRoots {
+            packages: packages.into_iter().collect(),
+        }
+    }
+
+    /// 파일 `file`을 실을 수 있는 루트들. 스키마 스캔은 모듈 트리 없이 파일을 훑으니 어느 타깃의 모듈인지는
+    /// 자리로 가늠한다 — 타깃의 엔트리 파일이면 그 타깃이고, 아니면 엔트리가 놓인 디렉터리 아래에 있는 타깃들
+    /// (`src/db.rs`는 `src/lib.rs`·`src/main.rs`의 것이지 `tests/it.rs`의 것이 아니다), 그런 타깃이 없으면 가장
+    /// 가까운 패키지의 타깃 전부다.
+    fn names(&self, file: &Path) -> RootNames<'_> {
+        let package = self
+            .packages
+            .iter()
+            .filter(|(dir, _)| file.starts_with(dir))
+            .max_by_key(|(dir, _)| dir.components().count());
+        let Some((_, targets)) = package else {
+            return RootNames::default();
+        };
+        let own: Vec<&TargetRoot> = targets.iter().filter(|t| t.src == file).collect();
+        let near: Vec<&TargetRoot> = targets
+            .iter()
+            .filter(|t| t.src.parent().is_some_and(|dir| file.starts_with(dir)))
+            .collect();
+        let chosen = if !own.is_empty() {
+            own
+        } else if !near.is_empty() {
+            near
+        } else {
+            targets.iter().collect()
+        };
+        RootNames {
+            legacy: chosen
+                .iter()
+                .filter(|t| t.legacy)
+                .map(|t| t.root.as_ref())
+                .collect(),
+            modern: chosen.iter().any(|t| !t.legacy),
+        }
+    }
+}
+
 impl<'ast> FileCtx<'ast> {
+    /// 새 스코프의 `use`에서 SQL 크레이트의 것이 아닌 바인딩을 거둔다([`RootNames::shadowed`]).
+    fn scope(&self, mut scope: Scope) -> Scope {
+        for krate in &self.shadowed {
+            scope.binds.demote(krate);
+        }
+        scope
+    }
+
+    /// 한정 경로의 첫 세그먼트 `seg`의 크레이트 — 앞 `::`가 붙었으면(`absolute`) 크레이트 루트들에서
+    /// ([`RootNames::absolute`]), 아니면 지금 스코프에서 읽는다([`crate_name_scoped`]). 앞 `::`가 붙은 이름은
+    /// 스코프의 별칭도 풀지 않는다(2018 판 이후 `use sqlx as db;` 아래의 `::db`는 크레이트 `db`다).
+    fn crate_of<'s>(&self, seg: &'s str, absolute: bool) -> Option<&'s str> {
+        if absolute {
+            self.roots.absolute(seg)
+        } else {
+            crate_name_scoped(seg, &self.scopes)
+        }
+    }
+
     /// `if`·`while`의 조건을 읽고, 조건이 묶은 이름의 스코프를 **쌓아 둔 채** 돌아온다 — 호출자가
     /// 본문을 읽은 뒤 내린다.
     ///
@@ -1200,8 +1427,7 @@ impl<'ast> FileCtx<'ast> {
                 matches!(self.resolve_macro(name), Some(("diesel", orig)) if orig == "table")
             }
             [krate, name] => {
-                let absolute = m.path.leading_colon.is_some();
-                crate_name_scoped(krate, &self.scopes, absolute) == Some("diesel")
+                self.crate_of(krate, m.path.leading_colon.is_some()) == Some("diesel")
                     && name == "table"
             }
             _ => false,
@@ -1578,8 +1804,7 @@ impl<'ast> FileCtx<'ast> {
                 _ => return false,
             },
             [krate, leaf]
-                if crate_name_scoped(krate, &self.scopes, m.path.leading_colon.is_some())
-                    == Some("sqlx") =>
+                if self.crate_of(krate, m.path.leading_colon.is_some()) == Some("sqlx") =>
             {
                 leaf.clone()
             }
@@ -1655,8 +1880,7 @@ impl<'ast> FileCtx<'ast> {
                 _ => false,
             },
             [krate, name] => {
-                let absolute = fp.path.leading_colon.is_some();
-                let krate = crate_name_scoped(krate, &self.scopes, absolute);
+                let krate = self.crate_of(krate, fp.path.leading_colon.is_some());
                 (krate == Some("sqlx") && SQLX_SQL_FNS.contains(&name.as_str()))
                     || (krate == Some("diesel") && DIESEL_SQL_FNS.contains(&name.as_str()))
             }
@@ -4436,7 +4660,7 @@ mod tests {
             root,
             ..Default::default()
         };
-        scan_file(&mut scan, &file, src, &ast);
+        scan_file(&mut scan, &file, src, &ast, RootNames::default());
         scan
     }
 
