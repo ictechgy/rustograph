@@ -72,6 +72,8 @@ pub(super) fn extract(ctx: &Ctx, krate: &str, out: &mut Output) {
         regions: Vec::new(),
         next_region: 0,
         join: None,
+        reads: Vec::new(),
+        arm_reads: Vec::new(),
     };
     for site in fns.values().flatten() {
         let regs = ev.macro_regs(site);
@@ -180,6 +182,21 @@ pub(super) fn extract(ctx: &Ctx, krate: &str, out: &mut Output) {
     }
     emit.finish_bases();
 }
+
+/// 수신자 App을 값으로 받아 돌려주는 빌더 메서드(actix-web `App`의 `self` 메서드) — 이 메서드의 수신자 이름은
+/// 옮겨 간 이름이다([`Flow::consumes`]).
+const APP_BUILDERS: &[&str] = &[
+    "app_data",
+    "configure",
+    "data",
+    "data_factory",
+    "default_service",
+    "external_resource",
+    "route",
+    "service",
+    "wrap",
+    "wrap_fn",
+];
 
 /// `NormalizePath` 모드(normalize.rs:44-50, 174-228).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -308,6 +325,9 @@ struct Acc {
     /// 가지마다 다른 App을 합친 누적기면 든 등록의 ID(`Rc` 주소) — 같은 등록을 두 번 싣지 않는 색인이다.
     /// 합친 누적기에만 있고, 그 뒤의 등록은 [`Acc::push`]가 함께 올린다.
     ids: Option<HashSet<*const Svc>>,
+    /// 합친 누적기면 여기로 이어진 누적기들(그것들로 이어진 것까지) — 어느 가지의 값이 이 누적기면 그 가지에서
+    /// 이 App들은 이리로 흘러온 것이다([`Eval::used_apart`]).
+    absorbed: BTreeSet<usize>,
 }
 
 impl Acc {
@@ -406,6 +426,11 @@ struct Eval<'a> {
     next_region: u32,
     /// 지금 이름마다 합치는 합류점 — 스코프 합류 밖(식의 값을 합칠 때)에서는 None이다.
     join: Option<Join>,
+    /// 이름으로 읽힌 App의 누적기를 읽힌 순서대로 적은 기록 — 가지가 남긴 구간([`Flow::mark`])으로 그 가지가
+    /// 어느 App을 썼는지 본다.
+    reads: Vec<usize>,
+    /// 지금 합치는 가지마다 그 가지가 이름으로 읽은 누적기([`Flow::arms`]) — 합치는 중이 아니면 비어 있다.
+    arm_reads: Vec<BTreeSet<usize>>,
 }
 
 /// 스코프 합류점 하나의 App 손잡이 상태.
@@ -419,6 +444,8 @@ struct Join {
     consumed: Vec<usize>,
     /// 어느 이름의 합친 결과가 된 누적기 — 따로 내지 않는다고 표시하면 그 이름의 등록이 사라진다.
     results: BTreeSet<usize>,
+    /// 합친 결과로 이어지지 않는 가지가 제 App으로 쓴 후보([`Eval::used_apart`]) — 따로 낸다.
+    apart: BTreeSet<usize>,
 }
 
 impl Flow for Eval<'_> {
@@ -439,6 +466,9 @@ impl Flow for Eval<'_> {
                 let value = self.scopes.value(&name).cloned();
                 // 이름으로 읽히는 App은 살아 있다 — 다른 가지나 빠져나간 가지가 소비했더라도 이 경로에서는 아니다.
                 self.revive(value.as_ref());
+                if let Some(Val::App(k)) = &value {
+                    self.reads.push(*k);
+                }
                 value
             }
             syn::Expr::Call(c) => self.eval_call(c),
@@ -473,11 +503,28 @@ impl Flow for Eval<'_> {
     /// App은 `Copy`가 아니다 — `let mut b = a;` 뒤로 그 App을 든 이름은 `b`뿐이다. `a`를 그대로 두면 `b`의
     /// 갈린 대입이 그 누적기를 소비한 뒤에도 다음 합류점이 `a`가 여전히 그것을 든다고 보고 되살려, 감싼
     /// 미들웨어도 뒤의 등록도 없는 App이 서버 하나로 더 나왔다. 가지의 값으로 옮긴 이름(`let mut b = if y { a }
-    /// else { App::new() };`)도 같다. `ServiceConfig`는 `&mut`로 넘기니 그대로 둔다.
+    /// else { App::new() };`)도 같다. 한 가지에서만 옮긴 이름(`if x { b = App::new(); } else { b = a; }`)도 그
+    /// 뒤로는 옮겨 간 이름이다([`Slot::Moved`]) — 값을 모르는 이름으로만 두면 합류점이 다른 가지의 값으로
+    /// 되살린다. `ServiceConfig`는 `&mut`로 넘기니 그대로 둔다.
     fn moved(&mut self, name: &str) {
         if matches!(self.scopes.value(name), Some(Val::App(_))) {
-            self.scopes.assign(name, Slot::Opaque);
+            self.scopes.assign(name, Slot::Moved);
         }
+    }
+
+    fn consumes(&self, method: &str) -> bool {
+        APP_BUILDERS.contains(&method)
+    }
+
+    fn mark(&mut self) -> usize {
+        self.reads.len()
+    }
+
+    fn arms(&mut self, spans: &[(usize, usize)]) {
+        self.arm_reads = spans
+            .iter()
+            .map(|&(start, end)| self.reads[start..end].iter().copied().collect())
+            .collect();
     }
 
     fn join_end(&mut self) {
@@ -485,7 +532,7 @@ impl Flow for Eval<'_> {
             return;
         };
         for k in join.consumed {
-            if !join.results.contains(&k) {
+            if !join.results.contains(&k) && !join.apart.contains(&k) {
                 self.accs[k].superseded = true;
             }
         }
@@ -506,7 +553,7 @@ impl Flow for Eval<'_> {
                 self.revive(Some(handle));
                 return Some(handle.clone());
             }
-            return self.merge_apps(&present, at);
+            return self.merge_apps(&present, branches, at);
         }
         let first = *present.first()?;
         if present.len() == branches.len() && present.iter().all(|v| v.same(first)) {
@@ -715,7 +762,10 @@ impl<'a> Eval<'a> {
     /// 후보로 삼아 둘 다 "따로 내지 않는다"가 되고 등록이 모두 사라진다 — 그때와 식의 값을 합칠 때는 새
     /// 누적기를 만든다. 후보를 따로 내지 않는다는 표시(`superseded`)는 합류점의 모든 이름을 합친 뒤에 하고,
     /// 결과로 고른 누적기의 표시는 거둔다.
-    fn merge_apps(&mut self, present: &[&Val], at: Span) -> Option<Val> {
+    ///
+    /// `branches`는 가지마다의 값이다(`present`는 그중 값이 있는 것) — 합친 결과로 이어지지 않는 가지가 제
+    /// App으로 쓴 후보는 따로 내지 않는다고 표시하지 않는다([`Self::used_apart`]).
+    fn merge_apps(&mut self, present: &[&Val], branches: &[Option<&Val>], at: Span) -> Option<Val> {
         let mut candidates: Vec<usize> = Vec::new();
         let mut listed = BTreeSet::new();
         for value in present {
@@ -744,11 +794,20 @@ impl<'a> Eval<'a> {
         let merged = reused.unwrap_or_else(|| self.new_acc(Some(at)));
         let mut normalize = reused.map(|k| self.accs[k].normalize);
         for &k in candidates.iter().filter(|&&k| k != merged) {
-            // 후보는 합친 App으로 이어진다 — 따로 내면 같은 등록이 두 App의 것이 된다.
+            // 후보는 합친 App으로 이어진다 — 따로 내면 같은 등록이 두 App의 것이 된다. 다른 가지가 제 App으로 쓴
+            // 후보만 따로 남는다.
+            let apart = self.used_apart(k, branches);
             match &mut self.join {
+                Some(join) if apart => {
+                    join.apart.insert(k);
+                }
                 Some(join) => join.consumed.push(k),
+                None if apart => {}
                 None => self.accs[k].superseded = true,
             }
+            let mut sources = self.accs[k].absorbed.clone();
+            sources.insert(k);
+            self.accs[merged].absorbed.extend(sources);
             // 후보의 목록은 잠깐 꺼냈다가 돌려놓는다 — 복사하지 않고 두 누적기를 함께 본다.
             let services = std::mem::take(&mut self.accs[k].services);
             let defaults = std::mem::take(&mut self.accs[k].defaults);
@@ -781,6 +840,23 @@ impl<'a> Eval<'a> {
             what: "a conditional or repeated registration".to_string(),
         })]);
         Some(Val::App(merged))
+    }
+
+    /// 합치는 가지 가운데 누적기 `k`를 이름으로 읽고도 그 가지의 값이 `k`에서 이어진 것이 아닌 가지가 있는가 —
+    /// 그 가지에서 `k`는 합친 결과와 다른 제 App이다.
+    ///
+    /// `let a = App::new()…; if x { b = App::new(); HttpServer::new(move || a); } else { b = a; }`의 `a`는 `x`인
+    /// 경로에서 제 서버로 쓰이고 아닌 경로에서만 `b`로 이어진다 — 합친 `b`로 이어졌다고 `a`의 App을 내지 않으면
+    /// 실제로 서빙되는 App 하나가 사라진다. 어느 가지도 읽지 않은 후보(`if x { b = App::new(); } else { b = a; }`)는
+    /// 합친 결과로만 이어지니 따로 내지 않는다 — 따로 내면 같은 등록이 서버 둘의 것이 된다. 가지의 값이 `k`를
+    /// 이미 합친 누적기여도 그 가지에서 `k`는 그리로 이어진 것이다([`Acc::absorbed`]).
+    fn used_apart(&self, k: usize, branches: &[Option<&Val>]) -> bool {
+        self.arm_reads.len() == branches.len()
+            && branches.iter().zip(&self.arm_reads).any(|(value, reads)| {
+                let flows = matches!(value, Some(Val::App(v))
+                    if *v == k || self.accs[*v].absorbed.contains(&k));
+                reads.contains(&k) && !flows
+            })
     }
 
     /// 합친 App으로 이어졌다는 표시를 거둔다 — 표시는 "이 누적기를 가리키는 이름이 더 없다"는 뜻인데, 가지마다
@@ -1092,11 +1168,15 @@ impl<'a> Eval<'a> {
         let args: Vec<&syn::Expr> = m.args.iter().collect();
         match flow::eval(self, &m.receiver) {
             Some(recv) => {
-                // App의 메서드는 `self`를 받는다 — `let mut b = a.wrap(..);` 뒤로 `a`는 옮겨 간 이름이다.
-                if let Some(source) = flow::whole_name(&m.receiver) {
-                    self.moved(&source);
+                // App의 빌더 메서드는 `self`를 받는다 — `let mut b = a.wrap(..);` 뒤로 `a`는 옮겨 간 이름이다.
+                // 빌려 보기만 하는 메서드(`a.type_id()`)까지 옮겼다고 보면 뒤의 `a.route(..)`가 사라진다.
+                let method = m.method.to_string();
+                if self.consumes(&method) {
+                    if let Some(source) = flow::whole_name(&m.receiver) {
+                        self.moved(&source);
+                    }
                 }
-                Some(self.apply(recv, &m.method.to_string(), &args, m.span()))
+                Some(self.apply(recv, &method, &args, m.span()))
             }
             None => {
                 let values = self.arg_values(args);

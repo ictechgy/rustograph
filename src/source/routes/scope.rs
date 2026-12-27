@@ -19,6 +19,9 @@ pub(super) enum Slot<V> {
     Alias(Vec<String>),
     /// 이름은 가려졌지만 값은 모른다(매개변수·클로저 인자·지역 fn·가변 지역 등).
     Opaque,
+    /// 값을 다른 이름으로 옮겨 보낸 이름 — 다시 묶거나 대입하기 전에는 쓸 수 없다. 값을 모르는 이름과 달리
+    /// 갈라진 경로 하나만 옮겼어도 합친 뒤에 옮겨 간 이름이다([`Scopes::merged`]).
+    Moved,
 }
 
 /// 블록 하나의 이름들.
@@ -254,6 +257,10 @@ impl<V: Clone> Scopes<V> {
     /// `self`는 갈라지기 전, `states`는 각 경로가 끝난 뒤의 스코프다(프레임 깊이가 같다).
     /// 갈라지기 전이나 어느 경로에서든 추적 값이었던 이름마다 `merge`를 부른다 —
     /// 돌려준 값이 합친 값이고, None이면 값을 모르는 지역이 된다.
+    ///
+    /// 어느 경로든 값을 옮겨 보낸 이름([`Slot::Moved`])은 합친 뒤에도 옮겨 간 이름이다 — 컴파일러는 옮겨 갔을 수
+    /// 있는 값의 사용을 막으니 그 이름으로 추적 값이 다시 읽힐 일이 없다. 다른 경로의 값으로 합치면
+    /// (`if x { b = App::new(); } else { b = a; }` 뒤의 `a`) 더는 쓸 수 없는 이름이 그 값을 계속 붙든다.
     pub fn merged(
         &self,
         states: &[Scopes<V>],
@@ -269,6 +276,16 @@ impl<V: Clone> Scopes<V> {
             }
             let names: Vec<String> = names.into_iter().cloned().collect();
             for name in names {
+                let moved = states.iter().any(|s| {
+                    matches!(
+                        s.frames.get(depth).and_then(|f| f.vars.get(&name)),
+                        Some(Slot::Moved)
+                    )
+                });
+                if moved {
+                    frame.vars.insert(name, Slot::Moved);
+                    continue;
+                }
                 let pre = match frame.vars.get(&name) {
                     Some(Slot::Val(v)) => Some(v.clone()),
                     _ => None,

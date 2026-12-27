@@ -123,7 +123,11 @@ dispatch 하나만 선언한다). 둘 다 없으면 사실 0건과 `route-covera
   다른 가지가 그대로 들고 있다가 뒤에서 다시 쓰면 따로 남는 App이다(`if z { a = a.route(..); } else { a = if y { a }
   else { App::new() }; }` 뒤의 등록). 다른 이름으로 옮긴 App(`let mut b = a;`, `b = a;`, `let mut b = a.route(..);`,
   가지의 값으로 옮긴 `let mut b = if y { a } else { App::new() };`)은 옛 이름이 더는 들고 있지 않다 — 옮긴 뒤 갈린
-  App을 옛 이름의 것으로 되살리지 않는다. 함수 인자로 넘긴 App은 그 함수가 더 등록할 수 있어 `route-coverage:`로
+  App을 옛 이름의 것으로 되살리지 않는다. 한 가지에서만 옮겨도 같다(`if x { b = App::new(); } else { b = a; }`) —
+  옮기지 않은 가지가 `a`를 제 이름으로 서빙하거나 이어 쓸 때만 `a`의 App이 따로 남는다. 값을 옮기지 않는 자리
+  (`let _ = a;`·`_ = a;`·`let ref r = a;`·`&a`)와 App 빌더(`route`·`service`·`wrap`·`wrap_fn`·`app_data`·`data`·
+  `data_factory`·`configure`·`default_service`·`external_resource`)가 아닌 메서드 호출(`a.type_id()`)은 App을 옮기지
+  않는다. 함수 인자로 넘긴 App은 그 함수가 더 등록할 수 있어 `route-coverage:`로
   센다. 매크로 핸들러의 `symbol.usr`은 그래프의 정점 ID 그대로다 — `#[cfg]`로 갈라 두 번 선언한
   모듈의 핸들러는 선언별 ID(`api::@…::h`)이고, 정점을 찾지 못하면 usr 없이 낸다.
 - **location**: 매크로 속성의 경로 리터럴, `App::route`·`web::resource`의 경로 인자.

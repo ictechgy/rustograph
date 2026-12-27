@@ -1486,6 +1486,196 @@ pub fn test_arm(x: bool) {{
     assert_ne!(group_of(&d, "/inner"), group_of(&d, "/outer"));
 }
 
+/// 자리 식을 옮기지 않는 문장은 App을 그 이름에 그대로 둔다 — `let _ = a;`·`_ = a;`·`let ref r = a;`·`&a`와
+/// 수신자를 빌려 보기만 하는 메서드(`a.type_id()`)다. 옮겼다고 보면 뒤의 `a.route("/after", ..).wrap(..)`가 모르는
+/// 이름의 것이 돼, `/after`와 감싼 미들웨어가 사실도 한계도 없이 사라지고 `/before`만 `strict`로 남았다.
+#[test]
+fn actix_borrowed_or_ignored_apps_stay_usable() {
+    for (tag, kept) in [
+        ("actixkeepwild", "let _ = a;"),
+        ("actixkeeptyped", "let _: &App<_> = &a;"),
+        ("actixkeepinfer", "_ = a;"),
+        ("actixkeepparen", "let _ = (a);"),
+        ("actixkeepref", "let ref borrowed = a; let _ = borrowed;"),
+        ("actixkeepborrow", "let _r = &a;"),
+        ("actixkeepmethod", "let _id = a.type_id();"),
+        ("actixkeepcall", "a.type_id();"),
+    ] {
+        let d = actix(
+            tag,
+            &format!(
+                r#"use actix_web::middleware::NormalizePath;
+use std::any::Any;
+{ACTIX_HEAD}
+pub fn serve() {{
+    let a = App::new().route("/before", web::get().to(h));
+    {kept}
+    let _app = a.route("/after", web::get().to(h)).wrap(NormalizePath::trim());
+}}
+"#
+            ),
+        );
+        let r = rows(&d);
+        assert_eq!(
+            r,
+            [
+                "GET /after root optional app::h",
+                "GET /before root optional app::h"
+            ],
+            "{tag}"
+        );
+        assert_eq!(group_of(&d, "/before"), group_of(&d, "/after"), "{tag}");
+    }
+
+    // 값 식은 여전히 옮긴다 — 빌더 메서드의 결과를 버리면 그 App은 `a`에 남지 않는다.
+    let d = actix(
+        "actixkeepmoved",
+        &format!(
+            r#"use actix_web::middleware::NormalizePath;
+{ACTIX_HEAD}
+pub fn serve(x: bool, y: bool) {{
+    let a = App::new().route("/before", web::get().to(h));
+    let mut b = {{ a }};
+    if x {{ b = App::new(); }}
+    if y {{ b = b.route("/second", web::get().to(h)); }}
+    let _app = b.route("/always", web::get().to(h)).wrap(NormalizePath::trim());
+}}
+"#
+        ),
+    );
+    let r = rows(&d);
+    let before: Vec<&String> = r.iter().filter(|x| x.contains(" /before ")).collect();
+    assert_eq!(before, ["GET /before root optional app::h"], "{r:#?}");
+}
+
+/// 한 가지에서만 다른 이름으로 옮긴 App은 그 뒤로 옮겨 간 이름이다 — `if x { b = App::new(); } else { b = a; }`
+/// 뒤의 `a`는 다시 쓸 수 없고, 그 등록은 합친 `b`의 조건부 등록으로만 남는다. `a`가 여전히 그 App을 든다고 보면
+/// 다음 합류점이 되살려, 미들웨어도 뒤의 등록도 없는 App이 서버 하나로 더 나왔다(같은 자리의 `/before`가
+/// `strict`와 `optional` 두 사실).
+#[test]
+fn actix_apps_moved_in_one_branch_are_not_a_second_server() {
+    let second = "    if y { b = b.route(\"/second\", web::get().to(h)); }\n";
+    for (tag, fork, tail) in [
+        (
+            "actixonearm",
+            "if x { b = App::new(); } else { b = a; }",
+            second,
+        ),
+        (
+            "actixonearmrev",
+            "if x { b = a; } else { b = App::new(); }",
+            second,
+        ),
+        (
+            "actixonearmmatch",
+            "match x { true => { b = App::new(); } false => { b = a; } }",
+            second,
+        ),
+        (
+            "actixonearmnested",
+            "if x { b = App::new(); } else if y { b = a; } else { b = App::new(); }",
+            second,
+        ),
+        (
+            "actixonearmtwice",
+            "if x { b = App::new(); } else { b = a; }",
+            "    if y { b = b.route(\"/second\", web::get().to(h)); }\n    if x {}\n    if y {}\n",
+        ),
+    ] {
+        let d = actix(
+            tag,
+            &format!(
+                r#"use actix_web::middleware::NormalizePath;
+{ACTIX_HEAD}
+pub fn serve(x: bool, y: bool) {{
+    let a = App::new().route("/before", web::get().to(h));
+    let mut b;
+    {fork}
+{tail}    let _app = b.route("/always", web::get().to(h)).wrap(NormalizePath::trim());
+}}
+"#
+            ),
+        );
+        let r = rows(&d);
+        for channel in ["/before", "/second", "/always"] {
+            let of: Vec<&String> = r
+                .iter()
+                .filter(|x| x.split(' ').nth(1) == Some(channel))
+                .collect();
+            assert_eq!(
+                of,
+                [&format!("GET {channel} root optional app::h")],
+                "{tag}: {r:#?}"
+            );
+        }
+        assert_eq!(
+            group_of(&d, "/before"),
+            group_of(&d, "/always"),
+            "{tag}: {r:#?}"
+        );
+        limited(&d, "a conditional or repeated registration");
+    }
+
+    // 다른 가지가 제 App으로 쓴 `a`는 따로 남는다 — 그 경로에서는 `a`가 서버 하나고, 아닌 경로에서만 `b`로 이어진다.
+    for (tag, used) in [
+        ("actixonearmserved", "keep(move || a);"),
+        ("actixonearmborrowed", "keep(&a);"),
+        (
+            "actixonearmchained",
+            "let _own = a.route(\"/own\", web::get().to(h));",
+        ),
+    ] {
+        for (order, fork) in [
+            (
+                "",
+                format!("if x {{ b = App::new(); {used} }} else {{ b = a; }}"),
+            ),
+            (
+                "rev",
+                format!("if x {{ b = a; }} else {{ b = App::new(); {used} }}"),
+            ),
+        ] {
+            let tag = format!("{tag}{order}");
+            let d = actix(
+                &tag,
+                &format!(
+                    r#"use actix_web::middleware::NormalizePath;
+{ACTIX_HEAD}
+fn keep<T>(_: T) {{}}
+pub fn serve(x: bool, y: bool) {{
+    let a = App::new().route("/before", web::get().to(h));
+    let mut b;
+    {fork}
+    if y {{ b = b.route("/second", web::get().to(h)); }}
+    let _app = b.route("/always", web::get().to(h)).wrap(NormalizePath::trim());
+}}
+"#
+                ),
+            );
+            let r = rows(&d);
+            let mut before: Vec<&String> = r
+                .iter()
+                .filter(|x| x.split(' ').nth(1) == Some("/before"))
+                .collect();
+            before.sort();
+            assert_eq!(
+                before,
+                [
+                    "GET /before root optional app::h",
+                    "GET /before root strict app::h"
+                ],
+                "{tag}: {r:#?}"
+            );
+            has(&d, "GET /always root optional app::h");
+            assert_eq!(
+                r.iter().filter(|x| x.contains(" /always ")).count(),
+                1,
+                "{tag}: {r:#?}"
+            );
+        }
+    }
+}
+
 /// `ServiceConfig`는 넘긴 인자 위치의 매개변수로 따라가고, 설정 함수 본문의 `let`·
 /// `unsafe`·`loop`·별칭을 읽는다(Astra M04, Opus H4).
 #[test]

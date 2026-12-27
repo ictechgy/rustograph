@@ -73,6 +73,23 @@ pub(super) trait Flow: Sized {
     /// 붙들고 있는 것으로 보인다. 추적 값이 아닌 이름으로도 부른다.
     fn moved(&mut self, _name: &str) {}
 
+    /// 메서드 `method`가 수신자를 값으로 받아 가는가 — `a.route(..)`는 `a`를 받아 돌려주지만 `a.type_id()`는
+    /// 빌려 볼 뿐이라 `a`가 그대로 남는다. 옮겨 간 이름을 거두는 도메인([`Flow::moved`])이 제 빌더 메서드를 가린다.
+    fn consumes(&self, _method: &str) -> bool {
+        true
+    }
+
+    /// 스코프 밖 누적 상태의 지금 위치 — 가지 하나가 그 상태에 남긴 구간(시작·끝 위치)을 [`Flow::arms`]로
+    /// 돌려받는다.
+    fn mark(&mut self) -> usize {
+        0
+    }
+
+    /// 곧 합칠 가지들이 누적 상태에 남긴 구간 — 이어지는 [`Flow::merge`]의 `branches`와 같은 순서다. 합치기가
+    /// 끝나면 빈 목록으로 다시 부른다. 값이 스코프 밖의 상태를 가리키는 도메인은 가지가 그 상태를 어떻게 썼는지
+    /// 여기서 본다.
+    fn arms(&mut self, _spans: &[(usize, usize)]) {}
+
     /// 함수 매개변수·패턴이 아닌 `let x = <init>`에서 추적 값이 아닌 초기식의 분류를
     /// 도메인이 바꿀 수 있다(기본은 문자열·별칭·불명).
     fn classify(&mut self, _init: &syn::Expr) -> Option<Slot<Self::V>> {
@@ -84,6 +101,8 @@ pub(super) trait Flow: Sized {
 struct Fork<V> {
     pre: Scopes<V>,
     states: Vec<Scopes<V>>,
+    /// `states`의 가지마다 도메인의 누적 상태에 남긴 구간([`Flow::mark`]).
+    spans: Vec<(usize, usize)>,
 }
 
 impl<V: Clone> Fork<V> {
@@ -91,6 +110,7 @@ impl<V: Clone> Fork<V> {
         Fork {
             pre: f.scopes().clone(),
             states: Vec::new(),
+            spans: Vec::new(),
         }
     }
 
@@ -103,10 +123,12 @@ impl<V: Clone> Fork<V> {
         run: impl FnOnce(&mut F) -> R,
     ) -> R {
         *f.scopes() = self.pre.clone();
+        let start = f.mark();
         let r = run(f);
         let state = std::mem::replace(f.scopes(), self.pre.clone());
         if !diverges {
             self.states.push(state);
+            self.spans.push((start, f.mark()));
         }
         r
     }
@@ -114,26 +136,33 @@ impl<V: Clone> Fork<V> {
     /// 가지들을 합쳐 스코프를 잇는다. `with_pre`면 아무 가지도 타지 않는 경로가 있다.
     fn join<F: Flow<V = V>>(mut self, f: &mut F, at: Span, region: Region, with_pre: bool) {
         if with_pre {
+            // 아무 가지도 타지 않는 경로는 누적 상태에 남긴 것이 없다.
+            let here = f.mark();
             self.states.push(self.pre.clone());
+            self.spans.push((here, here));
         }
         if self.states.is_empty() {
             // 모든 가지가 빠져나간다 — 뒤의 코드는 실행되지 않지만 스코프는 그대로 둔다.
             *f.scopes() = self.pre;
             return;
         }
+        f.arms(&self.spans);
         f.join_begin(&self.pre, &self.states);
         let merged = self.pre.merged(&self.states, |pre, branches| {
             f.merge(pre, branches, at, region)
         });
         f.join_end();
+        f.arms(&[]);
         *f.scopes() = merged;
     }
 }
 
-/// 가지 값들을 하나로 합친다 — 추적 값이 하나도 없으면 None이다.
+/// 가지 값들을 하나로 합친다 — 추적 값이 하나도 없으면 None이다. `spans`는 값마다 그 가지가 도메인의 누적
+/// 상태에 남긴 구간이다([`Flow::arms`]).
 fn merge_values<F: Flow>(
     f: &mut F,
     values: &[Option<F::V>],
+    spans: &[(usize, usize)],
     at: Span,
     region: Region,
 ) -> Option<F::V> {
@@ -141,7 +170,10 @@ fn merge_values<F: Flow>(
         return None;
     }
     let refs: Vec<Option<&F::V>> = values.iter().map(Option::as_ref).collect();
-    f.merge(None, &refs, at, region)
+    f.arms(spans);
+    let merged = f.merge(None, &refs, at, region);
+    f.arms(&[]);
+    merged
 }
 
 /// 문장 자리 식에 붙은 속성 — `#[cfg]`가 붙을 수 있는 흔한 모양만 본다.
@@ -171,6 +203,18 @@ fn binding_of(p: &syn::Pat) -> Option<&syn::PatIdent> {
         syn::Pat::Ident(i) => Some(i),
         syn::Pat::Type(t) => binding_of(&t.pat),
         _ => None,
+    }
+}
+
+/// 패턴이 값을 옮겨 받지 않는가 — `_`와 `ref`·`ref mut` 묶음은 자리 식(`let _ = a;`·`let ref r = a;`)의 값을
+/// 그대로 둔다. 타입 표기(`let _: T = a;`)가 붙어도 같다.
+fn keeps_place(p: &syn::Pat) -> bool {
+    match p {
+        syn::Pat::Wild(_) => true,
+        syn::Pat::Ident(i) => i.by_ref.is_some() && i.subpat.is_none(),
+        syn::Pat::Type(t) => keeps_place(&t.pat),
+        syn::Pat::Paren(p) => keeps_place(&p.pat),
+        _ => false,
     }
 }
 
@@ -391,7 +435,8 @@ trait Walk: Flow + Sized {
 
     /// 식의 값이 통째로 옮겨 오는 바깥 이름들 — 이름 자체(`a`), 블록의 끝 식, `if`·`match` 가지의 값, 메서드 사슬의
     /// 뿌리 수신자(`a.route(..)`는 `a`를 받아 돌려준다)다. 가지 하나만 옮겨도 그 뒤로는 쓸 수 없는 이름이다
-    /// (컴파일러가 옮겨 갔을 수 있는 값의 사용을 막는다).
+    /// (컴파일러가 옮겨 갔을 수 있는 값의 사용을 막는다). 수신자를 빌려 보기만 하는 메서드(`a.type_id()`)는
+    /// 옮기지 않는다([`Flow::consumes`]).
     ///
     /// 식 안에서 묶은 이름(`shadowed` — 블록의 `let`, `if let`·`match` 팔의 패턴)은 바깥 이름이 아니다:
     /// `let b = { let a = App::new(); a };`는 바깥의 `a`를 옮기지 않는다. 어느 빌드에도 없는 `match` 팔도 뺀다.
@@ -405,7 +450,11 @@ trait Walk: Flow + Sized {
                     out.push(name);
                 }
             }
-            syn::Expr::MethodCall(m) => self.walk_moved(&m.receiver, shadowed, out),
+            syn::Expr::MethodCall(m) => {
+                if self.consumes(&m.method.to_string()) {
+                    self.walk_moved(&m.receiver, shadowed, out);
+                }
+            }
             syn::Expr::Block(b) => {
                 if let Some(value) = block_value(&b.block, shadowed) {
                     self.walk_moved(value, shadowed, out);
@@ -470,7 +519,11 @@ trait Walk: Flow + Sized {
             return;
         };
         let value = f.walk_eval(&init.expr);
-        f.walk_moves(&init.expr);
+        // `let _ = a;`·`let ref r = a;`는 자리 식 `a`를 옮기지 않는다 — 옮겼다고 보면 뒤의 `a.route(..)`가 모르는
+        // 이름의 것이 돼 사라진다. 값 식(`let _ = a.route(..);`·`let _ = { a };`)은 임시 값으로 옮겨 간다.
+        if !(keeps_place(&l.pat) && whole_name(&init.expr).is_some()) {
+            f.walk_moves(&init.expr);
+        }
         if let Some((_, otherwise)) = &init.diverge {
             // `let … else { .. }` — else 블록은 빠져나간다. 안의 서빙·return만 본다.
             let mut fork = Fork::new(f);
@@ -533,9 +586,10 @@ trait Walk: Flow + Sized {
                     }
                 }
                 f.region(false, Region::Branch, at);
+                let spans = fork.spans.clone();
                 fork.join(f, at, Region::Branch, !has_else);
                 if has_else {
-                    merge_values(f, &values, at, Region::Branch)
+                    merge_values(f, &values, &spans, at, Region::Branch)
                 } else {
                     None
                 }
@@ -575,8 +629,9 @@ trait Walk: Flow + Sized {
                     }
                 }
                 f.region(false, Region::Branch, at);
+                let spans = fork.spans.clone();
                 fork.join(f, at, Region::Branch, m.arms.is_empty());
-                merge_values(f, &values, at, Region::Branch)
+                merge_values(f, &values, &spans, at, Region::Branch)
             }
             syn::Expr::ForLoop(l) => {
                 f.walk_eval(&l.expr);
@@ -644,7 +699,10 @@ trait Walk: Flow + Sized {
             }
             syn::Expr::Assign(a) => {
                 let v = f.walk_eval(&a.right);
-                f.walk_moves(&a.right);
+                // `_ = a;`는 `let _ = a;`처럼 자리 식 `a`를 옮기지 않는다.
+                if !(matches!(&*a.left, syn::Expr::Infer(_)) && whole_name(&a.right).is_some()) {
+                    f.walk_moves(&a.right);
+                }
                 match &*a.left {
                     syn::Expr::Path(p) if p.path.get_ident().is_some() => {
                         let name = p.path.segments[0].ident.to_string();
