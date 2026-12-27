@@ -72,7 +72,9 @@ WHATWG 결합은 http(s)에서 RFC 3986과 같다. 다른 점은 셋이고 모�
 - 지역 변수: 스코프 스택(블록·클로저·`for`·`match` 팔·`if let`/`while let`·let-else)으로 그림자를 따르고, 함수 안에서
   대입·`&mut`·`push_str` 같은 수정 메서드가 닿는 이름은 믿지 않는다. 값을 그대로 옮겨 받은 이름의 수정은 원래
   이름의 수정이다(`let alias = base; alias.pop();`, `if`·`match`·블록의 값으로 받은 `let alias = if flag { base } else {
-  return };`도 같다) — `&mut` 참조를 패턴으로 푼 이름이면 그 필드를 접지 않는다.
+  return };`도 같다) — `&mut` 참조를 패턴으로 푼 이름이면 그 필드를 접지 않는다. 이름을 거치지 않고 가지·블록 식을
+  곧바로 바꾸는 것(`(if flag { base } else { return }).pop()`)도 같은 수정이고, 테스트 전용 `match` 팔이 내는 값은
+  운영 빌드의 별칭이 아니다.
   매개변수는 출처(`Origin::Param`)를 단 값이다.
 - query 꼬리(`compose.suffix`): 끝에 붙은 지역 변수의 `if`/`match` 모든 가지가 `?` 리터럴로 시작하거나 빈 문자열
   (`String::new()` 포함)이면 떼고 `queryTailStripped`를 단다. `else` 없는 `if`는 증명하지 못한다.

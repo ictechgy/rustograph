@@ -121,8 +121,10 @@ dispatch 하나만 선언한다). 둘 다 없으면 사실 0건과 `route-covera
   모은 App 하나로 잇고 `route-coverage:`를 남긴다. 합치는 자리에서 두 이름이 함께 가리키는 App은 다시 쓰지 않고 새
   App으로 합친다 — `let tmp = a; a = b; b = tmp;`로 맞바꾼 두 App이 한 그룹이 되지 않는다. 합친 App으로 이어진 App도
   다른 가지가 그대로 들고 있다가 뒤에서 다시 쓰면 따로 남는 App이다(`if z { a = a.route(..); } else { a = if y { a }
-  else { App::new() }; }` 뒤의 등록). 함수 인자로 넘긴 App은 그 함수가 더 등록할 수 있어
-  `route-coverage:`로 센다. 매크로 핸들러의 `symbol.usr`은 그래프의 정점 ID 그대로다 — `#[cfg]`로 갈라 두 번 선언한
+  else { App::new() }; }` 뒤의 등록). 다른 이름으로 옮긴 App(`let mut b = a;`, `b = a;`, `let mut b = a.route(..);`,
+  가지의 값으로 옮긴 `let mut b = if y { a } else { App::new() };`)은 옛 이름이 더는 들고 있지 않다 — 옮긴 뒤 갈린
+  App을 옛 이름의 것으로 되살리지 않는다. 함수 인자로 넘긴 App은 그 함수가 더 등록할 수 있어 `route-coverage:`로
+  센다. 매크로 핸들러의 `symbol.usr`은 그래프의 정점 ID 그대로다 — `#[cfg]`로 갈라 두 번 선언한
   모듈의 핸들러는 선언별 ID(`api::@…::h`)이고, 정점을 찾지 못하면 usr 없이 낸다.
 - **location**: 매크로 속성의 경로 리터럴, `App::route`·`web::resource`의 경로 인자.
 - 어느 App에도 등록되지 않은 매크로 핸들러와 리터럴이 아닌 스코프 아래 선언은 `pathAnchor: "base"`(order 없음)와
