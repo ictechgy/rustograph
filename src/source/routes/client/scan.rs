@@ -2516,58 +2516,72 @@ fn mutations(
         /// 식의 값이 그대로(또는 다시 빌려) 옮겨 오는 이름들. 새 값을 만드는 호출(`base.clone()`,
         /// `build(base)`)은 따라가지 않는다 — 그 결과의 수정은 원래 값과 무관하고, 따라가면 `let mut url =
         /// base.clone(); url.push_str(..)`마다 필드를 잃는다. 가변 참조를 그대로 돌려주는 메서드와 값을 감싸기만
-        /// 하는 생성자는 따라간다.
-        fn moved(e: &syn::Expr, out: &mut Vec<String>) {
+        /// 하는 생성자는 따라간다. 블록·가지 식은 그 값이 되는 식들을 따라간다([`Self::values`]).
+        fn moved(&mut self, e: &syn::Expr, out: &mut Vec<String>) {
             match e {
                 syn::Expr::Path(p) => {
                     if let Some(id) = p.path.get_ident() {
                         out.push(id.to_string());
                     }
                 }
-                syn::Expr::Paren(p) => Self::moved(&p.expr, out),
-                syn::Expr::Group(g) => Self::moved(&g.expr, out),
-                syn::Expr::Reference(r) => Self::moved(&r.expr, out),
+                syn::Expr::Paren(p) => self.moved(&p.expr, out),
+                syn::Expr::Group(g) => self.moved(&g.expr, out),
+                syn::Expr::Reference(r) => self.moved(&r.expr, out),
                 syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Deref(_)) => {
-                    Self::moved(&u.expr, out);
+                    self.moved(&u.expr, out);
                 }
-                syn::Expr::Cast(c) => Self::moved(&c.expr, out),
-                syn::Expr::Field(f) => Self::moved(&f.base, out),
-                syn::Expr::Index(i) => Self::moved(&i.expr, out),
-                syn::Expr::Tuple(t) => t.elems.iter().for_each(|x| Self::moved(x, out)),
-                syn::Expr::Array(a) => a.elems.iter().for_each(|x| Self::moved(x, out)),
-                syn::Expr::Struct(s) => s.fields.iter().for_each(|x| Self::moved(&x.expr, out)),
+                syn::Expr::Cast(c) => self.moved(&c.expr, out),
+                syn::Expr::Field(f) => self.moved(&f.base, out),
+                syn::Expr::Index(i) => self.moved(&i.expr, out),
+                syn::Expr::Tuple(t) => t.elems.iter().for_each(|x| self.moved(x, out)),
+                syn::Expr::Array(a) => a.elems.iter().for_each(|x| self.moved(x, out)),
+                syn::Expr::Struct(s) => s.fields.iter().for_each(|x| self.moved(&x.expr, out)),
                 syn::Expr::Call(c) if is_wrapping_ctor(&c.func) => {
-                    c.args.iter().for_each(|x| Self::moved(x, out));
+                    c.args.iter().for_each(|x| self.moved(x, out));
                 }
                 syn::Expr::MethodCall(m)
                     if REBORROWING.contains(&m.method.to_string().as_str()) =>
                 {
-                    Self::moved(&m.receiver, out);
+                    self.moved(&m.receiver, out);
                 }
-                // 블록의 값은 마지막 식이다 — 앞에 문장이 있어도(`{ log(); base }`) 같다.
-                syn::Expr::Block(b) if b.label.is_none() => {
-                    if let Some(tail) = last_value(&b.block) {
-                        Self::moved(tail, out);
+                _ => {
+                    for (value, cfg) in self.values(e).unwrap_or_default() {
+                        let depth = self.cfgs.len();
+                        self.cfgs.extend(cfg);
+                        self.moved(value, out);
+                        self.cfgs.truncate(depth);
                     }
                 }
-                syn::Expr::Unsafe(u) => {
-                    if let Some(tail) = last_value(&u.block) {
-                        Self::moved(tail, out);
-                    }
-                }
-                // 가지마다의 값 — `let alias = if flag { base } else { return };`의 `alias`는 `base`다. 어느 가지가
-                // 남을지 모르니 가지가 내는 이름 모두가 원래 이름이다.
-                syn::Expr::If(i) => {
-                    if let Some(tail) = last_value(&i.then_branch) {
-                        Self::moved(tail, out);
-                    }
-                    if let Some((_, other)) = &i.else_branch {
-                        Self::moved(other, out);
-                    }
-                }
-                syn::Expr::Match(m) => m.arms.iter().for_each(|arm| Self::moved(&arm.body, out)),
-                _ => {}
             }
+        }
+        /// 블록·가지 식(`{ ..; x }`·`unsafe { .. }`·`if`·`match`)의 값이 되는 식들 — 식마다 그 가지에 붙은
+        /// `#[cfg]`를 함께 준다. 블록·가지 식이 아니면 None이다.
+        ///
+        /// 블록의 값은 마지막 식이다 — 앞에 문장이 있어도(`{ log(); base }`) 같다. 가지는 어느 쪽이 남을지
+        /// 모르니 가지가 내는 식 모두다: `let alias = if flag { base } else { return };`의 `alias`는 `base`다.
+        /// 어느 빌드에도 없는 `match` 팔(`#[cfg(test)] true => base`)의 값은 뺀다 — 넣으면 운영 빌드에서 `base`와
+        /// 무관한 별칭의 수정이 `base`의 수정이 돼, 바뀌지 않는 필드 값을 모르는 값으로 만든다.
+        fn values<'e>(&self, e: &'e syn::Expr) -> Option<Vec<(&'e syn::Expr, Option<String>)>> {
+            let mut out = Vec::new();
+            match e {
+                syn::Expr::Block(b) if b.label.is_none() => {
+                    out.extend(last_value(&b.block).map(|tail| (tail, None)));
+                }
+                syn::Expr::Unsafe(u) => out.extend(last_value(&u.block).map(|tail| (tail, None))),
+                syn::Expr::If(i) => {
+                    out.extend(last_value(&i.then_branch).map(|tail| (tail, None)));
+                    out.extend(i.else_branch.as_ref().map(|(_, other)| (&**other, None)));
+                }
+                syn::Expr::Match(m) => {
+                    for arm in &m.arms {
+                        if !self.absent(&arm.attrs) {
+                            out.push((&*arm.body, crate::modtree::cfg_of(&arm.attrs)));
+                        }
+                    }
+                }
+                _ => return None,
+            }
+            Some(out)
         }
         /// 선언이 감싸는 조건 아래 어느 빌드에도 없는가 — 테스트 전용이거나 조건이 서로 어긋난다.
         fn absent(&self, attrs: &[syn::Attribute]) -> bool {
@@ -2576,7 +2590,7 @@ fn mutations(
         /// 패턴이 식의 값을 받는다.
         fn note_move(&mut self, pat: &syn::Pat, from: &syn::Expr) {
             let mut sources = Vec::new();
-            Self::moved(from, &mut sources);
+            self.moved(from, &mut sources);
             let names = pat_names(pat);
             if !names.is_empty() && !sources.is_empty() {
                 self.moves.push((names, sources));
@@ -2605,6 +2619,10 @@ fn mutations(
             }
         }
         /// 수정 대상 식의 뿌리 이름들(`*x`, `x.f`, `x[i]`, `(a, b)`, `S { f: a }`).
+        ///
+        /// 블록·가지 식이 대상이면 그 값이 되는 식들의 뿌리다([`Self::values`]) — `(if flag { base } else {
+        /// return }).pop()`은 `let alias = if flag { base } else { return }; alias.pop();`과 같은 수정이다. 이름을
+        /// 거치지 않았다고 건너뛰면 `base`가 가리키는 필드의 바뀌기 전 값이 사실이 된다.
         fn roots(&mut self, e: &syn::Expr, out: &mut Vec<String>) {
             #[cfg(test)]
             ROOT_STEPS.with(|c| c.set(c.get() + 1));
@@ -2639,7 +2657,14 @@ fn mutations(
                         self.chains.insert(key, found);
                     }
                 }
-                _ => {}
+                _ => {
+                    for (value, cfg) in self.values(e).unwrap_or_default() {
+                        let depth = self.cfgs.len();
+                        self.cfgs.extend(cfg);
+                        self.roots(value, out);
+                        self.cfgs.truncate(depth);
+                    }
+                }
             }
         }
         fn hard(&mut self, e: &syn::Expr) {
@@ -2665,8 +2690,8 @@ fn mutations(
             // `let alias; alias = base;` — 나중에 받은 이름도 같은 값을 가리킨다.
             let mut names = Vec::new();
             let mut sources = Vec::new();
-            Self::moved(&a.left, &mut names);
-            Self::moved(&a.right, &mut sources);
+            self.moved(&a.left, &mut names);
+            self.moved(&a.right, &mut sources);
             if !names.is_empty() && !sources.is_empty() {
                 self.moves.push((names, sources));
             }

@@ -68,6 +68,11 @@ pub(super) trait Flow: Sized {
     /// 합류점의 모든 이름을 합쳤다.
     fn join_end(&mut self) {}
 
+    /// `let b = a;`·`b = a;`가 이름 `name`의 값을 통째로 다른 이름으로 옮겼다([`Walk::walk_moved`]). 값이 스코프
+    /// 밖의 상태를 가리키는 도메인은 옮겨 간 이름을 여기서 거둔다 — 그대로 두면 더는 쓸 수 없는 이름이 그 상태를
+    /// 붙들고 있는 것으로 보인다. 추적 값이 아닌 이름으로도 부른다.
+    fn moved(&mut self, _name: &str) {}
+
     /// 함수 매개변수·패턴이 아닌 `let x = <init>`에서 추적 값이 아닌 초기식의 분류를
     /// 도메인이 바꿀 수 있다(기본은 문자열·별칭·불명).
     fn classify(&mut self, _init: &syn::Expr) -> Option<Slot<Self::V>> {
@@ -165,6 +170,42 @@ fn binding_of(p: &syn::Pat) -> Option<&syn::PatIdent> {
     match p {
         syn::Pat::Ident(i) => Some(i),
         syn::Pat::Type(t) => binding_of(&t.pat),
+        _ => None,
+    }
+}
+
+/// 식 전체가 이름 하나(`a`·`(a)`)면 그 이름 — 값을 통째로 옮기는 자리다.
+pub(super) fn whole_name(e: &syn::Expr) -> Option<String> {
+    match e {
+        syn::Expr::Paren(p) => whole_name(&p.expr),
+        syn::Expr::Group(g) => whole_name(&g.expr),
+        syn::Expr::Path(p) if p.qself.is_none() => p.path.get_ident().map(ToString::to_string),
+        _ => None,
+    }
+}
+
+/// 조건식의 `let` 패턴(let 체인 포함)이 묶는 이름들.
+fn condition_names(cond: &syn::Expr, out: &mut Vec<String>) {
+    match cond {
+        syn::Expr::Let(l) => super::scope::pat_names(&l.pat, out),
+        syn::Expr::Binary(b) => {
+            condition_names(&b.left, out);
+            condition_names(&b.right, out);
+        }
+        syn::Expr::Paren(p) => condition_names(&p.expr, out),
+        _ => {}
+    }
+}
+
+/// 블록의 값이 되는 끝 식 — 블록의 `let`이 묶은 이름을 `shadowed`에 더한다(끝 식에서 그 이름은 블록의 것이다).
+fn block_value<'b>(block: &'b syn::Block, shadowed: &mut Vec<String>) -> Option<&'b syn::Expr> {
+    for stmt in &block.stmts {
+        if let syn::Stmt::Local(l) = stmt {
+            super::scope::pat_names(&l.pat, shadowed);
+        }
+    }
+    match block.stmts.last() {
+        Some(syn::Stmt::Expr(e, None)) => Some(e),
         _ => None,
     }
 }
@@ -339,6 +380,67 @@ trait Walk: Flow + Sized {
         tail
     }
 
+    /// `let`·대입의 오른쪽 식이 값을 통째로 옮겨 온 이름마다 [`Flow::moved`]를 부른다 — 식을 평가한 뒤다.
+    fn walk_moves(&mut self, e: &syn::Expr) {
+        let mut sources = Vec::new();
+        self.walk_moved(e, &mut Vec::new(), &mut sources);
+        for source in sources {
+            self.moved(&source);
+        }
+    }
+
+    /// 식의 값이 통째로 옮겨 오는 바깥 이름들 — 이름 자체(`a`), 블록의 끝 식, `if`·`match` 가지의 값, 메서드 사슬의
+    /// 뿌리 수신자(`a.route(..)`는 `a`를 받아 돌려준다)다. 가지 하나만 옮겨도 그 뒤로는 쓸 수 없는 이름이다
+    /// (컴파일러가 옮겨 갔을 수 있는 값의 사용을 막는다).
+    ///
+    /// 식 안에서 묶은 이름(`shadowed` — 블록의 `let`, `if let`·`match` 팔의 패턴)은 바깥 이름이 아니다:
+    /// `let b = { let a = App::new(); a };`는 바깥의 `a`를 옮기지 않는다. 어느 빌드에도 없는 `match` 팔도 뺀다.
+    fn walk_moved(&mut self, e: &syn::Expr, shadowed: &mut Vec<String>, out: &mut Vec<String>) {
+        let depth = shadowed.len();
+        match e {
+            syn::Expr::Paren(p) => self.walk_moved(&p.expr, shadowed, out),
+            syn::Expr::Group(g) => self.walk_moved(&g.expr, shadowed, out),
+            syn::Expr::Path(_) => {
+                if let Some(name) = whole_name(e).filter(|name| !shadowed.contains(name)) {
+                    out.push(name);
+                }
+            }
+            syn::Expr::MethodCall(m) => self.walk_moved(&m.receiver, shadowed, out),
+            syn::Expr::Block(b) => {
+                if let Some(value) = block_value(&b.block, shadowed) {
+                    self.walk_moved(value, shadowed, out);
+                }
+            }
+            syn::Expr::Unsafe(u) => {
+                if let Some(value) = block_value(&u.block, shadowed) {
+                    self.walk_moved(value, shadowed, out);
+                }
+            }
+            syn::Expr::If(i) => {
+                condition_names(&i.cond, shadowed);
+                if let Some(value) = block_value(&i.then_branch, shadowed) {
+                    self.walk_moved(value, shadowed, out);
+                }
+                shadowed.truncate(depth);
+                if let Some((_, otherwise)) = &i.else_branch {
+                    self.walk_moved(otherwise, shadowed, out);
+                }
+            }
+            syn::Expr::Match(m) => {
+                for arm in &m.arms {
+                    if self.scopes().presence(&arm.attrs) == Presence::Never {
+                        continue;
+                    }
+                    super::scope::pat_names(&arm.pat, shadowed);
+                    self.walk_moved(&arm.body, shadowed, out);
+                    shadowed.truncate(depth);
+                }
+            }
+            _ => {}
+        }
+        shadowed.truncate(depth);
+    }
+
     /// `let` 문 하나 — 초기식을 평가하고 패턴의 이름을 묶는다.
     fn walk_local(&mut self, l: &syn::Local) {
         let f = self;
@@ -368,6 +470,7 @@ trait Walk: Flow + Sized {
             return;
         };
         let value = f.walk_eval(&init.expr);
+        f.walk_moves(&init.expr);
         if let Some((_, otherwise)) = &init.diverge {
             // `let … else { .. }` — else 블록은 빠져나간다. 안의 서빙·return만 본다.
             let mut fork = Fork::new(f);
@@ -541,6 +644,7 @@ trait Walk: Flow + Sized {
             }
             syn::Expr::Assign(a) => {
                 let v = f.walk_eval(&a.right);
+                f.walk_moves(&a.right);
                 match &*a.left {
                     syn::Expr::Path(p) if p.path.get_ident().is_some() => {
                         let name = p.path.segments[0].ident.to_string();

@@ -470,6 +470,16 @@ impl Flow for Eval<'_> {
         });
     }
 
+    /// App은 `Copy`가 아니다 — `let mut b = a;` 뒤로 그 App을 든 이름은 `b`뿐이다. `a`를 그대로 두면 `b`의
+    /// 갈린 대입이 그 누적기를 소비한 뒤에도 다음 합류점이 `a`가 여전히 그것을 든다고 보고 되살려, 감싼
+    /// 미들웨어도 뒤의 등록도 없는 App이 서버 하나로 더 나왔다. 가지의 값으로 옮긴 이름(`let mut b = if y { a }
+    /// else { App::new() };`)도 같다. `ServiceConfig`는 `&mut`로 넘기니 그대로 둔다.
+    fn moved(&mut self, name: &str) {
+        if matches!(self.scopes.value(name), Some(Val::App(_))) {
+            self.scopes.assign(name, Slot::Opaque);
+        }
+    }
+
     fn join_end(&mut self) {
         let Some(join) = self.join.take() else {
             return;
@@ -1081,7 +1091,13 @@ impl<'a> Eval<'a> {
     fn eval_method(&mut self, m: &syn::ExprMethodCall) -> Option<Val> {
         let args: Vec<&syn::Expr> = m.args.iter().collect();
         match flow::eval(self, &m.receiver) {
-            Some(recv) => Some(self.apply(recv, &m.method.to_string(), &args, m.span())),
+            Some(recv) => {
+                // App의 메서드는 `self`를 받는다 — `let mut b = a.wrap(..);` 뒤로 `a`는 옮겨 간 이름이다.
+                if let Some(source) = flow::whole_name(&m.receiver) {
+                    self.moved(&source);
+                }
+                Some(self.apply(recv, &m.method.to_string(), &args, m.span()))
+            }
             None => {
                 let values = self.arg_values(args);
                 self.handles_escaped(&values, m.span());

@@ -1330,6 +1330,162 @@ pub fn leaves(y: bool, z: bool) {{
     }
 }
 
+/// App은 `Copy`가 아니다 — `let mut b = a;` 뒤로 그 App을 든 이름은 `b`뿐이다. `a`가 그 누적기를 여전히 든다고
+/// 보면, `b`의 갈린 대입이 그것을 소비한 뒤에도 다음 합류점이 `a`의 것으로 되살려 `NormalizePath`도 뒤의 등록도
+/// 없는 App이 서버 하나로 더 나왔다(같은 자리의 `/before`가 `strict`와 `optional` 두 사실). 대입(`b = a;`)과 메서드
+/// 수신자(`let mut b = a.route(..);`)로 옮긴 이름도 같다.
+#[test]
+fn actix_moved_apps_leave_their_old_names() {
+    let tail = r#"    if x { b = App::new(); }
+    if y { b = b.route("/second", web::get().to(h)); }
+    let _app = b.route("/always", web::get().to(h)).wrap(NormalizePath::trim());
+"#;
+    let flipped = r#"    if !x {} else { b = App::new(); }
+    if !y {} else { b = b.route("/second", web::get().to(h)); }
+    let _app = b.route("/always", web::get().to(h)).wrap(NormalizePath::trim());
+"#;
+    for (tag, moved, tail) in [
+        (
+            "actixmovelet",
+            "    let a = App::new().route(\"/before\", web::get().to(h));\n    let mut b = a;\n",
+            tail,
+        ),
+        (
+            "actixmoveletflip",
+            "    let a = App::new().route(\"/before\", web::get().to(h));\n    let mut b = a;\n",
+            flipped,
+        ),
+        (
+            "actixmoveassign",
+            "    let a = App::new().route(\"/before\", web::get().to(h));\n    let mut b;\n    b = a;\n",
+            tail,
+        ),
+        (
+            "actixmoveparen",
+            "    let a = App::new().route(\"/before\", web::get().to(h));\n    let mut b = (a);\n",
+            tail,
+        ),
+        (
+            "actixmovemethod",
+            "    let a = App::new();\n    let mut b = a.route(\"/before\", web::get().to(h));\n",
+            tail,
+        ),
+        (
+            "actixmovechain",
+            "    let a = App::new().route(\"/before\", web::get().to(h));\n    let c = a;\n    let mut b = c;\n",
+            tail,
+        ),
+        // 가지의 값으로 옮긴 이름 — 한 가지만 옮겨도 그 뒤로는 쓸 수 없는 이름이다.
+        (
+            "actixmovevalue",
+            "    let a = App::new().route(\"/before\", web::get().to(h));\n    let mut b = if x { a } else { App::new() };\n",
+            tail,
+        ),
+        (
+            "actixmovearm",
+            "    let a = App::new().route(\"/before\", web::get().to(h));\n    let mut b = match y { true => { a } _ => App::new() };\n",
+            tail,
+        ),
+        (
+            "actixmovevaluemethod",
+            "    let a = App::new();\n    let mut b = if x { a.route(\"/before\", web::get().to(h)) } else { a };\n",
+            tail,
+        ),
+    ] {
+        let d = actix(
+            tag,
+            &format!(
+                "use actix_web::middleware::NormalizePath;\n{ACTIX_HEAD}\
+                 pub fn serve(x: bool, y: bool) {{\n{moved}{tail}}}\n"
+            ),
+        );
+        let r = rows(&d);
+        // 등록마다 사실 하나고, 모두 미들웨어를 단 한 App의 것이다.
+        for channel in ["/before", "/second", "/always"] {
+            let of: Vec<&String> = r
+                .iter()
+                .filter(|x| x.split(' ').nth(1) == Some(channel))
+                .collect();
+            assert_eq!(
+                of,
+                [&format!("GET {channel} root optional app::h")],
+                "{tag}: {r:#?}"
+            );
+        }
+        assert_eq!(
+            group_of(&d, "/before"),
+            group_of(&d, "/always"),
+            "{tag}: {r:#?}"
+        );
+        assert_eq!(
+            group_of(&d, "/second"),
+            group_of(&d, "/always"),
+            "{tag}: {r:#?}"
+        );
+        limited(&d, "a conditional or repeated registration");
+    }
+
+    // 옮기지 않은 이름은 그대로다 — 가지 안에서만 옮긴 App은 그 가지 밖에서 여전히 그 이름의 것이다.
+    let d = actix(
+        "actixmovebranch",
+        &format!(
+            r#"{ACTIX_HEAD}
+pub fn serve(x: bool) {{
+    let a = App::new().route("/kept", web::get().to(h));
+    if x {{
+        let b = a;
+        let _served = b.route("/inside", web::get().to(h));
+        return;
+    }}
+    let _a = a.route("/after", web::get().to(h));
+}}
+"#
+        ),
+    );
+    for channel in ["/kept", "/inside", "/after"] {
+        has(&d, &format!("GET {channel} root strict app::h"));
+    }
+    assert_eq!(group_of(&d, "/kept"), group_of(&d, "/after"));
+
+    // 식 안에서 묶은 같은 이름은 바깥 이름이 아니다 — 블록·팔이 제 `a`를 옮겨도 바깥 `a`의 등록은 이어진다.
+    let d = actix(
+        "actixmoveshadow",
+        &format!(
+            r#"{ACTIX_HEAD}
+pub fn block(x: bool) {{
+    let a = App::new().route("/outer", web::get().to(h));
+    let _b = {{ let a = App::new(); a.route("/inner", web::get().to(h)) }};
+    if x {{}}
+    let _a = a.route("/later", web::get().to(h));
+}}
+pub fn arm(x: Option<App<()>>) {{
+    let a = App::new().route("/outer-arm", web::get().to(h));
+    let _b = match x {{ Some(a) => a, None => App::new() }};
+    if true {{}}
+    let _a = a.route("/later-arm", web::get().to(h));
+}}
+pub fn test_arm(x: bool) {{
+    let a = App::new().route("/outer-test", web::get().to(h));
+    let _b = match x {{ #[cfg(test)] true => a, _ => App::new() }};
+    if x {{}}
+    let _a = a.route("/later-test", web::get().to(h));
+}}
+"#
+        ),
+    );
+    for (outer, later) in [
+        ("/outer", "/later"),
+        ("/outer-arm", "/later-arm"),
+        ("/outer-test", "/later-test"),
+    ] {
+        has(&d, &format!("GET {outer} root strict app::h"));
+        has(&d, &format!("GET {later} root strict app::h"));
+        assert_eq!(group_of(&d, outer), group_of(&d, later), "{outer}");
+    }
+    has(&d, "GET /inner root strict app::h");
+    assert_ne!(group_of(&d, "/inner"), group_of(&d, "/outer"));
+}
+
 /// `ServiceConfig`는 넘긴 인자 위치의 매개변수로 따라가고, 설정 함수 본문의 `let`·
 /// `unsafe`·`loop`·별칭을 읽는다(Astra M04, Opus H4).
 #[test]

@@ -1173,9 +1173,15 @@ impl ReadAlias {
 /// 가지가 내는 이름의 별칭이다 — 따라가지 않으면 `alias.pop()` 뒤에도 `/old-…`가 사실로 남았다. 새 값을 만드는
 /// `clone()`의 결과를 바꾸는 것과 읽기만 하는 별칭은 필드를 지키고, 테스트 전용 팔·문장의 수정은 운영 빌드에
 /// 없으니 운영 값을 지우지 않는다.
+///
+/// 이름을 거치지 않고 가지·블록 식을 곧바로 바꿔도(`(if flag { base } else { return }).pop()`, `&mut *(..)` 인자)
+/// 같은 수정이다 — 수신자 자리에서 가지를 따라가지 않으면 `/old-…`가 사실로 남았다. 가지의 값을 모을 때도 테스트
+/// 전용 팔(`#[cfg(test)] true => base`)은 뺀다 — 넣으면 운영 빌드에서 `base`와 무관한 별칭의 수정이 필드를 지웠다.
 #[test]
 fn fields_changed_through_aliases_of_destructured_names_are_not_folded() {
-    let mut src = String::from("use reqwest::get;\nfn flag() -> bool { true }\n");
+    let mut src = String::from(
+        "use reqwest::get;\nfn flag() -> bool { true }\nfn wipe(s: &mut String) { s.clear() }\n",
+    );
     let changed = [
         ("Moved", "let Moved { base } = self; let alias = base; alias.pop();"),
         ("Twice", "let Twice { base } = self; let a = base; let b = a; b.clear();"),
@@ -1193,6 +1199,15 @@ fn fields_changed_through_aliases_of_destructured_names_are_not_folded() {
         ("Blocked", "let Blocked { base } = self; let alias = { let _n = 1; base }; alias.pop();"),
         ("Nested", "let Nested { base } = self; let alias = if flag() { let inner = match flag() { true => base, _ => return }; inner } else { return }; alias.pop();"),
         ("Unsafely", "let Unsafely { base } = self; let alias = unsafe { base }; alias.pop();"),
+        // 이름을 거치지 않고 가지·블록 식을 곧바로 바꾼다.
+        ("Direct", "let Direct { base } = self; (if flag() { base } else { return }).pop();"),
+        ("Directpush", "let Directpush { base } = self; (if flag() { return } else { base }).push_str(\"/more\");"),
+        ("Directarm", "let Directarm { base } = self; (match flag() { true => base, false => return }).pop();"),
+        ("Directblock", "let Directblock { base } = self; ({ let _n = 1; base }).clear();"),
+        ("Directunsafe", "let Directunsafe { base } = self; (unsafe { base }).truncate(1);"),
+        ("Directnested", "let Directnested { base } = self; (if flag() { match flag() { true => base, _ => return } } else { return }).pop();"),
+        ("Directarg", "let Directarg { base } = self; wipe(&mut *(if flag() { base } else { return }));"),
+        ("Directassign", "let Directassign { base } = self; *(if flag() { base } else { return }) = String::new();"),
     ];
     let kept = [
         (
@@ -1220,6 +1235,24 @@ fn fields_changed_through_aliases_of_destructured_names_are_not_folded() {
         (
             "Teststmt",
             "let Teststmt { base } = self; #[cfg(test)] base.clear(); #[cfg(test)] let alias = base; #[cfg(test)] { alias.pop(); }",
+        ),
+        // 테스트 전용 팔이 내는 값은 운영 빌드의 별칭이 아니다.
+        (
+            "Testvalue",
+            "let Testvalue { base } = self; let _ = base.len(); let mut other = String::new(); let alias = match flag() { #[cfg(test)] true => base, _ => &mut other }; alias.pop();",
+        ),
+        (
+            "Testnested",
+            "let Testnested { base } = self; let _ = base.len(); let mut other = String::new(); let alias = if flag() { match flag() { #[cfg(test)] true => base, _ => &mut other } } else { return }; alias.pop();",
+        ),
+        (
+            "Testdirect",
+            "let Testdirect { base } = self; let _ = base.len(); let mut other = String::new(); (match flag() { #[cfg(test)] true => base, _ => &mut other }).pop();",
+        ),
+        // 다른 값을 고르는 가지를 곧바로 바꾼다 — `base`는 읽기만 한다.
+        (
+            "Directother",
+            "let Directother { base } = self; let mut other = String::new(); (if base.is_empty() { &mut other } else { return }).pop();",
         ),
     ];
     for (name, body) in changed.iter().chain(&kept) {
