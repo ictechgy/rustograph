@@ -15,6 +15,9 @@ use std::collections::BTreeSet;
 #[derive(Default)]
 pub(super) struct Scopes {
     frames: Vec<BTreeSet<String>>,
+    /// 중첩 아이템을 방문하느라 치워 둔 바깥 겹의 수 — 겹의 깊이([`Scopes::top`])가 바깥 본문의 겹보다 늘 크게
+    /// 이어지도록 더한다. 블록의 `use`·아이템과 지역 묶음 가운데 어느 쪽이 더 안쪽인지를 이 깊이로 견준다.
+    base: usize,
 }
 
 impl Scopes {
@@ -22,7 +25,26 @@ impl Scopes {
     pub(super) fn with_params(params: &[String]) -> Scopes {
         Scopes {
             frames: vec![params.iter().cloned().collect()],
+            base: 0,
         }
+    }
+
+    /// 중첩 아이템의 매개변수로 첫 겹을 다시 만든다 — [`Scopes::take`]로 비운 뒤에 쓴다.
+    pub(super) fn set_params(&mut self, params: &[String]) {
+        self.frames = vec![params.iter().cloned().collect()];
+    }
+
+    /// 가장 안쪽 겹의 깊이 — 지금 여는 블록의 `let`이 묶이는 겹이다.
+    pub(super) fn top(&self) -> usize {
+        self.base + self.frames.len().saturating_sub(1)
+    }
+
+    /// 이름을 묶은 가장 안쪽 겹의 깊이 — 지역 묶음이 아니면 `None`.
+    pub(super) fn depth_of(&self, name: &str) -> Option<usize> {
+        self.frames
+            .iter()
+            .rposition(|f| f.contains(name))
+            .map(|at| self.base + at)
     }
 
     /// 새 겹을 연다(블록·match 팔·클로저·for 본문·if/while 조건+본문).
@@ -50,7 +72,7 @@ impl Scopes {
         }
     }
 
-    /// 지역 묶음인가 — 어느 겹에든 있으면 아이템보다 먼저 해석된다.
+    /// 지역 묶음인가 — 어느 겹에든 있으면 모듈의 아이템보다 먼저 해석된다.
     pub(super) fn is_local(&self, name: &str) -> bool {
         self.frames.iter().any(|f| f.contains(name))
     }
@@ -58,11 +80,14 @@ impl Scopes {
     /// 중첩 아이템(블록 안 `fn`)은 바깥 지역을 캡처하지 않는다 — 방문하는
     /// 동안 스택을 비웠다가 되돌린다.
     pub(super) fn take(&mut self) -> Vec<BTreeSet<String>> {
-        std::mem::take(&mut self.frames)
+        let frames = std::mem::take(&mut self.frames);
+        self.base += frames.len();
+        frames
     }
 
     /// `take`로 비운 스택을 되돌린다.
     pub(super) fn restore(&mut self, frames: Vec<BTreeSet<String>>) {
+        self.base = self.base.saturating_sub(frames.len());
         self.frames = frames;
     }
 }

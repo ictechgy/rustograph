@@ -639,6 +639,35 @@ impl ModTree {
         )
     }
 
+    /// `use` 경로(모듈의 `use`와 함수 안 블록의 `use`)를 [`ModTree::resolve_all`]처럼 해석한다 — 다만 크레이트
+    /// 루트의 같은 이름으로 넘어가는 것은 그것이 `use` 경로의 뜻인 곳에서만이다([`ModTree::use_root_fallback`]).
+    pub(crate) fn resolve_all_use(
+        &self,
+        from: &str,
+        segs: &[String],
+        dep_crates: &DepCrates,
+        ns: Option<Ns>,
+    ) -> Vec<Resolved> {
+        self.resolve_want(
+            from,
+            segs,
+            dep_crates,
+            ns.map_or(Want::Any, Want::Prefer),
+            self.use_root_fallback(from),
+        )
+    }
+
+    /// 모듈 `from`의 `use` 경로에서 묶이지 않은 첫 이름이 크레이트 루트의 아이템일 수 있는가 — 2015 판(`use` 경로가
+    /// 크레이트 기준이다)이거나 `from`이 크레이트 루트일 때만이다.
+    ///
+    /// 2018 판 이후 하위 모듈의 `use facade::Ping;`에서 `facade`는 그 모듈의 이름이 아니면 외부 크레이트다 — 루트에
+    /// `mod facade {}`가 있어도 그렇다. 루트로 넘어가면 그 경로는 빈 루트 모듈에서 끝나 재노출을 제공한 의존
+    /// `facade`를 쓴 증거가 사라졌고(deps가 unused로 냈다), 루트 모듈에 같은 이름이 있으면 거짓 간선이 됐다.
+    fn use_root_fallback(&self, from: &str) -> bool {
+        let root = crate_of(from);
+        from == root || self.edition_2015.contains(&root)
+    }
+
     /// 경로 `segs`가 들어서는 다른 워크스페이스 크레이트 — 해석한 대상 `targets` 가운데 그 크레이트 밖의 정점이
     /// 있을 때만이다. `facade::ping()`의 대상은 정의 위치(`corelib::ping`)로 정규화되므로, 대상만 보면 재노출을
     /// 제공한 직접 의존 `facade`를 쓴 증거가 사라진다(deps가 그 의존을 unused로 냈고, 안내대로 지우면 빌드가
@@ -917,7 +946,10 @@ impl ModTree {
     ) -> PerNs<Vec<UseTarget>> {
         let mut out: PerNs<Vec<UseTarget>> = PerNs::default();
         if let Some((last, prefix)) = segs.split_last().filter(|(_, p)| !p.is_empty()) {
-            for owner in self.resolve_want(from, prefix, dep_crates, Want::Prefer(Ns::Type), true) {
+            let fallback = self.use_root_fallback(from);
+            for owner in
+                self.resolve_want(from, prefix, dep_crates, Want::Prefer(Ns::Type), fallback)
+            {
                 if dep_crates.external.contains(owner.target.as_str()) {
                     continue;
                 }
@@ -952,7 +984,13 @@ impl ModTree {
             return out;
         }
         let all: Vec<UseTarget> = self
-            .resolve_want(from, segs, dep_crates, Want::Any, true)
+            .resolve_want(
+                from,
+                segs,
+                dep_crates,
+                Want::Any,
+                self.use_root_fallback(from),
+            )
             .into_iter()
             .map(|r| UseTarget {
                 target: Some(r.target),
@@ -1225,6 +1263,7 @@ pub fn collect_submodules(
             file: &file,
             cfg: None,
             inline,
+            dir: None,
         })
         .collect();
     collect_target_submodules(None, &decls, parent_path, tree, conditional_count)
@@ -1240,6 +1279,53 @@ pub(crate) struct ModDecl<'a> {
     pub cfg: Option<&'a str>,
     /// 인라인 `mod` 본문의 아이템인가 — 파일 선언과 인라인 선언이 섞인 부모에서 기준 디렉터리를 고른다.
     pub inline: bool,
+    /// 아이템이 놓인 인라인 본문의 실효 디렉터리 — 같은 이름의 인라인 선언이 여럿일 때만 있다
+    /// ([`inline_mod_dir`]). `#[cfg(test)] #[path = "fake"] mod api { pub mod child; }` 옆 `#[cfg(not(test))]
+    /// #[path = "real"] mod api { pub mod child; }`의 자식은 `fake/child.rs`와 `real/child.rs`다 — 모듈 정점의
+    /// 디렉터리([`Module::dir`]) 하나만 쓰면 두 본문이 먼저 적힌 선언의 파일을 읽어, 다른 빌드의 하위 트리가
+    /// 사라지고 결과가 선언 순서를 따랐다.
+    pub dir: Option<&'a Path>,
+}
+
+/// `mod` 선언의 `#[path = "..."]` 값. NameValue 메타다 — `parse_args`는 `#[path("...")]` 문법만 받으므로 값은
+/// `nv.value`에서 읽는다.
+fn path_attr_of(m: &syn::ItemMod) -> Option<String> {
+    m.attrs
+        .iter()
+        .find(|a| a.path().is_ident("path"))
+        .and_then(|a| match &a.meta {
+            syn::Meta::NameValue(nv) => match &nv.value {
+                syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(s),
+                    ..
+                }) => Some(s.value()),
+                _ => None,
+            },
+            _ => None,
+        })
+}
+
+/// 모듈 `parent_path`의 묶음에 놓인 인라인 선언 `decl`의 실효 디렉터리 — 그 본문에 선언된 자식의 기준이다.
+/// [`collect_target_submodules`]가 정점에 적는 디렉터리와 같은 규칙이되 선언마다 따로 낸다. 인라인 `mod`가 아니면
+/// `None`이다.
+pub(crate) fn inline_mod_dir(
+    tree: &ModTree,
+    parent_path: &str,
+    decl: &ModDecl<'_>,
+) -> Option<PathBuf> {
+    let syn::Item::Mod(m) = decl.item else {
+        return None;
+    };
+    m.content.as_ref()?;
+    tree.modules.get(parent_path)?;
+    // 크레이트 루트에 놓인 선언은 그 선언이 든 루트 파일이 기준이다.
+    let (path_base, child_base, _) =
+        ChildBases::of(tree, parent_path, Some(decl.file)).for_decl(decl);
+    let name = m.ident.to_string();
+    Some(match path_attr_of(m) {
+        Some(p) => path_base.join(p),
+        None => child_base.join(name.strip_prefix("r#").unwrap_or(&name)),
+    })
 }
 
 /// 부모 모듈이 자식 선언에 주는 기준 — (`#[path]` 자식의 기준 디렉터리, 일반 자식의 기준 디렉터리, 선언 파일).
@@ -1273,6 +1359,14 @@ impl ChildBases {
     /// 조상의 세그먼트(이름 또는 `#[path]` 오버라이드)가 이미 누적돼
     /// 있다.
     fn for_decl(&self, decl: &ModDecl<'_>) -> (PathBuf, PathBuf, PathBuf) {
+        if let Some(dir) = decl.dir {
+            // 갈린 인라인 선언의 본문 — 그 선언의 디렉터리가 기준이다.
+            return (
+                dir.to_path_buf(),
+                dir.to_path_buf(),
+                decl.file.to_path_buf(),
+            );
+        }
         if let Some(root) = &self.root {
             // 병합 루트의 대표 파일은 lib일 수 있다. 현재 타깃의 mod 선언은
             // 실제 루트 파일의 디렉터리를 기준으로 읽어야 하며 파일명은 임의여도 된다.
@@ -1331,24 +1425,8 @@ pub(crate) fn collect_target_submodules(
         // 갈린 선언의 묶음에 놓인 자식은 그 선언의 조건을 물려받는다 — 부모 정점의 조건은 비어 있어(선언마다
         // 다르다) 자식이 잃으면 테스트 선언에만 있는 하위 트리가 조건 없는 코드로 읽힌다.
         let cfg = with_import_cfg(&cfg_of(&m.attrs), &decl.cfg.map(str::to_string));
-        // `#[path = "..."]`는 NameValue 메타다 — `parse_args`는
-        // `#[path("...")]` 문법만 받으므로 값은 nv.value에서 읽는다.
-        // 인라인 모듈에도 달 수 있고, 그 값은 자식의 기준 디렉터리를
-        // 덮어쓴다.
-        let path_attr = m
-            .attrs
-            .iter()
-            .find(|a| a.path().is_ident("path"))
-            .and_then(|a| match &a.meta {
-                syn::Meta::NameValue(nv) => match &nv.value {
-                    syn::Expr::Lit(syn::ExprLit {
-                        lit: syn::Lit::Str(s),
-                        ..
-                    }) => Some(s.value()),
-                    _ => None,
-                },
-                _ => None,
-            });
+        // `#[path]`는 인라인 모듈에도 달 수 있고, 그 값은 자식의 기준 디렉터리를 덮어쓴다.
+        let path_attr = path_attr_of(m);
         let resolved = if m.content.is_some() {
             // 인라인 모듈 — 같은 파일. `#[path]`는 자식의 기준
             // 디렉터리 세그먼트를 덮어쓴다.
@@ -1822,7 +1900,7 @@ fn fill_imports_from(
             // 대상 경로가 `#[cfg]`로 갈린 대안 임포트를 지나면 대안마다 들인다(조건은 글롭의 것과 거쳐 온 임포트의
             // 것을 함께). 우선 순위가 낮은 대안부터 심어, 대상 하나를 고르는 해석의 대상이 칸의 첫 원소가 된다.
             for full in resolver
-                .resolve_all(path, &clean, dep_crates, Some(Ns::Type))
+                .resolve_all_use(path, &clean, dep_crates, Some(Ns::Type))
                 .into_iter()
                 .rev()
             {
@@ -3159,17 +3237,18 @@ mod tests {
 
     /// 다시 쌓기 상한 안에서 거둔 대상이 다 지워지지 않으면 그렇게 남은 모듈 수를 [`ModTree::stale_import_modules`]에
     /// 남긴다 — 재노출 사슬(`w1`·`w2`·`w3`)은 한 번에 한 고리씩 깨끗해지므로 상한 한 번으로는 남고, 기본 상한으로는
-    /// 0이다.
+    /// 0이다. 이른 대상은 글롭이 펼쳐지기 전에 같은 워크스페이스의 다른 크레이트 루트 `foo`로 넘어간 것이다 — 2018 판
+    /// 이후 하위 모듈의 `use` 경로는 제 크레이트 루트로는 넘어가지 않는다([`ModTree::use_root_fallback`]).
     #[test]
     fn stale_import_modules_counts_what_the_rebuild_limit_left() {
         let modules: &[(&str, &str)] = &[
             (
                 "c",
-                "mod x {} mod y {} mod foo {} mod real {} mod z {} mod w1 {} mod w2 {} mod w3 {}",
+                "mod x {} mod y {} mod real {} mod z {} mod w1 {} mod w2 {} mod w3 {}",
             ),
             ("c::x", "pub use crate::z::*; pub use crate::y::*;"),
             ("c::y", "pub use crate::x::*;"),
-            ("c::foo", "pub fn bar() {}"),
+            ("foo", "pub fn bar() {}"),
             ("c::real", "pub mod foo {}"),
             ("c::real::foo", "pub fn bar() {}"),
             ("c::z", "use crate::real::*; pub use foo::bar;"),

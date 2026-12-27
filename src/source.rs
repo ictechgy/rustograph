@@ -2103,14 +2103,7 @@ fn grow_tree(found: &mut InputTree, root_path: &str, root_file: &Path) -> Result
         // 묶음마다의 파일·조건·형태를 아이템과 함께 넘긴다 — 갈린 선언 아래의 자식이 제 묶음의 것을 물려받는다.
         let decls: Vec<modtree::ModDecl<'_>> = groups
             .iter()
-            .flat_map(|g| {
-                g.items.iter().map(move |item| modtree::ModDecl {
-                    item,
-                    file: &g.file,
-                    cfg: g.cfg.as_deref(),
-                    inline: g.inline,
-                })
-            })
+            .flat_map(|g| g.items.iter().map(move |item| g.decl(item)))
             .collect();
         for sub in modtree::collect_target_submodules(
             Some(&root_file),
@@ -2238,12 +2231,34 @@ struct ItemGroup {
     cfg: Option<String>,
     /// 인라인 `mod` 본문인가 — 파일 선언과 인라인 선언이 섞인 모듈에서 자식의 기준 디렉터리를 가른다.
     inline: bool,
+    /// 같은 이름의 인라인 선언이 여럿일 때 이 본문의 실효 디렉터리([`modtree::ModDecl::dir`]) — 그런 본문 안의
+    /// 인라인 모듈도 물려받는다. 선언이 하나뿐이면 `None`이고 모듈 정점의 디렉터리를 쓴다.
+    dir: Option<PathBuf>,
+}
+
+impl ItemGroup {
+    /// 이 묶음에 놓인 아이템 `item`을 선언으로 본다.
+    fn decl<'a>(&'a self, item: &'a syn::Item) -> modtree::ModDecl<'a> {
+        modtree::ModDecl {
+            item,
+            file: &self.file,
+            cfg: self.cfg.as_deref(),
+            inline: self.inline,
+            dir: self.dir.as_deref(),
+        }
+    }
 }
 
 /// 파일 선언과 인라인 선언이 섞인 모듈 `path`(이름 `name`)의 인라인 본문들 — 부모의 묶음마다 찾는다. 그 모듈은
-/// 갈린 선언이니 본문은 늘 제 선언의 조건을 물려받는다.
-fn inline_bodies(parent_groups: &[ItemGroup], name: &str) -> Vec<ItemGroup> {
+/// 갈린 선언이니 본문은 늘 제 선언의 조건을 물려받는다. 인라인 본문이 여럿이면 본문마다 제 디렉터리를 싣는다.
+fn inline_bodies(
+    tree: &ModTree,
+    parent: &str,
+    parent_groups: &[ItemGroup],
+    name: &str,
+) -> Vec<ItemGroup> {
     let mut out = Vec::new();
+    let mut dirs = Vec::new();
     for group in parent_groups {
         for it in group.items {
             let syn::Item::Mod(m) = it else { continue };
@@ -2251,13 +2266,24 @@ fn inline_bodies(parent_groups: &[ItemGroup], name: &str) -> Vec<ItemGroup> {
                 continue;
             };
             if m.ident == name {
+                dirs.push((
+                    modtree::inline_mod_dir(tree, parent, &group.decl(it)),
+                    group.dir.is_some(),
+                ));
                 out.push(ItemGroup {
                     file: group.file.clone(),
                     items: content,
                     cfg: modtree::with_import_cfg(&modtree::cfg_of(&m.attrs), &group.cfg),
                     inline: true,
+                    dir: None,
                 });
             }
+        }
+    }
+    let split = out.len() > 1;
+    for (group, (dir, inherited)) in out.iter_mut().zip(dirs) {
+        if split || inherited {
+            group.dir = dir;
         }
     }
     out
@@ -2277,6 +2303,7 @@ fn module_groups(tree: &ModTree, arena: &Arena, path: &str) -> Option<Vec<ItemGr
                     items: arena.get(f).copied()?,
                     cfg: module.file_cfgs.get(f).cloned().flatten(),
                     inline: false,
+                    dir: None,
                 })
             })
             .collect();
@@ -2284,7 +2311,7 @@ fn module_groups(tree: &ModTree, arena: &Arena, path: &str) -> Option<Vec<ItemGr
         if module.inline_dir.is_some() {
             let (parent, name) = path.rsplit_once("::")?;
             let parent_groups = module_groups(tree, arena, parent).unwrap_or_default();
-            groups.extend(inline_bodies(&parent_groups, name));
+            groups.extend(inline_bodies(tree, parent, &parent_groups, name));
         }
         return Some(groups);
     }
@@ -2306,14 +2333,17 @@ fn module_groups(tree: &ModTree, arena: &Arena, path: &str) -> Option<Vec<ItemGr
             items: arena.get(&module.file).copied()?,
             cfg: None,
             inline: !top_module.file_module,
+            dir: None,
         }]
     } else {
         module_groups(tree, arena, &top)?
     };
     // 파일 루트에서 목표까지 인라인 mod 본문을 따라 내려간다 — 같은 이름의 선언이 여럿이면 모두 따른다.
     let rel = path.strip_prefix(&format!("{top}::"))?;
+    let mut parent = top.clone();
     for seg in rel.split("::") {
-        let mut next: Vec<(ItemGroup, Option<String>)> = Vec::new();
+        // 본문마다 (묶음, 그 선언의 조건, 그 선언의 디렉터리 — 갈린 선언이거나 갈린 조상 아래일 때 쓴다).
+        let mut next: Vec<(ItemGroup, Option<String>, Option<PathBuf>)> = Vec::new();
         for group in &current {
             for it in group.items {
                 let syn::Item::Mod(m) = it else { continue };
@@ -2326,24 +2356,36 @@ fn module_groups(tree: &ModTree, arena: &Arena, path: &str) -> Option<Vec<ItemGr
                         items: content,
                         cfg: group.cfg.clone(),
                         inline: true,
+                        dir: None,
                     };
-                    next.push((inner, modtree::cfg_of(&m.attrs)));
+                    let dir = modtree::inline_mod_dir(tree, &parent, &group.decl(it));
+                    next.push((inner, modtree::cfg_of(&m.attrs), dir));
+                    if group.dir.is_some() {
+                        // 갈린 조상의 본문 안이다 — 선언이 하나여도 조상의 디렉터리를 잇는다.
+                        if let Some((last, _, dir)) = next.last_mut() {
+                            last.dir = dir.take();
+                        }
+                    }
                 }
             }
         }
         let split = next.len() > 1;
         current = next
             .into_iter()
-            .map(|(mut group, own)| {
+            .map(|(mut group, own, dir)| {
                 if let Some(own) = own.filter(|_| split) {
                     group.cfg = Some(match group.cfg {
                         Some(outer) => format!("all({outer} , {own})"),
                         None => own,
                     });
                 }
+                if split && group.dir.is_none() {
+                    group.dir = dir;
+                }
                 group
             })
             .collect();
+        parent = format!("{parent}::{seg}");
         if current.is_empty() {
             return None;
         }

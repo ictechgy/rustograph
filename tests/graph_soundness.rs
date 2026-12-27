@@ -741,6 +741,27 @@ fn reexporting_dependency_counts_as_used() {
             "facadetraitgroup",
             "fn main() { use facade::{Ping as _}; 1u8.ping() }\n",
         ),
+        // 2018 판 이후 하위 모듈의 `use facade::..`는 루트에 같은 이름의 모듈이 있어도 외부 크레이트다.
+        (
+            "facaderootblock",
+            "mod facade {}\nmod m { pub fn go() { use facade::Ping as _; 1u8.ping() } }\nfn main() { m::go() }\n",
+        ),
+        (
+            "facaderootuse",
+            "mod facade {}\nmod m { use facade::Ping as _; pub fn go() { 1u8.ping() } }\nfn main() { m::go() }\n",
+        ),
+        (
+            "facaderootfn",
+            "mod facade { pub fn ping() {} }\nmod m { pub fn go() { use facade::ping; ping() } }\nfn main() { m::go() }\n",
+        ),
+        (
+            "facaderootglob",
+            "mod facade { pub fn ping() {} }\nmod m { use facade::*; pub fn go() { ping() } }\nfn main() { m::go() }\n",
+        ),
+        (
+            "facaderootblockglob",
+            "mod facade { pub fn ping() {} }\nmod m { pub fn go() { use facade::*; ping() } }\nfn main() { m::go() }\n",
+        ),
     ] {
         let root = std::env::temp_dir().join(format!(
             "rustograph-graph-soundness-{tag}-{}",
@@ -804,6 +825,26 @@ fn reexporting_dependency_counts_as_used() {
                 .any(|e| e.to == "facade" && !e.tentative && e.kind != EdgeKind::Depends),
             "{tag}"
         );
+        // 루트의 같은 이름 모듈 안으로는 간선이 가지 않는다 — 그 안의 `ping`은 불리지 않는다.
+        assert!(
+            !doc.edges.iter().any(|e| e.to.starts_with("app::facade")
+                && e.from.starts_with("app::m")
+                && e.kind != EdgeKind::Contains),
+            "{tag}: {:?}",
+            doc.edges
+                .iter()
+                .filter(|e| e.to.starts_with("app::facade"))
+                .collect::<Vec<_>>()
+        );
+        if tag.starts_with("facaderoot") && main.contains("ping()") && !main.contains("1u8") {
+            assert!(
+                doc.edges
+                    .iter()
+                    .any(|e| e.from == "app::m::go" && e.to == "corelib::ping" && !e.tentative),
+                "{tag}"
+            );
+            assert!(dead_ids(&doc).contains(&"app::facade::ping".to_string()), "{tag}");
+        }
     }
 }
 
@@ -1096,6 +1137,172 @@ fn cfg_split_block_globs_keep_every_candidate() {
     );
 }
 
+/// 글롭이 들이는 이름은 그 모듈의 선언이 있는 빌드에만 있다 — `mod mock { #[cfg(test)] pub fn run() {} }`를
+/// 조건 없는 `use crate::mock::*;`로 들여도 일반 빌드의 `run()`은 바깥의 `run`이다. 글롭의 조건만 보면 실제로
+/// 도는 바깥 `run`이 미도달이 됐다. 조건 없는 선언이 함께 있으면 글롭이 모든 빌드를 덮는다.
+#[test]
+fn glob_members_shadow_only_under_their_own_cfg() {
+    for (tag, first, second) in [
+        (
+            "globgate",
+            "mod mock { #[cfg(test)] pub fn run() {} }",
+            "fn run() {}",
+        ),
+        (
+            "globgaterev",
+            "fn run() {}",
+            "mod mock { #[cfg(test)] pub fn run() {} }",
+        ),
+    ] {
+        let doc = harvest(
+            tag,
+            &format!("{first}\n{second}\nfn main() {{ use crate::mock::*; run(); }}\n"),
+        );
+        let main = format!("{tag}::main");
+        assert_eq!(
+            firm(&doc, &main, &format!("{tag}::run"), EdgeKind::Call),
+            [Some("not (test)".to_string())],
+            "{tag}"
+        );
+        assert_eq!(
+            firm(&doc, &main, &format!("{tag}::mock::run"), EdgeKind::Call),
+            [Some("test".to_string())],
+            "{tag}"
+        );
+        // 테스트 전용 `mock::run`은 테스트를 뺀 그래프에 없고, 바깥의 `run`은 살아 있다.
+        assert_eq!(dead_ids_without_tests(&doc), Vec::<String>::new(), "{tag}");
+    }
+
+    // 글롭 자신의 조건과 멤버의 조건은 함께 성립해야 한다.
+    let doc = harvest(
+        "globgateboth",
+        "mod mock { #[cfg(test)] pub fn run() {} }\nfn run() {}\n\
+         fn main() { #[cfg(unix)] use crate::mock::*; run(); }\n",
+    );
+    assert_eq!(
+        firm(
+            &doc,
+            "globgateboth::main",
+            "globgateboth::mock::run",
+            EdgeKind::Call
+        ),
+        [Some("all(test , unix)".to_string())]
+    );
+    assert!(any_edge(&doc, "globgateboth::main", "globgateboth::run"));
+
+    // 조건 없는 멤버는 그대로 혼자 대상이다.
+    let doc = harvest(
+        "globplain",
+        "mod prod { pub fn run() {} }\nfn run() {}\nfn main() { use crate::prod::*; run(); }\n",
+    );
+    assert_eq!(
+        firm(
+            &doc,
+            "globplain::main",
+            "globplain::prod::run",
+            EdgeKind::Call
+        ),
+        [None]
+    );
+    assert!(!any_edge(&doc, "globplain::main", "globplain::run"));
+}
+
+/// 블록의 `use`·아이템과 지역 묶음은 더 안쪽 것이 이긴다 — `let run = || {}; { use crate::prod::run; run(); }`의
+/// 호출은 `prod::run`이다. 지역 묶음을 늘 먼저 보면 안쪽 블록이 들인 함수가 미도달이 됐다. 같은 블록의 앞선
+/// `let`과 더 안쪽의 묶음(클로저·중첩 함수의 매개변수)은 여전히 `use`를 가린다.
+#[test]
+fn inner_block_imports_shadow_outer_locals() {
+    let mods = "mod prod { pub fn run() {} }\nmod mock { pub fn run() {} }\nfn noop() {}\n";
+    for (tag, body) in [
+        (
+            "nearlet",
+            "fn main() { let run = || {}; { use crate::prod::run; run(); } run(); }",
+        ),
+        (
+            "nearparam",
+            "fn call(run: fn()) { use crate::prod::run; run(); }\nfn main() { call(noop); }",
+        ),
+        (
+            "neararm",
+            "fn main() { match noop { run => { use crate::prod::run; run(); } } }",
+        ),
+        (
+            "nearclosure",
+            "fn main() { let f = |run: fn()| { use crate::prod::run; run(); }; f(noop); }",
+        ),
+        (
+            "nearitem",
+            "fn main() { fn run() {} { use crate::prod::run; run(); } run(); }",
+        ),
+        (
+            "nearglob",
+            "fn main() { let run = || {}; { use crate::prod::*; run(); } }",
+        ),
+    ] {
+        let doc = harvest(tag, &format!("{mods}{body}\n"));
+        let owner = if tag == "nearparam" { "call" } else { "main" };
+        assert_eq!(
+            firm(
+                &doc,
+                &format!("{tag}::{owner}"),
+                &format!("{tag}::prod::run"),
+                EdgeKind::Call
+            ),
+            [None],
+            "{tag}"
+        );
+        assert!(
+            !dead_ids(&doc).contains(&format!("{tag}::prod::run")),
+            "{tag}"
+        );
+    }
+
+    for (tag, body) in [
+        // 같은 블록의 앞선 `let`.
+        (
+            "farsame",
+            "fn main() { use crate::prod::run; let run = || {}; run(); }",
+        ),
+        // 더 안쪽 블록의 `let`.
+        (
+            "farinner",
+            "fn main() { use crate::prod::run; { let run = || {}; run(); } }",
+        ),
+        // 클로저와 중첩 함수의 매개변수.
+        (
+            "farclosure",
+            "fn main() { use crate::prod::run; let f = |run: fn()| run(); f(noop); }",
+        ),
+        (
+            "farnested",
+            "fn main() { use crate::prod::run; fn inner(run: fn()) { run(); } inner(noop); }",
+        ),
+    ] {
+        let doc = harvest(tag, &format!("{mods}{body}\n"));
+        assert!(
+            !any_edge(&doc, &format!("{tag}::main"), &format!("{tag}::prod::run")),
+            "{tag}"
+        );
+    }
+
+    // 안쪽의 조건부 `use`가 꺼진 빌드에서는 지역 묶음이다 — 모듈의 같은 이름으로 넘어가지 않는다.
+    let doc = harvest(
+        "nearcond",
+        "mod mock { pub fn run() {} }\nfn run() {}\n\
+         fn main() { let run = || {}; { #[cfg(test)] use crate::mock::run; run(); } }\n",
+    );
+    assert_eq!(
+        firm(
+            &doc,
+            "nearcond::main",
+            "nearcond::mock::run",
+            EdgeKind::Call
+        ),
+        [Some("test".to_string())]
+    );
+    assert!(!any_edge(&doc, "nearcond::main", "nearcond::run"));
+}
+
 /// 블록 안의 조건부 아이템도 그 조건에서만 모듈의 같은 이름을 가린다 — `#[cfg(test)] fn run() {}`가 있는
 /// 블록의 `run()`은 일반 빌드에서 모듈의 `run`이다. 조건 없는 지역 아이템은 여전히 혼자 대상이다.
 #[test]
@@ -1221,5 +1428,66 @@ fn cfg_split_module_items_do_not_shadow_the_other_declarations_imports() {
             assert_eq!(dead_ids_without_tests(&doc), Vec::<String>::new(), "{tag}");
             assert_eq!(dead_ids(&doc), Vec::<String>::new(), "{tag}");
         }
+    }
+}
+
+/// 인라인으로 갈린 선언도 저마다의 디렉터리에서 자식을 읽는다 — `#[cfg(test)] #[path = "fake"] mod api { pub mod
+/// child; }` 옆 `#[cfg(not(test))] #[path = "real"] mod api { pub mod child; }`의 자식은 `fake/child.rs`와
+/// `real/child.rs`다. 모듈 정점의 디렉터리 하나만 쓰면 두 본문이 먼저 적힌 선언의 파일을 읽어, 일반 빌드가 부르는
+/// `real` 쪽 하위 트리가 사라지고 결과가 선언 순서를 따랐다. 갈린 본문 안의 인라인 모듈도 그 디렉터리를 잇는다.
+#[test]
+fn children_of_cfg_split_inline_modules_load_from_their_own_directory() {
+    let fake = "#[cfg(test)]\n#[path = \"fake\"]\nmod api { pub mod child; pub mod nest { pub mod leaf; } }\n";
+    let real = "#[cfg(not(test))]\n#[path = \"real\"]\nmod api { pub mod child; pub mod nest { pub mod leaf; } }\n";
+    let rest = "fn live() {}\nfn main() { api::child::run(); api::nest::leaf::run() }\n";
+    for (tag, first, second) in [("inlinechild", fake, real), ("inlinechildrev", real, fake)] {
+        let manifest =
+            format!("[package]\nname='{tag}'\nversion='0.1.0'\nedition='2021'\n[workspace]\n");
+        let doc = harvest_files(
+            tag,
+            &[
+                ("Cargo.toml", &manifest),
+                ("src/main.rs", &format!("{first}{second}{rest}")),
+                ("src/fake/child.rs", "pub fn run() {}\n"),
+                ("src/fake/nest/leaf.rs", "pub fn run() {}\n"),
+                (
+                    "src/real/child.rs",
+                    "pub mod deep;\npub fn run() { deep::go() }\n",
+                ),
+                ("src/real/child/deep.rs", "pub fn go() { crate::live() }\n"),
+                ("src/real/nest/leaf.rs", "pub fn run() { crate::live() }\n"),
+            ],
+        );
+        assert_eq!(dead_ids_without_tests(&doc), Vec::<String>::new(), "{tag}");
+        assert_eq!(dead_ids(&doc), Vec::<String>::new(), "{tag}");
+        for (module, file) in [("child", "child.rs"), ("nest::leaf", "nest/leaf.rs")] {
+            let mut runs: Vec<_> = doc
+                .vertices
+                .iter()
+                .filter(|v| {
+                    v.id.starts_with(&format!("{tag}::api::{module}::")) && v.id.ends_with("::run")
+                })
+                .map(|v| (v.cfg.clone(), v.position.clone().unwrap_or_default()))
+                .collect();
+            runs.sort();
+            assert_eq!(runs.len(), 2, "{tag}: {runs:?}");
+            assert_eq!(runs[0].0.as_deref(), Some("not (test)"), "{tag}");
+            assert!(
+                runs[0].1.contains(&format!("real/{file}")),
+                "{tag}: {runs:?}"
+            );
+            assert_eq!(runs[1].0.as_deref(), Some("test"), "{tag}");
+            assert!(
+                runs[1].1.contains(&format!("fake/{file}")),
+                "{tag}: {runs:?}"
+            );
+        }
+        assert!(
+            !doc.limitations
+                .iter()
+                .any(|l| l.contains("orphan") || l.contains("no file")),
+            "{tag}: {:?}",
+            doc.limitations
+        );
     }
 }

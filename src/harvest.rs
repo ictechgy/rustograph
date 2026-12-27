@@ -7,7 +7,9 @@
 
 use crate::fanout::{self, Fanned};
 use crate::graph::{Edge, EdgeKind, Kind, Vertex};
-use crate::modtree::{cfg_of, crate_of, with_import_cfg, DepCrates, ModTree, Ns, Resolved};
+use crate::modtree::{
+    cfg_contradicts, cfg_of, crate_of, with_import_cfg, DepCrates, ModTree, Ns, Resolved,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use syn::parse::Parser;
@@ -1950,7 +1952,10 @@ impl BodyVisitor<'_> {
 
     /// 블록의 `use`·아이템을 미리 모아 겹으로 쌓는다(뒤에 적힌 것도 블록 전체에서 보인다).
     fn push_block_items<'s>(&mut self, stmts: impl IntoIterator<Item = &'s syn::Stmt>) {
-        let mut frame = BlockItems::default();
+        let mut frame = BlockItems {
+            locals: self.scopes.top(),
+            ..BlockItems::default()
+        };
         for stmt in stmts {
             if let syn::Stmt::Item(item) = stmt {
                 frame.add(item);
@@ -1963,7 +1968,7 @@ impl BodyVisitor<'_> {
         for leaf in std::mem::take(&mut frame.leaves) {
             let found = self
                 .tree
-                .resolve_all(self.module, &leaf.path, self.dep_crates, None);
+                .resolve_all_use(self.module, &leaf.path, self.dep_crates, None);
             let targets = found.iter().map(|to| to.target.as_str());
             let entry = self
                 .tree
@@ -1994,7 +1999,21 @@ impl BodyVisitor<'_> {
     /// 한 겹의 후보가 모든 빌드를 덮지 못하면 남은 조건으로 바깥 겹을 이어 찾는다 — `use crate::prod::run;
     /// { #[cfg(test)] use crate::mock::run; run(); }`의 일반 빌드는 바깥 블록의 `prod::run`이다. 안쪽 겹에서
     /// 곧장 모듈로 넘어가면 바깥 블록의 `use`가 사라졌다. 글롭과 조건부 지역 아이템도 같은 규칙이다.
-    fn resolve_block_item(&self, segs: &[String], ns: Option<Ns>) -> Option<BlockHit> {
+    ///
+    /// `floor`는 같은 이름의 지역 묶음(`let`·매개변수)이 있는 겹의 깊이다 — 그 겹과 그 바깥의 블록은 지역 묶음에
+    /// 가려 보지 않고, 더 안쪽 블록의 `use`만 그 묶음을 가린다(`let run = || {}; { use crate::prod::run; run(); }`의
+    /// 호출은 `prod::run`이다). 지역 묶음을 늘 먼저 보면 안쪽 `use`의 대상이 미도달이 됐다. 남은 빌드의 대상이
+    /// 지역 묶음이나 정점 없는 블록 아이템이면 [`BlockHit::local`]이다.
+    ///
+    /// 글롭이 들이는 이름은 그 모듈의 선언이 있는 빌드에만 있다 — `mod mock { #[cfg(test)] pub fn run() {} }`의
+    /// `use crate::mock::*;`는 일반 빌드에서 `run`을 내지 않으니 바깥의 `run`이 대상이다. 글롭의 조건만 보면 조건
+    /// 없는 글롭이 모든 빌드를 덮는다고 읽혀 바깥의 `run`이 사라졌다.
+    fn resolve_block_item(
+        &self,
+        segs: &[String],
+        ns: Option<Ns>,
+        floor: Option<usize>,
+    ) -> Option<BlockHit> {
         let first = segs.first()?;
         let single = segs.len() == 1;
         let mut hit = BlockHit::default();
@@ -2002,6 +2021,9 @@ impl BodyVisitor<'_> {
         let mut bound = false;
         let mut remaining: Option<String> = None;
         for frame in self.block_items.iter().rev() {
+            if floor.is_some_and(|local| frame.locals <= local) {
+                break;
+            }
             let named = |unconditional: &BTreeSet<String>,
                          conditional: &BTreeMap<String, Vec<String>>|
              -> (bool, Vec<String>) {
@@ -2022,6 +2044,7 @@ impl BodyVisitor<'_> {
                 (true, None) => (value || ty, [value_if, type_if].concat()),
             };
             if local {
+                hit.local = true;
                 return Some(hit);
             }
             // 조건부 지역 아이템(`#[cfg(test)] fn run() {}`)은 그 조건에서만 가린다.
@@ -2045,19 +2068,36 @@ impl BodyVisitor<'_> {
             }
             // 명시 `use`가 꺼진 빌드에서는 같은 겹의 글롭이 그 이름을 낸다.
             let explicit_off = with_import_cfg(&remaining, &off.all_off);
+            let member_ns = if single { ns } else { Some(Ns::Type) };
             for glob in &frame.globs {
                 let mut full = glob.path.clone();
                 full.extend(segs.iter().cloned());
-                let via = with_import_cfg(&glob.cfg, &explicit_off);
-                if self.block_candidates(&full, ns, &via, &mut hit) {
-                    bound = true;
-                    off.add(&glob.cfg);
+                // 바깥에 지역 묶음이 있으면, 안을 볼 수 없는 외부 크레이트의 글롭이 그 이름을 낸다고 보지 않는다 —
+                // `fn f(x: u8) { use dep::*; x }`의 `x`는 매개변수다.
+                if floor.is_some() && self.only_external(&full, ns) {
+                    continue;
+                }
+                for gate in self.glob_member_gates(&glob.path, first, member_ns) {
+                    let present = with_import_cfg(&glob.cfg, &gate);
+                    if present.as_deref().is_some_and(|c| cfg_contradicts([c])) {
+                        continue;
+                    }
+                    let via = with_import_cfg(&present, &explicit_off);
+                    if self.block_candidates(&full, ns, &via, &mut hit) {
+                        bound = true;
+                        off.add(&present);
+                    }
                 }
             }
             if off.unconditional {
                 return Some(hit);
             }
             remaining = with_import_cfg(&remaining, &off.all_off);
+        }
+        if floor.is_some() {
+            // 안쪽 블록의 후보가 모두 꺼지는 빌드에서는 지역 묶음이다 — 모듈로 넘어가지 않는다.
+            hit.local = true;
+            return Some(hit);
         }
         if !bound {
             return None;
@@ -2083,6 +2123,61 @@ impl BodyVisitor<'_> {
         Some(hit)
     }
 
+    /// 경로의 대상이 모두 안을 볼 수 없는 외부 크레이트 정점인가 — 대상이 없어도 false다.
+    fn only_external(&self, full: &[String], ns: Option<Ns>) -> bool {
+        let found = self
+            .tree
+            .resolve_all_use(self.module, full, self.dep_crates, ns);
+        !found.is_empty()
+            && found
+                .iter()
+                .all(|to| self.dep_crates.external.contains(to.target.as_str()))
+    }
+
+    /// 글롭 `glob::*`이 들이는 이름 `name`이 그 모듈에 있는 조건들 — 조건 없이 있으면(또는 알 수 없으면)
+    /// `[None]`이다. 그 모듈의 선언이 모두 `#[cfg]`를 달았을 때만([`crate::modtree::Module::cfg_gated`]) 선언마다의
+    /// 조건을 낸다. 재노출로 들어온 이름의 조건은 해석 결과가 따로 싣는다.
+    fn glob_member_gates(
+        &self,
+        glob: &[String],
+        name: &str,
+        ns: Option<Ns>,
+    ) -> Vec<Option<String>> {
+        let owners = self
+            .tree
+            .resolve_all_use(self.module, glob, self.dep_crates, Some(Ns::Type));
+        let [owner] = owners.as_slice() else {
+            return vec![None];
+        };
+        let Some(module) = self.tree.modules.get(&owner.target) else {
+            return vec![None];
+        };
+        let spaces = match ns {
+            Some(space) => vec![space],
+            None => vec![Ns::Value, Ns::Type],
+        };
+        let mut gates = BTreeSet::new();
+        for space in spaces {
+            let declared = match space {
+                Ns::Value => module.value_items.contains(name),
+                Ns::Type => module.type_items.contains(name),
+                Ns::Macro => module.macro_items.contains(name),
+            };
+            if !declared {
+                continue;
+            }
+            match module.cfg_gated.get(name).and_then(|per| per.get(&space)) {
+                Some(conditions) => gates.extend(conditions.iter().cloned()),
+                None => return vec![None],
+            }
+        }
+        if gates.is_empty() {
+            vec![None]
+        } else {
+            gates.into_iter().map(Some).collect()
+        }
+    }
+
     /// 블록 `use`·글롭이 가리킨 전체 경로 `full`의 대상을 조건 `via` 아래 `hit`에 더한다. 대상은 정의 위치로
     /// 정규화되니 재노출을 제공한 크레이트를 쓴 증거도 같은 조건으로 남긴다. 반환: 대상이 있었는가.
     fn block_candidates(
@@ -2094,7 +2189,7 @@ impl BodyVisitor<'_> {
     ) -> bool {
         let mut found = self
             .tree
-            .resolve_all(self.module, full, self.dep_crates, ns);
+            .resolve_all_use(self.module, full, self.dep_crates, ns);
         if found.is_empty() {
             return false;
         }
@@ -2252,16 +2347,27 @@ impl BodyVisitor<'_> {
 
     /// [`Self::resolve`]·[`Self::resolve_in`]의 본체 — `ns`가 없으면 자리를 모른다.
     fn resolve_at(&mut self, segs: &[String], ns: Option<Ns>) -> Vec<Resolved> {
+        self.resolve_under(segs, ns, None).0
+    }
+
+    /// [`Self::resolve_at`]과 같되 같은 이름의 지역 묶음이 있는 겹의 깊이 `floor`를 받는다
+    /// ([`Self::resolve_block_item`]). 둘째 값은 남은 빌드의 대상이 지역 묶음이나 정점 없는 블록 아이템인가다.
+    fn resolve_under(
+        &mut self,
+        segs: &[String],
+        ns: Option<Ns>,
+        floor: Option<usize>,
+    ) -> (Vec<Resolved>, bool) {
         let substituted = self.self_ty.and_then(|ty| substitute_self(segs, ty));
         let segs = substituted.as_deref().unwrap_or(segs);
-        if let Some(hit) = self.resolve_block_item(segs, ns) {
+        if let Some(hit) = self.resolve_block_item(segs, ns, floor) {
             // 블록 `use`가 다른 크레이트의 재노출을 거쳤으면 그 크레이트를 쓴 것이다 — 모듈 `use`와 같다.
             if ns.is_some() {
                 for entry in hit.entries {
                     self.push(entry.target, &entry.cfg, EdgeKind::References);
                 }
             }
-            return hit.found;
+            return (hit.found, hit.local);
         }
         // 크레이트 루트로 넘어가기는 2015 판과, 자리를 모르는 이름(매크로 본문·인자 —
         // 추정 간선만 낸다)에만 남긴다. 2018 판 이후 `use`가 아닌 경로의 묶이지 않은 첫
@@ -2285,23 +2391,14 @@ impl BodyVisitor<'_> {
                 self.push(head, &None, EdgeKind::References);
             }
         }
-        found
-    }
-
-    /// 한 세그먼트 이름이 블록 안의 아이템인가(정점이 없어 간선도 없다).
-    fn block_local_item(&self, name: &str, ns: Option<Ns>) -> bool {
-        self.block_items.iter().rev().any(|frame| match ns {
-            Some(Ns::Value) => frame.values.contains(name),
-            Some(Ns::Type) => frame.types.contains(name),
-            Some(Ns::Macro) => frame.macros.contains(name),
-            None => frame.values.contains(name) || frame.types.contains(name),
-        })
+        (found, false)
     }
 
     /// 값 자리(표현식 경로·호출 대상·포맷 캡처)의 경로를 해석한다.
     ///
     /// rustc의 값 이름공간 규칙 두 가지를 지킨다. 단일 식별자가 지역
-    /// 묶음이거나 `self` 수신자면 아이템을 찾지 않는다(지역이 먼저다).
+    /// 묶음이거나 `self` 수신자면 아이템을 찾지 않는다(지역이 먼저다) — 다만
+    /// 그 묶음보다 안쪽 블록의 `use`·아이템은 묶음을 가린다.
     /// 해석 결과가 워크스페이스 모듈이면 버린다 — 모듈은 타입 이름공간에만
     /// 있어 값이 될 수 없으므로, 그런 해석은 지역 변수를 같은 이름의
     /// 모듈로 오독한 것이다. 외부 크레이트로 붕괴한 정점은 모듈 표에 없어
@@ -2327,12 +2424,18 @@ impl BodyVisitor<'_> {
         {
             return ValueRes::Local;
         }
+        let mut floor = None;
         if let [only] = segs {
-            if only == "self" || self.scopes.is_local(only) || self.block_local_item(only, ns) {
+            if only == "self" {
                 return ValueRes::Local;
             }
+            floor = self.scopes.depth_of(only);
         }
-        let mut found = self.resolve_at(segs, ns);
+        let (mut found, local) = self.resolve_under(segs, ns, floor);
+        // 가장 가까운 것이 지역 묶음이나 정점 없는 블록 아이템뿐이다.
+        if local && found.is_empty() {
+            return ValueRes::Local;
+        }
         // `#[cfg]`가 붙은 `let`이 묶은 이름 — 그 조건이 켜진 빌드에서는 지역이고, 꺼진
         // 빌드에서만 바깥 아이템이다.
         let conditional = match segs {
@@ -2542,6 +2645,8 @@ impl BodyVisitor<'_> {
             Body::Expr(e) => return self.visit_expr(e),
             Body::Stmts(stmts) => stmts,
         };
+        // 본문의 `let`은 매개변수와 다른 겹이다 — 본문의 `use`·아이템은 매개변수를 가리고, 앞선 `let`에는 가린다.
+        self.scopes.push();
         self.push_block_items(stmts.iter());
         for stmt in stmts {
             match stmt {
@@ -2559,6 +2664,7 @@ impl BodyVisitor<'_> {
             }
         }
         self.block_items.pop();
+        self.scopes.pop();
     }
 
     /// 최상위 `let` — else 블록, 초기식, 패턴 순으로 보고 이름을 매개변수 겹에 묶는다. else
@@ -2668,6 +2774,9 @@ struct BlockItems {
     /// `use`가 가리킨 경로 전부 — 이름을 묶지 않는 `as _`와 글롭의 앞부분도 든다. 겹을 쌓을 때 의존 증거를
     /// 남기고 비운다([`BodyVisitor::push_block_items`]).
     leaves: Vec<BlockUse>,
+    /// 이 블록의 `let`이 묶이는 지역 겹의 깊이([`locals::Scopes::top`]) — 그보다 얕은 겹의 지역 묶음은 이 블록의
+    /// `use`·아이템에 가린다.
+    locals: usize,
 }
 
 /// 한 겹의 후보들이 모두 꺼지는 조건을 모은다 — 조건 없는 후보가 하나라도 있으면 그런 빌드는 없다.
@@ -2693,6 +2802,8 @@ impl BlockOff {
 struct BlockHit {
     found: Vec<Resolved>,
     entries: Vec<Resolved>,
+    /// 후보가 모두 꺼지는 빌드의 대상이 정점 없는 것(지역 묶음·블록 안 아이템)이다.
+    local: bool,
 }
 
 /// 연관 함수 호출의 후보 하나 — 대상 메서드, 그 후보가 성립하는 조건, 확정인가.
@@ -3077,7 +3188,7 @@ impl Visit<'_> for BodyVisitor<'_> {
                 .extend(generics.type_params().map(|param| param.ident.to_string()));
             params.extend(generics.const_params().map(|param| param.ident.to_string()));
         }
-        self.scopes = locals::Scopes::with_params(&params);
+        self.scopes.set_params(&params);
         if let syn::Item::Macro(m) = i {
             if m.ident.is_some() && m.mac.path.is_ident("macro_rules") {
                 // 지역 `macro_rules!` 정의 본문의 경로 — 펼친 곳에서 쓰이는 이름이라 추정 간선이다.
