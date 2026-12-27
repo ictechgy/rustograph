@@ -64,9 +64,13 @@ WHATWG 결합은 http(s)에서 RFC 3986과 같다. 다른 점은 셋이고 모�
   (`Self::BASE`)를 따라간다. `{:?}`처럼 서식 지정이 있으면 그 값은 모르는 값이고, `{:>1$}`처럼 인자 순서를 바꾸는
   서식은 문자열 전체를 모른다. `#[cfg]`가 붙은 상수는 증명할 때만 값이다 — 조건이 테스트 밖에서 늘 참이거나
   (`#[cfg(not(test))]`), 그 이름의 선언이 둘 이상이고 모두 같은 값이며 조건부 임포트 대안이 없어야 한다. 그 밖에는
-  `pathAnchor: base`와 limitation으로 남긴다. `#[cfg(test)]` 문장은 읽지 않는다.
+  `pathAnchor: base`와 limitation으로 남긴다. `#[cfg(test)]` 문장과 `match` 팔은 읽지 않는다. 블록의 `#[cfg]` `use`는
+  감싸는 함수·문장·모듈의 조건과 함께 본다 — 어느 빌드에도 없는 선언은 무시하고, 일부 빌드에만 있는 선언이 묶은
+  이름은 풀지 않고 `route-call-coverage:`로 센다.
 - 지역 변수: 스코프 스택(블록·클로저·`for`·`match` 팔·`if let`/`while let`·let-else)으로 그림자를 따르고, 함수 안에서
-  대입·`&mut`·`push_str` 같은 수정 메서드가 닿는 이름은 믿지 않는다. 매개변수는 출처(`Origin::Param`)를 단 값이다.
+  대입·`&mut`·`push_str` 같은 수정 메서드가 닿는 이름은 믿지 않는다. 값을 그대로 옮겨 받은 이름의 수정은 원래
+  이름의 수정이다(`let alias = base; alias.pop();`) — `&mut` 참조를 패턴으로 푼 이름이면 그 필드를 접지 않는다.
+  매개변수는 출처(`Origin::Param`)를 단 값이다.
 - query 꼬리(`compose.suffix`): 끝에 붙은 지역 변수의 `if`/`match` 모든 가지가 `?` 리터럴로 시작하거나 빈 문자열
   (`String::new()` 포함)이면 떼고 `queryTailStripped`를 단다. `else` 없는 `if`는 증명하지 못한다.
 - 구조체 필드 base: 크레이트의 모든 구조체 리터럴(`Self { .. }` 포함)이 그 필드를 **같은 리터럴·상수 값**으로 채우면
@@ -111,7 +115,7 @@ WHATWG 결합은 http(s)에서 RFC 3986과 같다. 다른 점은 셋이고 모�
 
 | 접두사 | 뜻 |
 |---|---|
-| `route-call-coverage:` | 모델링하지 않는 클라이언트 사용 수(크레이트별), 증명하지 못한 수신자의 요청 모양 호출 수, 보내기 전 거부되는 URL 수, 확인한 버전 밖(reqwest 0.12·0.13, ureq 3 밖)의 의존, 위치를 못 찾은 호출, cargo metadata 한계, 64 MiB를 넘거나 구문 중첩이 분석 상한을 넘어 파싱하지 않은 모듈 파일 수(그 파일의 요청은 보고하지 않는다) |
+| `route-call-coverage:` | 모델링하지 않는 클라이언트 사용 수(크레이트별), 증명하지 못한 수신자의 요청 모양 호출 수, 보내기 전 거부되는 URL 수, 확인한 버전 밖(reqwest 0.12·0.13, ureq 3 밖)의 의존, 위치를 못 찾은 호출, 일부 빌드에만 있는 블록 `use`가 묶은 이름 수, cargo metadata 한계, 64 MiB를 넘거나 구문 중첩이 분석 상한을 넘어 파싱하지 않은 모듈 파일 수(그 파일의 요청은 보고하지 않는다) |
 | `ambiguous-base-join:` | 미상 base 뒤 상대 경로 수 |
 | `http-wrapper-undeclared:` | 선언되지 않은 래퍼 싱크 수 |
 | `http-wrapper-unresolved:` | 정점에 닿지 않거나 호출이 0건인 rust 래퍼 선언(`wrappers[n]`) |
