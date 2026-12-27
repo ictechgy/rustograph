@@ -305,7 +305,10 @@ dead·cycles·rules·deps·schema·routes 결과가 바뀔 수 있다 — 항목
   if x { 맞바꿈 }` 뒤의 두 App이 가지 순서와 무관하게 남는다. 다른 이름으로 옮긴 App(`let mut b = a;`, `b = a;`,
   `let mut b = a.route(..);`, 가지의 값으로 옮긴 `let mut b = if y { a } else { App::new() };`)은 옛 이름의 것이
   아니다 — 옮긴 뒤 `b`를 가지마다 갈아 대입해도 `a`의 App이 미들웨어
-  없는 서버 하나로 더 나오지 않는다(같은 자리의 등록이 `strict`와 `optional` 두 사실로 나왔다). 블록의 `#[cfg]` `use`는 감싸는 함수·문장·모듈의 조건과 함께 본다 — 어느 빌드에도 없는
+  없는 서버 하나로 더 나오지 않는다(같은 자리의 등록이 `strict`와 `optional` 두 사실로 나왔다). 한 가지에서만 옮겨도
+  같다(`if x { b = App::new(); } else { b = a; }`) — 옮기지 않은 가지가 `a`를 제 이름으로 서빙하거나 이어 쓸 때만
+  `a`의 App이 따로 남는다. 값을 옮기지 않는 자리(`let _ = a;`·`_ = a;`·`let ref r = a;`·`&a`, App 빌더가 아닌 메서드
+  호출 `a.type_id()`)는 App을 옮기지 않는다 — 그 뒤 `a.route(..).wrap(..)`가 앞선 등록까지 감싼다. 블록의 `#[cfg]` `use`는 감싸는 함수·문장·모듈의 조건과 함께 본다 — 어느 빌드에도 없는
   선언(`#[cfg(not(windows))] fn` 안의 `#[cfg(windows)] use`)은 무시하고, 일부 빌드에만 있는 선언이 묶은 이름은 바깥
   값으로도 임포트로도 확정하지 않는다(동적 사실과 `route-coverage:`). `#[cfg(test)]`가 붙은 `match` 팔의 등록은 읽지
   않는다. axum 메서드 필터 상수(`on(FILTER, h)`)는 경로 상수와 같은 증명 규칙이다 — `const`와 `static`을 한 이름의
@@ -335,7 +338,9 @@ dead·cycles·rules·deps·schema·routes 결과가 바뀔 수 있다 — 항목
   that only some builds compile)로 센다. `#[cfg(test)]`가 붙은 `match` 팔은 읽지 않는다. 패턴으로 꺼낸 이름을 다른
   지역 이름으로 옮겨 받아 바꿔도(`let Api { base } = self; let alias = base; alias.pop();`) 그 필드는 접지 않는다 —
   `if`·`match`·블록의 값으로 받은 이름(`let alias = if flag { base } else { return };`)도 같고, 이름을 거치지 않고 그
-  식을 곧바로 바꿔도(`(if flag { base } else { return }).pop()`, `&mut *(..)` 인자) 같다. 가지의 값을 모을 때 테스트
+  식을 곧바로 바꿔도(`(if flag { base } else { return }).pop()`, `&mut *(..)` 인자) 같다. 참조 캐스트를 거쳐도
+  같다(`(base as &mut String).pop()`). 값을 복사해 만든 것(`base.clone()`·`to_owned()`·`to_string()`·
+  `String::from(base)`)은 별칭이 아니다 — 그 복사본을 바꿔도 필드는 그대로 접는다. 가지의 값을 모을 때 테스트
   전용 `match` 팔(`#[cfg(test)] true => base`)은 뺀다. 트레이트의 테스트 전용
   기본 메서드는 읽지 않고, 테스트 전용 문장·`match` 팔 안의 수정은 운영 값을 지우지 않는다. `#[cfg]`로 갈린 문자열
   상수는 조건들이 모든 빌드를 나눠 가짐이 증명될 때만 값을 확정한다(선언이 둘이라는 것만으로는 아니다).
@@ -362,8 +367,17 @@ dead·cycles·rules·deps·schema·routes 결과가 바뀔 수 있다 — 항목
   (`format!("{}", "… JOIN part") + t`의 `part`는 동적 사실이다). 앞 `::`가 붙은 경로는 외부 크레이트다 — `use
   crate::other as sqlx;` 아래의 `::sqlx::query("from real")`은 SQL 인자다. 2015 판 타깃에서는 그 경로를 크레이트
   루트부터 읽는다 — 루트가 `mod sqlx`·`use other as sqlx;`·`extern crate other as sqlx;`로 그 이름을 묶었으면
-  `::sqlx::query(..)`는 SQL API가 아니다(한 파일을 실을 수 있는 루트들의 답이 갈려도 그렇다). 그 크레이트의 `use
-  sqlx::query;`·`use sqlx as db;`도 루트의 이름을 따른다.
+  `::sqlx::query(..)`는 SQL API가 아니다. 그 크레이트의 `use sqlx::query;`·`use sqlx as db;`도 루트의 이름을 따른다.
+  `#[cfg]`가 붙은 선언은 그 빌드에서만 이름을 묶는다(크레이트 루트·모듈·블록 모두) — 어느 빌드에도 없는 선언
+  (`#[cfg(any())] mod sqlx {}`)은 무시하고, 테스트 빌드에만 있는 선언(`#[cfg(test)] mod sqlx { .. }`·`#[cfg(test)] use
+  crate::mock::query;`)은 테스트 전용 코드(`#[cfg(test)]`·`#[test]` 아이템 안)에서만 가린다. 일부 빌드에만 있는
+  선언(`#[cfg(feature = "mock")] mod sqlx { .. }`)이 가린 이름은 어느 쪽인지 모르는 것이라, 그 호출의 인자를 확정한
+  관계로도 조용한 누락으로도 두지 않고 동적 사실(`unjoined-dynamic-relations:`)로 남긴다 — 2015 판에서 한 파일을
+  실을 수 있는 루트들의 답이 갈리거나 루트 파일을 읽지 못한 경우도 같다(**SQL API가 아니라고 버리던 호출이 동적
+  사실이 된다**). 그것만으로 SQL 문장인 리터럴은 전처럼 정적으로 읽는다. **`#[cfg(feature = "pg")] use sqlx::query;`
+  옆에 `#[cfg(not(feature = "pg"))] use crate::mock::query;`를 둔 모듈의 `query("…")`는 정적 관계에서 동적 사실로
+  바뀐다.** `use sqlx;`로 크레이트 이름을 그대로 들인 뒤의 `sqlx::query(..)`는 SQL 인자다(다른 경로의 임포트로 읽혀
+  사라졌다).
   `#[sea_orm(ignore)]`·`#[sqlx(skip)]` 필드는 컬럼이 아니고, diesel `#[sql_name]`과 스키마 한정자가 실제 이름이다 —
   **`table! { public.users .. }`를 가리키는 `users::table`의 채널이 `users`에서 `public.users`로 바뀐다.** `#[path]`로 여러
   모듈이 싣는 파일은 사실을 소유 정점마다 낸다. 제어 문자·앞뒤 공백이 든 정적 이름은 동적으로 낮춘다. 공백뿐인
@@ -387,7 +401,14 @@ dead·cycles·rules·deps·schema·routes 결과가 바뀔 수 있다 — 항목
   더 안쪽 블록의 `use`가 들인 대상은 그 조건과 무관하다. 블록 `use` 경로의 첫 이름은 그 블록과 바깥 블록이 묶은
   이름이 먼저다(`use crate::prod; use prod::run;` — 적힌 순서와 무관하다). 블록의 `use`는 경로가 가리키는
   이름공간에만 이름을 묶는다 — 함수만 들인 `use crate::mock::prod;`는 `use prod::run;`·`prod::run()`의 앞부분
-  `prod`(타입 이름공간)를 가리지 않고, 모듈만 들인 `use`는 같은 이름의 함수 호출을 가리지 않는다. 글롭이 내는
+  `prod`(타입 이름공간)를 가리지 않고, 모듈만 들인 `use`는 같은 이름의 함수 호출을 가리지 않는다. 이름공간은 선언마다
+  따진다 — `#[cfg(test)] pub mod prod`와 `#[cfg(not(test))] pub fn prod`를 둔 모듈에서 들인 `prod`는 테스트 빌드에서만
+  앞부분 `prod`를 가리고, 타입 별칭·트레이트를 들인 `use crate::types::run;`(`pub type run = u8;`)은 `run()` 호출을
+  가리지 않는다. 블록이 묶은 이름 하나를 다시 들이는 `use run as go;`(앞의 `use crate::prod::run;`이나 글롭이 묶은
+  `run`)는 그 이름이 차지한 이름공간을 모두 잇는다 — 타입 이름공간만 보는 것은 여러 세그먼트 경로의 앞부분뿐이다.
+  블록 `use`가 서로를 잇는 사슬은 길이와 무관하게 끝까지 따라간다 — 풀어 둔 결과를 다시 쓰고, 서로를 가리키는
+  `use`는 순환으로 알아본다. 상한(겹친 128단계)을 넘은 임포트는 대상을 정하지 않고 풀지 못한 임포트로 센다(풀지
+  못한 앞부분을 풀린 것으로 쳐 바깥의 같은 이름으로 잇지 않는다). 글롭이 내는
   앞부분 이름은 그 멤버가 있는 빌드에서만 바깥 이름을 가린다(`mod mock { #[cfg(test)] pub use crate::stub as prod; }`를
   `use crate::mock::*;`로 들인 블록의 `use prod::run;`은 일반 빌드에서 바깥 `prod::run`이다). self 타입을 알아도 이은 간선이
   없으면 이름 팬아웃으로 돌아간다(트레이트 기본 메서드·Deref 대상이 unreachable이었다). 2018 이후 에디션에서 `use`가
