@@ -638,12 +638,18 @@ impl Scanner<'_, '_> {
             syn::Item::Impl(i) if !is_test_item(&i.attrs) => self.scan_impl(i),
             syn::Item::Trait(t) if !is_test_item(&t.attrs) => {
                 for ti in &t.items {
-                    if let syn::TraitItem::Fn(f) = ti {
-                        if let Some(body) = &f.default {
-                            self.within(&t.attrs, |s| {
-                                s.within(&f.attrs, |s| s.scan_fn(None, &f.sig, body))
-                            });
-                        }
+                    let syn::TraitItem::Fn(f) = ti else {
+                        continue;
+                    };
+                    // 테스트 전용 기본 메서드(`#[cfg(test)] fn helper(&self) { get("…/fixture") }`)의 본문은
+                    // impl 메서드와 같이 읽지 않는다 — 읽으면 `tests: excluded`인 문서에 테스트 요청이 나간다.
+                    if is_test_item(&f.attrs) {
+                        continue;
+                    }
+                    if let Some(body) = &f.default {
+                        self.within(&t.attrs, |s| {
+                            s.within(&f.attrs, |s| s.scan_fn(None, &f.sig, body))
+                        });
                     }
                 }
             }
@@ -687,7 +693,7 @@ impl Scanner<'_, '_> {
     fn scan_fn(&mut self, self_ty: Option<String>, sig: &syn::Signature, block: &syn::Block) {
         let saved_env = std::mem::take(&mut self.env);
         let saved_ty = std::mem::replace(&mut self.self_ty, self_ty);
-        let (mutated, touched) = mutations(sig, block);
+        let (mutated, touched) = mutations(sig, block, &self.cfgs);
         let saved_mut = (
             std::mem::replace(&mut self.mutated, mutated),
             std::mem::replace(&mut self.touched, touched),
@@ -2481,9 +2487,19 @@ fn pat_names(p: &syn::Pat) -> Vec<String> {
 /// 값을 그대로 옮겨 받은 이름의 수정은 원래 이름의 수정이기도 하다 — `let Api { base } = self; let alias = base;
 /// alias.pop();`은 `base`가 가리키는 필드를 바꾼다. `alias`만 표시하면 `base`는 읽기만 한 이름으로 남아 바뀌기 전
 /// 필드 값이 사실이 됐다. 옮김(`let`·대입·`if let`·`match`·`for`)을 모아 수정 표시를 원래 이름으로 되돌린다.
-fn mutations(sig: &syn::Signature, block: &syn::Block) -> (BTreeSet<String>, BTreeSet<String>) {
+///
+/// 테스트 전용이거나 감싸는 조건(`enclosing`)과 함께 성립하지 않는 문장·`match` 팔·지역 아이템은 읽지 않는다
+/// ([`presence`]) — 본문을 읽는 쪽([`Scanner`])과 같은 규칙이다. 읽으면 `#[cfg(test)] true => base.clear()`
+/// 같은 테스트 전용 수정이 운영 빌드에서 바뀌지 않는 값까지 모르는 값으로 만든다.
+fn mutations(
+    sig: &syn::Signature,
+    block: &syn::Block,
+    enclosing: &[String],
+) -> (BTreeSet<String>, BTreeSet<String>) {
     #[derive(Default)]
     struct Finder {
+        /// 지금 자리를 감싸는 `#[cfg]` 조건들.
+        cfgs: Vec<String>,
         /// 확실히 수정되는 이름.
         hard: BTreeSet<String>,
         /// `mut`로 선언됐을 때만 수정으로 보는 이름.
@@ -2528,13 +2544,34 @@ fn mutations(sig: &syn::Signature, block: &syn::Block) -> (BTreeSet<String>, BTr
                 {
                     Self::moved(&m.receiver, out);
                 }
+                // 블록의 값은 마지막 식이다 — 앞에 문장이 있어도(`{ log(); base }`) 같다.
                 syn::Expr::Block(b) if b.label.is_none() => {
-                    if let Some(tail) = block_tail(&b.block) {
+                    if let Some(tail) = last_value(&b.block) {
                         Self::moved(tail, out);
                     }
                 }
+                syn::Expr::Unsafe(u) => {
+                    if let Some(tail) = last_value(&u.block) {
+                        Self::moved(tail, out);
+                    }
+                }
+                // 가지마다의 값 — `let alias = if flag { base } else { return };`의 `alias`는 `base`다. 어느 가지가
+                // 남을지 모르니 가지가 내는 이름 모두가 원래 이름이다.
+                syn::Expr::If(i) => {
+                    if let Some(tail) = last_value(&i.then_branch) {
+                        Self::moved(tail, out);
+                    }
+                    if let Some((_, other)) = &i.else_branch {
+                        Self::moved(other, out);
+                    }
+                }
+                syn::Expr::Match(m) => m.arms.iter().for_each(|arm| Self::moved(&arm.body, out)),
                 _ => {}
             }
+        }
+        /// 선언이 감싸는 조건 아래 어느 빌드에도 없는가 — 테스트 전용이거나 조건이 서로 어긋난다.
+        fn absent(&self, attrs: &[syn::Attribute]) -> bool {
+            presence(attrs, &self.cfgs) == Presence::Never
         }
         /// 패턴이 식의 값을 받는다.
         fn note_move(&mut self, pat: &syn::Pat, from: &syn::Expr) {
@@ -2647,9 +2684,35 @@ fn mutations(sig: &syn::Signature, block: &syn::Block) -> (BTreeSet<String>, BTr
         }
         fn visit_expr_match(&mut self, m: &'ast syn::ExprMatch) {
             for arm in &m.arms {
-                self.note_move(&arm.pat, &m.expr);
+                if !self.absent(&arm.attrs) {
+                    self.note_move(&arm.pat, &m.expr);
+                }
             }
             syn::visit::visit_expr_match(self, m);
+        }
+        fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+            if self.absent(&arm.attrs) {
+                return;
+            }
+            let depth = self.cfgs.len();
+            self.cfgs.extend(crate::modtree::cfg_of(&arm.attrs));
+            syn::visit::visit_arm(self, arm);
+            self.cfgs.truncate(depth);
+        }
+        fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
+            let attrs: &[syn::Attribute] = match stmt {
+                syn::Stmt::Local(l) => &l.attrs,
+                syn::Stmt::Expr(e, _) => crate::harvest::expr_attrs(e),
+                syn::Stmt::Macro(m) => &m.attrs,
+                syn::Stmt::Item(i) => crate::harvest::attrs_of(i),
+            };
+            if self.absent(attrs) {
+                return;
+            }
+            let depth = self.cfgs.len();
+            self.cfgs.extend(crate::modtree::cfg_of(attrs));
+            syn::visit::visit_stmt(self, stmt);
+            self.cfgs.truncate(depth);
         }
         fn visit_expr_for_loop(&mut self, l: &'ast syn::ExprForLoop) {
             self.note_move(&l.pat, &l.expr);
@@ -2723,7 +2786,10 @@ fn mutations(sig: &syn::Signature, block: &syn::Block) -> (BTreeSet<String>, BTr
             }
         }
     }
-    let mut f = Finder::default();
+    let mut f = Finder {
+        cfgs: enclosing.to_vec(),
+        ..Finder::default()
+    };
     for input in &sig.inputs {
         if let syn::FnArg::Typed(t) = input {
             f.visit_pat(&t.pat);
@@ -2910,6 +2976,14 @@ fn block_tail(b: &syn::Block) -> Option<&syn::Expr> {
     }
 }
 
+/// 블록의 값이 되는 마지막 식 — 앞의 문장 수와 무관하다([`block_tail`]은 식 하나뿐인 블록만 본다).
+fn last_value(b: &syn::Block) -> Option<&syn::Expr> {
+    match b.stmts.last() {
+        Some(syn::Stmt::Expr(e, None)) => Some(e),
+        _ => None,
+    }
+}
+
 /// `format!` 서식 문자열 조각.
 enum FmtSeg {
     Lit(String),
@@ -2989,7 +3063,7 @@ mod tests {
             let source = format!("fn f(mut s: S, t: T) {{ (s{chain}).done(); t.len(); }}");
             let item: syn::ItemFn = syn::parse_str(&source).unwrap();
             let before = ROOT_STEPS.with(std::cell::Cell::get);
-            let (mutated, touched) = mutations(&item.sig, &item.block);
+            let (mutated, touched) = mutations(&item.sig, &item.block, &[]);
             assert_eq!(mutated, BTreeSet::from(["s".to_string()]), "{links}");
             assert_eq!(touched, BTreeSet::from(["s".to_string()]), "{links}");
             ROOT_STEPS.with(std::cell::Cell::get) - before

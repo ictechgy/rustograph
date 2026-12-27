@@ -431,7 +431,8 @@ pub async fn only_test() {{
     }
 }
 
-/// 테스트가 아닌 조건으로 갈린 동명 상수는 값을 확정하지 않는다 — 선언 순서와 무관하다.
+/// 테스트가 아닌 조건으로 갈린 동명 상수는 값을 확정하지 않는다 — 선언 순서와 무관하다. 값이 같아도 조건들이 모든
+/// 빌드를 나눠 가질 때(`unix`·`not(unix)`)만 확정한다 — `unix`·`windows` 두 선언(`GAP`)은 나머지 빌드를 남긴다.
 #[test]
 fn conflicting_cfg_constants_are_dynamic() {
     for flipped in [false, true] {
@@ -447,9 +448,11 @@ fn conflicting_cfg_constants_are_dynamic() {
 #[cfg({a})] const P: &str = "/{a}";
 #[cfg({b})] const P: &str = "/{b}";
 #[cfg(unix)] const SAME: &str = "/same";
-#[cfg(windows)] const SAME: &str = "/same";
+#[cfg(not(unix))] const SAME: &str = "/same";
+#[cfg({a})] const GAP: &str = "/gap";
+#[cfg({b})] const GAP: &str = "/gap";
 pub async fn run() {{
-    let app = Router::new().route(P, get(h)).route(SAME, get(h));
+    let app = Router::new().route(P, get(h)).route(SAME, get(h)).route(GAP, get(h));
     axum::serve(listener(), app).await;
 }}
 "#
@@ -457,11 +460,17 @@ pub async fn run() {{
         );
         lacks_channel(&d, "/unix");
         lacks_channel(&d, "/windows");
+        lacks_channel(&d, "/gap");
         has(&d, "GET /same root strict app::h");
         let r = rows(&d);
         assert!(
             r.iter()
                 .any(|x| x.starts_with("GET P ") && x.contains(" dynamic")),
+            "{r:#?}"
+        );
+        assert!(
+            r.iter()
+                .any(|x| x.starts_with("GET GAP ") && x.contains(" dynamic")),
             "{r:#?}"
         );
         limited(&d, "route-coverage: a route path at");
@@ -704,10 +713,11 @@ pub fn run(runtime: MethodFilter) {
 /// 메서드 필터 상수도 경로 상수와 같은 증명 규칙이다 — `const`와 `static`을 한 이름의 선언으로 함께 본다.
 /// `#[cfg(windows)] const FILTER = GET` 옆 `#[cfg(not(windows))] static FILTER = POST`에서 `const`만 세면
 /// unix에서 POST로 등록되는 라우트가 GET으로 확정됐다. 갈린 값·하나뿐인 조건부 선언·임포트 대안·`static mut`는
-/// 동사를 모르는 등록이고, 같은 값으로 갈린 선언과 테스트 밖에서 늘 있는 선언은 확정한다. 선언 순서와 무관하다.
+/// 동사를 모르는 등록이고, 모든 빌드를 나눠 가진 선언들(`windows`·`not(windows)`)의 같은 값과 테스트 밖에서 늘 있는
+/// 선언은 확정한다. 선언 순서와 무관하다.
 #[test]
 fn axum_method_filter_constants_are_not_folded_without_proof() {
-    let konst = "#[cfg(windows)]\nconst FILTER: MethodFilter = MethodFilter::GET;\n#[cfg(windows)]\nconst ALT: MethodFilter = MethodFilter::GET;\n#[cfg(unix)]\nconst SAME: MethodFilter = MethodFilter::PUT;\n";
+    let konst = "#[cfg(windows)]\nconst FILTER: MethodFilter = MethodFilter::GET;\n#[cfg(windows)]\nconst ALT: MethodFilter = MethodFilter::GET;\n#[cfg(not(windows))]\nconst SAME: MethodFilter = MethodFilter::PUT;\n";
     let other = "#[cfg(not(windows))]\nstatic FILTER: MethodFilter = MethodFilter::POST;\n#[cfg(not(windows))]\nuse defaults::ALT;\n#[cfg(windows)]\nstatic SAME: MethodFilter = MethodFilter::PUT;\n";
     for (tag, first, second) in [("filtercfg", konst, other), ("filtercfgrev", other, konst)] {
         let d = axum(
@@ -747,6 +757,67 @@ pub fn run() {{
         let r = rows(&d);
         assert_eq!(r.len(), 7, "{tag}: {r:#?}");
         limited(&d, "its methods are unknown");
+    }
+}
+
+/// 조건부 선언이 둘이어도 모든 빌드를 덮는다는 증명은 아니다. `#[cfg(windows)] const FILTER = GET`과
+/// `#[cfg(target_os = "android")] const FILTER = GET`은 linux에 없고, 그 빌드의 `FILTER`는 `use defaults::*;`가
+/// 들인 POST다 — 두 선언의 값이 같다고 GET으로 확정하면 linux의 라우트가 틀린 메서드로 나갔다. 글롭이 없어도, 경로
+/// 상수여도, `unix`·`windows`처럼 함께 참일 수 없을 뿐 나머지 빌드를 남기는 쌍이어도 확정하지 않는다. 서로 여집합인
+/// 쌍(`cfg(X)`·`cfg(not(X))`)과 그것을 더 쪼갠 분할은 확정한다. 선언 순서와 무관하다.
+#[test]
+fn axum_cfg_constants_need_an_exhaustive_set_of_declarations() {
+    let windows = "#[cfg(windows)]\nconst FILTER: MethodFilter = MethodFilter::GET;\n#[cfg(windows)]\nconst BARE: MethodFilter = MethodFilter::GET;\n#[cfg(windows)]\nconst PATH: &str = \"/path-gap\";\n#[cfg(windows)]\nconst FULL: MethodFilter = MethodFilter::PUT;\n#[cfg(all(unix , feature = \"a\"))]\nconst PARTS: &str = \"/parts\";\n#[cfg(unix)]\nconst FAMILY: MethodFilter = MethodFilter::GET;\n";
+    let android = "#[cfg(target_os = \"android\")]\nconst FILTER: MethodFilter = MethodFilter::GET;\n#[cfg(target_os = \"android\")]\nconst BARE: MethodFilter = MethodFilter::GET;\n#[cfg(target_os = \"android\")]\nconst PATH: &str = \"/path-gap\";\n#[cfg(not(windows))]\nconst FULL: MethodFilter = MethodFilter::PUT;\n#[cfg(not(unix))]\nconst PARTS: &str = \"/parts\";\n#[cfg(all(unix , not(feature = \"a\")))]\nconst PARTS: &str = \"/parts\";\n#[cfg(windows)]\nconst FAMILY: MethodFilter = MethodFilter::GET;\n";
+    for (tag, first, second) in [
+        ("cfgsets", windows, android),
+        ("cfgsetsrev", android, windows),
+    ] {
+        let d = axum(
+            tag,
+            &format!(
+                r#"
+use axum::{{routing::{{get, on, MethodFilter}}, Router}};
+async fn h() {{}}
+mod defaults {{
+    pub const FILTER: axum::routing::MethodFilter = axum::routing::MethodFilter::POST;
+    pub const PATH: &str = "/path-default";
+}}
+use defaults::*;
+{first}{second}
+pub fn run() {{
+    let app: Router = Router::new()
+        .route("/verb", on(FILTER, h))
+        .route("/bare", on(BARE, h))
+        .route("/family", on(FAMILY, h))
+        .route("/full", on(FULL, h))
+        .route(PATH, get(h))
+        .route(PARTS, get(h));
+    let _svc = app.into_make_service();
+}}
+"#
+            ),
+        );
+        for channel in ["/verb", "/bare", "/family"] {
+            has(&d, &format!("ANY {channel} root strict app::h"));
+        }
+        has(&d, "PUT /full root strict app::h");
+        has(&d, "GET /parts root strict app::h");
+        lacks_channel(&d, "/path-gap");
+        lacks_channel(&d, "/path-default");
+        let r = rows(&d);
+        assert!(
+            r.iter()
+                .any(|x| x.starts_with("GET PATH ") && x.contains(" dynamic")),
+            "{tag}: {r:#?}"
+        );
+        assert_eq!(r.len(), 6, "{tag}: {r:#?}");
+        limited(&d, "its methods are unknown");
+        let l = limitations(&d);
+        assert!(
+            l.iter().any(|x| x.starts_with("route-coverage:")),
+            "{tag}: {l:#?}"
+        );
     }
 }
 
@@ -1139,6 +1210,126 @@ pub fn asymmetric(x: bool, z: bool) {{
     }
 }
 
+/// 합친 App으로 이어진 누적기라도 그 뒤에 다시 쓰이면 살아 있는 App이다. 안쪽 식(`a = if y { a } else {
+/// App::new() }`)이 한 가지에서 `a`의 누적기를 소비해도 다른 가지는 그 누적기를 그대로 들고 있어, 바깥 합류점이
+/// 그것을 결과로 다시 쓴다 — 소비 표시를 그대로 두면 함수의 App이 하나도 남지 않아 `/early`와 `/always`가 사실도
+/// 한계도 없이 사라졌다. 가지 순서(`if z`·`if !z`), `else if`·중첩 `if` 안의 맞바꿈, `match`, 빠져나가는 가지가
+/// 소비한 App에 이어지는 등록도 같다.
+#[test]
+fn actix_apps_consumed_in_one_branch_stay_live_in_the_others() {
+    let a = "    let mut a = App::new();\n    if x { a = App::new(); }\n";
+    let b = "    let mut b = App::new();\n    if y { b = App::new(); }\n";
+    for (tag, first, second) in [("actixnest", a, b), ("actixnestrev", b, a)] {
+        let d = actix(
+            tag,
+            &format!(
+                r#"{ACTIX_HEAD}
+pub fn nested(x: bool, y: bool, z: bool) {{
+    let mut a = App::new();
+    if x {{ a = App::new(); }}
+    if z {{ a = a.route("/early", web::get().to(h)); }}
+    else {{ a = if y {{ a }} else {{ App::new() }}; }}
+    let _a = a.route("/always", web::get().to(h));
+}}
+pub fn nested_flipped(x: bool, y: bool, z: bool) {{
+    let mut a = App::new();
+    if x {{ a = App::new(); }}
+    if !z {{ a = if y {{ a }} else {{ App::new() }}; }}
+    else {{ a = a.route("/early-flipped", web::get().to(h)); }}
+    let _a = a.route("/always-flipped", web::get().to(h));
+}}
+pub fn matched(n: u8, x: bool, y: bool) {{
+    let mut a = App::new();
+    if x {{ a = App::new(); }}
+    match n {{
+        0 => {{ a = a.route("/early-match", web::get().to(h)); }}
+        1 => {{ a = if y {{ a }} else {{ App::new() }}; }}
+        _ => {{}}
+    }}
+    let _a = a.route("/always-match", web::get().to(h));
+}}
+pub fn else_if_swap(x: bool, y: bool, z: bool) {{
+{first}{second}    if z {{}} else if x {{ let tmp = a; a = b; b = tmp; }}
+    let _a = a.route("/first", web::get().to(h));
+    let _b = b.route("/second", web::get().to(h));
+}}
+pub fn inner_swap(x: bool, y: bool, z: bool) {{
+{first}{second}    if z {{ if x {{ let tmp = a; a = b; b = tmp; }} }} else {{}}
+    let _a = a.route("/first-inner", web::get().to(h));
+    let _b = b.route("/second-inner", web::get().to(h));
+}}
+pub fn plain_swap(x: bool, z: bool) {{
+    let mut a = App::new();
+    let mut b = App::new();
+    if z {{}} else if x {{ let tmp = a; a = b; b = tmp; }}
+    let _a = a.route("/first-plain", web::get().to(h));
+    let _b = b.route("/second-plain", web::get().to(h));
+}}
+pub fn leaves(y: bool, z: bool) {{
+    let a = App::new().route("/kept", web::get().to(h));
+    if z {{
+        let moved = if y {{ a }} else {{ App::new() }};
+        let _served = moved.route("/moved", web::get().to(h));
+        return;
+    }}
+    let _a = a.route("/after-return", web::get().to(h));
+}}
+"#
+            ),
+        );
+        for channel in [
+            "/early",
+            "/always",
+            "/early-flipped",
+            "/always-flipped",
+            "/early-match",
+            "/always-match",
+            "/first",
+            "/second",
+            "/first-inner",
+            "/second-inner",
+            "/first-plain",
+            "/second-plain",
+            "/kept",
+            "/moved",
+            "/after-return",
+        ] {
+            has(&d, &format!("GET {channel} root strict app::h"));
+        }
+        // 조건부 등록과 그 뒤의 공통 등록은 같은 App이고, 맞바꾼 두 App은 여전히 둘이다.
+        for (early, always) in [
+            ("/early", "/always"),
+            ("/early-flipped", "/always-flipped"),
+            ("/early-match", "/always-match"),
+        ] {
+            assert_eq!(group_of(&d, early), group_of(&d, always), "{tag}: {early}");
+        }
+        assert_ne!(group_of(&d, "/first"), group_of(&d, "/second"), "{tag}");
+        assert_ne!(
+            group_of(&d, "/first-inner"),
+            group_of(&d, "/second-inner"),
+            "{tag}"
+        );
+        assert_ne!(
+            group_of(&d, "/first-plain"),
+            group_of(&d, "/second-plain"),
+            "{tag}"
+        );
+        // 빠져나가는 가지가 가져간 App과 이어지는 App은 따로 남고, 앞의 등록은 이어지는 App에 있다.
+        assert_ne!(
+            group_of(&d, "/moved"),
+            group_of(&d, "/after-return"),
+            "{tag}"
+        );
+        let r = rows(&d);
+        assert!(
+            r.iter().filter(|x| x.starts_with("GET /kept ")).count() >= 1,
+            "{tag}: {r:#?}"
+        );
+        limited(&d, "a conditional or repeated registration");
+    }
+}
+
 /// `ServiceConfig`는 넘긴 인자 위치의 매개변수로 따라가고, 설정 함수 본문의 `let`·
 /// `unsafe`·`loop`·별칭을 읽는다(Astra M04, Opus H4).
 #[test]
@@ -1356,8 +1547,8 @@ fn blank_client_service_is_a_usage_error() {
 
 /// 모듈 수준 상수도 조건을 증명할 때만 경로가 된다 — 함수 안의 상수와 같은 규칙이다. `#[cfg(windows)] const
 /// PATH` 옆 `#[cfg(not(windows))] use defaults::PATH;`에서 상수 표에 있는 쪽만 고르면 unix에서 `/prod`로
-/// 등록되는 라우트가 `/win`으로 확정됐고, 하나뿐인 `#[cfg(unix)]` 선언도 모듈에 두면 확정됐다. 같은 리터럴로
-/// 갈린 선언과 `#[cfg(not(test))]`는 확정한다. 선언 순서와 무관하다.
+/// 등록되는 라우트가 `/win`으로 확정됐고, 하나뿐인 `#[cfg(unix)]` 선언도 모듈에 두면 확정됐다. 모든 빌드를 나눠
+/// 가진 선언들(`unix`·`not(unix)`)의 같은 리터럴과 `#[cfg(not(test))]`는 확정한다. 선언 순서와 무관하다.
 #[test]
 fn module_cfg_constants_are_not_folded_without_proof() {
     let konst = "#[cfg(windows)]\nconst PATH: &str = \"/win\";\n#[cfg(windows)]\nconst EXT: &str = \"/win-ext\";\n";
@@ -1373,7 +1564,7 @@ mod defaults {{ pub const PATH: &str = "/prod"; }}
 const SINGLE: &str = "/single-unix";
 #[cfg(unix)]
 const SAME: &str = "/same";
-#[cfg(windows)]
+#[cfg(not(unix))]
 const SAME: &str = "/same";
 #[cfg(not(test))]
 const PROVEN: &str = "/proven";

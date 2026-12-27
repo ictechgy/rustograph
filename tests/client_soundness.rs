@@ -843,10 +843,43 @@ pub async fn proven() {
     );
 }
 
+/// 트레이트의 테스트 전용 기본 메서드(`#[cfg(test)] fn helper(&self) { get("…/fixture") }`)도 읽지 않는다 — impl
+/// 메서드·자유 함수와 같은 규칙이다. 읽으면 운영 빌드에 없는 요청이 `tests: excluded`인 문서의 사실이 됐다.
+/// 테스트 밖에서 늘 있는 기본 메서드와 조건이 남는 기본 메서드는 읽는다.
+#[test]
+fn test_only_trait_default_methods_are_not_read() {
+    let src = r#"
+pub trait Fetch {
+    #[cfg(test)]
+    async fn helper(&self) { let _ = reqwest::get("https://mock.test/fixture").await; }
+    #[test]
+    fn check(&self) { let _ = reqwest::blocking::get("https://mock.test/check"); }
+    #[cfg(not(test))]
+    async fn live(&self) { let _ = reqwest::get("https://prod.test/live").await; }
+    #[cfg(unix)]
+    async fn unix_only(&self) { let _ = reqwest::get("https://prod.test/unix").await; }
+    async fn plain(&self) { let _ = reqwest::get("https://prod.test/plain").await; }
+    async fn required(&self);
+}
+"#;
+    let c = Crate::new("trait-default", src);
+    let doc = c.doc(None);
+    let r = rows(&doc);
+    let text = doc["facts"].to_string();
+    for absent in ["mock.test", "/fixture", "/check"] {
+        assert!(!text.contains(absent), "{absent}: {r:#?}");
+    }
+    assert!(has(&r, "live", "GET", "/live", "root"), "{r:#?}");
+    assert!(has(&r, "unix_only", "GET", "/unix", "root"), "{r:#?}");
+    assert!(has(&r, "plain", "GET", "/plain", "root"), "{r:#?}");
+    assert_eq!(r.len(), 3, "{r:#?}");
+}
+
 /// 모듈·연관 상수와 static도 조건을 증명할 때만 값이 된다. `#[cfg(windows)] const ALT` 옆의
 /// `#[cfg(not(windows))] use defaults::ALT;`에서 한쪽을 고르면 다른 타깃의 요청이 사실이 되고, 하나뿐인
-/// `#[cfg(unix)]` 선언도 함수 안에 둘 때와 같이 확정하지 않는다. 같은 리터럴로 갈린 선언과
-/// `#[cfg(not(test))]`는 확정한다. 선언 순서와 무관하다.
+/// `#[cfg(unix)]` 선언도 함수 안에 둘 때와 같이 확정하지 않는다. 같은 리터럴로 갈린 선언은 조건들이 모든 빌드를
+/// 나눠 가질 때(`unix`·`not(unix)`)만 확정한다 — `unix`·`windows` 두 선언은 나머지 빌드의 값을 말하지 않고, 그
+/// 빌드의 같은 이름은 글롭이 들인 다른 상수일 수 있다. `#[cfg(not(test))]`는 확정한다. 선언 순서와 무관하다.
 #[test]
 fn module_cfg_constants_are_not_folded_without_proof() {
     let konst = "#[cfg(windows)]\nconst ALT: &str = \"https://win.test/win\";\n#[cfg(windows)]\nconst EXT: &str = \"https://win.test/ext\";\n";
@@ -876,9 +909,36 @@ impl Api {{
 
 #[cfg(unix)]
 const SAME: &str = "https://same.test/same";
-#[cfg(windows)]
+#[cfg(not(unix))]
 const SAME: &str = "https://same.test/same";
 pub async fn same() {{ let _ = reqwest::get(SAME).await; }}
+
+mod elsewhere {{ pub const PAIR: &str = "https://prod.test/live"; }}
+use elsewhere::*;
+#[cfg(unix)]
+const PAIR: &str = "https://u.test/pair";
+#[cfg(windows)]
+const PAIR: &str = "https://u.test/pair";
+pub async fn pair() {{ let _ = reqwest::get(PAIR).await; }}
+
+impl Api {{
+    #[cfg(unix)]
+    const GAP: &str = "https://u.test/gap";
+    #[cfg(windows)]
+    const GAP: &str = "https://u.test/gap";
+    pub async fn gap(&self) {{ let _ = reqwest::get(Self::GAP).await; }}
+}}
+#[cfg(unix)]
+impl Api {{
+    const WHOLE: &str = "https://same.test/whole";
+}}
+#[cfg(not(unix))]
+impl Api {{
+    const WHOLE: &str = "https://same.test/whole";
+}}
+impl Api {{
+    pub async fn whole(&self) {{ let _ = reqwest::get(Self::WHOLE).await; }}
+}}
 
 #[cfg(not(test))]
 const PROVEN: &str = "https://prod.test/proven";
@@ -892,7 +952,15 @@ pub async fn proven() {{ let _ = reqwest::get(PROVEN).await; }}
         for host in ["win.test", "u.test", "/live"] {
             assert!(!text.contains(host), "{host} is not proven: {r:#?}");
         }
-        for name in ["fallback", "external", "single", "single_static", "assoc"] {
+        for name in [
+            "fallback",
+            "external",
+            "single",
+            "single_static",
+            "assoc",
+            "pair",
+            "gap",
+        ] {
             assert_eq!(of(&r, name).len(), 1, "{name} is still reported: {r:#?}");
             assert!(
                 of(&r, name)
@@ -902,6 +970,7 @@ pub async fn proven() {{ let _ = reqwest::get(PROVEN).await; }}
             );
         }
         assert!(has(&r, "same", "GET", "/same", "root"), "{r:#?}");
+        assert!(has(&r, "whole", "GET", "/whole", "root"), "{r:#?}");
         assert!(has(&r, "proven", "GET", "/proven", "root"), "{r:#?}");
         let l = limitations(&doc);
         assert!(
@@ -1100,10 +1169,13 @@ impl ReadAlias {
 /// 패턴으로 꺼낸 이름을 다른 지역 이름으로 옮겨 받아 바꿔도 같은 필드가 바뀐다 — `let Api { base } = self;
 /// let alias = base; alias.pop();`. `alias`의 수정을 `base`로 되돌리지 않으면 `base`는 읽기만 한 이름이라
 /// 바뀌기 전 `/old-…`가 사실로 남았다. 별칭의 별칭, 나중 대입, `if let`·`match`로 받은 이름, 참조를 그대로
-/// 돌려주는 메서드도 같다. 새 값을 만드는 `clone()`의 결과를 바꾸는 것과 읽기만 하는 별칭은 필드를 지킨다.
+/// 돌려주는 메서드도 같다. `if`·`match`·블록의 값으로 받은 이름(`let alias = if flag { base } else { return };`)도
+/// 가지가 내는 이름의 별칭이다 — 따라가지 않으면 `alias.pop()` 뒤에도 `/old-…`가 사실로 남았다. 새 값을 만드는
+/// `clone()`의 결과를 바꾸는 것과 읽기만 하는 별칭은 필드를 지키고, 테스트 전용 팔·문장의 수정은 운영 빌드에
+/// 없으니 운영 값을 지우지 않는다.
 #[test]
 fn fields_changed_through_aliases_of_destructured_names_are_not_folded() {
-    let mut src = String::from("use reqwest::get;\n");
+    let mut src = String::from("use reqwest::get;\nfn flag() -> bool { true }\n");
     let changed = [
         ("Moved", "let Moved { base } = self; let alias = base; alias.pop();"),
         ("Twice", "let Twice { base } = self; let a = base; let b = a; b.clear();"),
@@ -1114,6 +1186,13 @@ fn fields_changed_through_aliases_of_destructured_names_are_not_folded() {
         ("Method", "let Method { base } = self; let alias = base.as_mut_str(); alias.make_ascii_uppercase();"),
         ("Assigned", "let Assigned { base } = self; let alias = base; *alias = String::new();"),
         ("Typed", "let Typed { base } = self; let alias: &mut String = base; alias.pop();"),
+        // 가지·블록의 값으로 옮겨 받은 이름.
+        ("Branched", "let Branched { base } = self; let alias = if flag() { base } else { return }; alias.pop();"),
+        ("Elsewise", "let Elsewise { base } = self; let alias = if flag() { return } else if flag() { return } else { base }; alias.pop();"),
+        ("Armed", "let Armed { base } = self; let alias = match flag() { true => base, false => return }; alias.pop();"),
+        ("Blocked", "let Blocked { base } = self; let alias = { let _n = 1; base }; alias.pop();"),
+        ("Nested", "let Nested { base } = self; let alias = if flag() { let inner = match flag() { true => base, _ => return }; inner } else { return }; alias.pop();"),
+        ("Unsafely", "let Unsafely { base } = self; let alias = unsafe { base }; alias.pop();"),
     ];
     let kept = [
         (
@@ -1127,6 +1206,20 @@ fn fields_changed_through_aliases_of_destructured_names_are_not_folded() {
         (
             "Other",
             "let Other { base } = self; let _ = base.len(); let mut n = 1; n += 1; let _ = n;",
+        ),
+        // 다른 값을 고르는 가지 — `base`는 읽기만 한다.
+        (
+            "Unrelated",
+            "let Unrelated { base } = self; let mut other = String::new(); let alias = if base.is_empty() { &mut other } else { return }; alias.pop();",
+        ),
+        // 테스트 전용 팔·문장의 수정은 운영 빌드에 없다.
+        (
+            "Testarm",
+            "let Testarm { base } = self; match flag() { #[cfg(test)] true => base.clear(), _ => {} }",
+        ),
+        (
+            "Teststmt",
+            "let Teststmt { base } = self; #[cfg(test)] base.clear(); #[cfg(test)] let alias = base; #[cfg(test)] { alias.pop(); }",
         ),
     ];
     for (name, body) in changed.iter().chain(&kept) {

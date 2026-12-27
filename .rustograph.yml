@@ -48,8 +48,9 @@ deps:
   sarif: [graph, rules]
   # 자식 프로세스는 공용 실행기(기한·출력 상한)로만 띄운다.
   cargo_meta: [subprocess]
-  modtree: []
-  # cfgeval은 순수 평가기 — graph의 타깃 필터가 쓰는 유일한 소비자다.
+  # modtree는 `#[cfg]`로 갈린 선언들이 모든 빌드를 덮는지 증명할 때만 순수 평가기를 쓴다 — 위 그림의 방향이다.
+  modtree: [cfgeval]
+  # cfgeval은 순수 평가기 — graph의 타깃 필터와 수확 경계(modtree·source)의 조건 증명이 쓴다.
   cfgeval: []
   # fanout은 이름 팬아웃 정책(후보 규칙·폭 상한) — syn 수확과 의미 해석 폴백이 같은 규칙을 쓴다.
   fanout: []

@@ -87,7 +87,7 @@ pub(super) fn extract(ctx: &Ctx, krate: &str, out: &mut Output) {
     let mut roots: Vec<&Acc> = ev
         .accs
         .iter()
-        .filter(|a| a.app.is_some() && !a.instantiated)
+        .filter(|a| a.app.is_some() && !a.instantiated && !a.superseded)
         .collect();
     roots.sort_by(|a, b| a.app.cmp(&b.app));
     let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
@@ -300,6 +300,11 @@ struct Acc {
     marked: BTreeSet<u32>,
     /// 팩토리 함수가 돌려준 App이고 호출 지점이 복사해 갔다 — 따로 내지 않는다.
     instantiated: bool,
+    /// 합류점에서 합친 App으로 이어졌다 — 그 App이 등록을 모두 가져갔으니 따로 내지 않는다. 팩토리 복사와 달리
+    /// 되돌릴 수 있다: 다른 가지가 이 누적기를 그대로 들고 있다가 뒤에서 다시 쓰면([`Eval::revive`]) 살아 있는
+    /// App이다. 한번 붙인 표시를 그대로 두면, 안쪽 식이 소비한 누적기를 바깥 합류점이 결과로 다시 고를 때
+    /// 함수의 App이 하나도 남지 않는다.
+    superseded: bool,
     /// 가지마다 다른 App을 합친 누적기면 든 등록의 ID(`Rc` 주소) — 같은 등록을 두 번 싣지 않는 색인이다.
     /// 합친 누적기에만 있고, 그 뒤의 등록은 [`Acc::push`]가 함께 올린다.
     ids: Option<HashSet<*const Svc>>,
@@ -431,7 +436,10 @@ impl Flow for Eval<'_> {
         match e {
             syn::Expr::Path(p) => {
                 let name = p.path.get_ident()?.to_string();
-                self.scopes.value(&name).cloned()
+                let value = self.scopes.value(&name).cloned();
+                // 이름으로 읽히는 App은 살아 있다 — 다른 가지나 빠져나간 가지가 소비했더라도 이 경로에서는 아니다.
+                self.revive(value.as_ref());
+                value
             }
             syn::Expr::Call(c) => self.eval_call(c),
             syn::Expr::MethodCall(m) => self.eval_method(m),
@@ -468,7 +476,7 @@ impl Flow for Eval<'_> {
         };
         for k in join.consumed {
             if !join.results.contains(&k) {
-                self.accs[k].instantiated = true;
+                self.accs[k].superseded = true;
             }
         }
     }
@@ -484,6 +492,8 @@ impl Flow for Eval<'_> {
         // 손잡이는 값이 아니라 누적기를 가리킨다 — 조건부 등록은 누적기에 이미 표시됐다.
         if let Some(handle @ (Val::App(_) | Val::Config(_))) = present.first().copied().or(pre) {
             if present.iter().all(|v| v.same(handle)) {
+                // 합류점을 지나도 이름이 그대로 가리키는 누적기다.
+                self.revive(Some(handle));
                 return Some(handle.clone());
             }
             return self.merge_apps(&present, at);
@@ -693,7 +703,8 @@ impl<'a> Eval<'a> {
     /// 분기마다 지금까지의 목록을 통째로 복사하면 등록 수의 제곱만큼 일한다 — 앞 목록은 그대로 두고 새 후보의
     /// 등록만 옮긴다. 다른 이름도 가리키는 누적기(가지 안에서 맞바꾼 두 App)에 이으면 두 이름이 서로의 결과를
     /// 후보로 삼아 둘 다 "따로 내지 않는다"가 되고 등록이 모두 사라진다 — 그때와 식의 값을 합칠 때는 새
-    /// 누적기를 만든다. 후보를 따로 내지 않는다는 표시는 합류점의 모든 이름을 합친 뒤에 한다.
+    /// 누적기를 만든다. 후보를 따로 내지 않는다는 표시(`superseded`)는 합류점의 모든 이름을 합친 뒤에 하고,
+    /// 결과로 고른 누적기의 표시는 거둔다.
     fn merge_apps(&mut self, present: &[&Val], at: Span) -> Option<Val> {
         let mut candidates: Vec<usize> = Vec::new();
         let mut listed = BTreeSet::new();
@@ -726,7 +737,7 @@ impl<'a> Eval<'a> {
             // 후보는 합친 App으로 이어진다 — 따로 내면 같은 등록이 두 App의 것이 된다.
             match &mut self.join {
                 Some(join) => join.consumed.push(k),
-                None => self.accs[k].instantiated = true,
+                None => self.accs[k].superseded = true,
             }
             // 후보의 목록은 잠깐 꺼냈다가 돌려놓는다 — 복사하지 않고 두 누적기를 함께 본다.
             let services = std::mem::take(&mut self.accs[k].services);
@@ -752,12 +763,24 @@ impl<'a> Eval<'a> {
         }
         let loc = self.loc(at);
         let acc = &mut self.accs[merged];
+        // 결과가 된 누적기는 안쪽 식이나 앞선 합류점이 소비했더라도 이제 그 이름의 App이다.
+        acc.superseded = false;
         acc.normalize = normalize.unwrap_or_default();
         acc.absorb(&[Rc::new(Svc::Unknown {
             loc,
             what: "a conditional or repeated registration".to_string(),
         })]);
         Some(Val::App(merged))
+    }
+
+    /// 합친 App으로 이어졌다는 표시를 거둔다 — 표시는 "이 누적기를 가리키는 이름이 더 없다"는 뜻인데, 가지마다
+    /// 스코프를 따로 걷는 동안 누적기는 함께 쓰므로 한 가지의 소비가 다른 가지의 이름에도 보인다. 그 이름으로
+    /// 읽히거나 합류점의 결과가 되면 여전히 App이다. 소비한 뒤 같은 경로에서 다시 읽는 코드는 옮겨 간 값을 쓰는
+    /// 것이라 컴파일되지 않으니, 되살아나는 것은 다른 경로의 이름뿐이다.
+    fn revive(&mut self, value: Option<&Val>) {
+        if let Some(Val::App(k)) = value {
+            self.accs[*k].superseded = false;
+        }
     }
 
     /// 팩토리 함수가 돌려준 App을 호출 지점의 App으로 복사한다 — 호출 지점마다 이어지는

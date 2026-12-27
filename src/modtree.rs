@@ -2146,7 +2146,10 @@ pub fn cfg_contradicts<'a>(conditions: impl IntoIterator<Item = &'a str>) -> boo
 
 /// 모듈 `path`(=`module`)에서 `#[cfg]`를 단 로컬 아이템([`Module::cfg_gated`])이 없는 빌드의 대안 임포트를 고른다
 /// ([`Module::local_alternatives`]) — 같은 이름공간의 명시 `use`(`explicit`)는 늘, 글롭 이름(`globbed`)은 아이템의
-/// 선언이 하나이고 글롭의 대상이 스스로 `#[cfg]`를 달지 않았을 때만 그 조건의 부정을 달고 대안이다. 그 글롭이 보이는
+/// 선언들이 모든 빌드를 덮지 못하고([`crate::cfgeval::exhaustive`]) 글롭의 대상이 스스로 `#[cfg]`를 달지 않았을 때만
+/// 선언마다의 조건의 부정을 모두 달고 대안이다. 선언이 하나일 때만 보면 `#[cfg(windows)] const F`·`#[cfg(target_os =
+/// "android")] const F` 옆 `use defaults::*;`의 `defaults::F`가 linux의 `F`인데도 후보에서 빠져, 두 선언만 보고 값을
+/// 확정하게 된다. 그 글롭이 보이는
 /// 빌드에 늘 아이템이 있거나(글롭의 조건이 아이템의 조건을 함축 — 같은 `#[cfg(feature = "x")]`), 아이템이 없는
 /// 빌드에서 같은 칸의 명시 `use`(자기 조건은 `conditions_of`)가 그 글롭을 가리면(`#[cfg(not(unix))] use crate::b::sys;`
 /// 옆 `#[cfg(unix)] fn sys`) 그 글롭은 대안이 아니다 — 어느 빌드에서도 보이지 않는 이름으로 가는 거짓 간선이 된다.
@@ -2169,11 +2172,15 @@ fn local_alternatives(
                 .and_then(|bindings| bindings.get(*ns))
                 .filter(|binding| !binding.imports().is_empty())
                 .cloned();
-            if let ([condition], Some(glob)) = (
-                conditions.as_slice(),
+            let covered = crate::cfgeval::exhaustive(conditions.iter().map(String::as_str), &[]);
+            if let (false, Some(glob)) = (
+                covered,
                 globbed.get(name).and_then(|bindings| bindings.get(*ns)),
             ) {
-                let absent = Some(format!("not ({condition})"));
+                // 아이템이 없는 빌드 — 선언마다의 조건이 모두 꺼졌다.
+                let absent = conditions.iter().fold(None, |absent, condition| {
+                    with_import_cfg(&absent, &Some(format!("not ({condition})")))
+                });
                 // 같은 칸의 명시 `use`들의 자기 조건 — 조건 없는 것이 있으면(`None`) 글롭은 늘 가려진다.
                 let own: Option<Vec<&str>> = conditions_of
                     .get(name)
@@ -2186,12 +2193,14 @@ fn local_alternatives(
                     .iter()
                     .filter(|imp| imp.target != format!("{path}::{name}"))
                     .filter(|imp| !gated_vertex(tree, &imp.target))
-                    // 글롭의 조건이 아이템의 조건을 함축하면 글롭이 보이는 빌드에는 늘 아이템도 있다.
-                    .filter(|imp| !implies(&imp.cfg, condition))
+                    // 글롭의 조건이 아이템의 조건 하나를 함축하면 글롭이 보이는 빌드에는 늘 아이템도 있다.
+                    .filter(|imp| !conditions.iter().any(|c| implies(&imp.cfg, c)))
                     .map(|imp| Import {
                         cfg: with_import_cfg(&imp.cfg, &absent),
                         ..imp.clone()
                     })
+                    // 글자로 보이는 모순(`unix`·`not (unix)`를 함께 요구)은 어느 빌드에도 없는 이름이다.
+                    .filter(|imp| !cfg_contradicts(imp.cfg.as_deref()))
                     // 아이템이 없는 빌드에서도 같은 칸의 명시 `use`가 그 글롭을 가리면 대안이 아니다.
                     .filter(|imp| {
                         own.as_ref()
@@ -3196,7 +3205,8 @@ mod tests {
 
     /// `#[cfg]` 로컬 아이템 옆 글롭 이름이 어느 빌드에서도 보이지 않으면 표에 대안으로 두지 않는다 — 글롭의 조건이
     /// 아이템의 조건을 함축하거나(같은 `#[cfg(feature = "x")]`), 글롭 대상이 스스로 조건부다(`#[cfg(test)] mod tests`).
-    /// 조건 없는 글롭과 조건 없는 대상이면 부정 조건을 달고 대안이다.
+    /// 조건 없는 글롭과 조건 없는 대상이면 부정 조건을 달고 대안이다 — 조건부 선언이 여럿이면 그 조건들이 모든 빌드를
+    /// 덮지 못할 때만이다.
     #[test]
     fn glob_alternatives_skip_globs_that_are_never_visible() {
         let alternatives = |m_src: &str| {
@@ -3233,6 +3243,27 @@ mod tests {
             alternatives(open),
             [("c::plat::sys".to_string(), Some("not (unix)".to_string()))]
         );
+        // 선언이 둘이어도 모든 빌드를 덮지 못하면 나머지 빌드의 이름은 글롭의 것이다 — 선언 순서와 무관하다.
+        for gap in [
+            "use crate::plat::*; #[cfg(unix)] fn sys() {} #[cfg(windows)] fn sys() {}",
+            "#[cfg(windows)] fn sys() {} #[cfg(unix)] fn sys() {} use crate::plat::*;",
+        ] {
+            let found = alternatives(gap);
+            let [(target, Some(cfg))] = found.as_slice() else {
+                panic!("{found:?}");
+            };
+            assert_eq!(target, "c::plat::sys");
+            assert!(
+                cfg.contains("not (unix)") && cfg.contains("not (windows)"),
+                "{cfg}"
+            );
+        }
+        // 서로 여집합인 선언들 옆의 글롭은 어느 빌드에서도 보이지 않는다.
+        let whole = "use crate::plat::*; #[cfg(unix)] fn sys() {} #[cfg(not(unix))] fn sys() {}";
+        assert_eq!(alternatives(whole), []);
+        let split = "use crate::plat::*; #[cfg(all(unix, feature = \"a\"))] fn sys() {} \
+                     #[cfg(all(unix, not(feature = \"a\")))] fn sys() {} #[cfg(not(unix))] fn sys() {}";
+        assert_eq!(alternatives(split), []);
     }
 
     /// 다시 쌓기 상한 안에서 거둔 대상이 다 지워지지 않으면 그렇게 남은 모듈 수를 [`ModTree::stale_import_modules`]에

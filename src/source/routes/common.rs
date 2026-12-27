@@ -233,18 +233,57 @@ impl OwnerIndex {
 struct ConstDef {
     module: String,
     exprs: Vec<&'static syn::Expr>,
-    /// 테스트가 아닌 모든 빌드에 있는 선언이 하나라도 있는가 — 없으면 이 이름은 일부 빌드에만 있다.
-    unconditional: bool,
+    /// 선언들이 덮는 빌드 — 덮지 못하면 이 이름은 일부 빌드에만 있다.
+    coverage: Coverage,
     /// `static mut` 선언이 있는가 — 초기식이 실행 시점의 값이 아니다.
     mutable: bool,
 }
 
 impl ConstDef {
-    /// 선언들이 테스트가 아닌 모든 빌드를 덮는다고 볼 수 있는가 — 늘 있는 선언이 있거나, 선언이 둘 이상이고
-    /// 꺼진 빌드에서 그 이름을 대신하는 임포트가 없다(`alternative`). 하나뿐인 `#[cfg(unix)]` 선언은 나머지
-    /// 빌드에서 다른 것이다. 값이 서로 같은지는 호출자가 본다.
+    /// 선언들이 테스트가 아닌 모든 빌드를 덮는가([`Coverage::proven`]) — 덮지 못하면 나머지 빌드에서 그 이름은
+    /// 다른 것이다. 조건부 선언들로만 덮을 때는 꺼진 빌드에서 그 이름을 대신하는 임포트(`alternative`)도 없어야
+    /// 한다. 값이 서로 같은지는 호출자가 본다.
     fn covers_builds(&self, alternative: bool) -> bool {
-        !self.mutable && (self.unconditional || (self.exprs.len() >= 2 && !alternative))
+        !self.mutable && (self.coverage.always || (!alternative && self.coverage.proven()))
+    }
+}
+
+/// 한 이름의 선언들이 테스트가 아닌 빌드를 얼마나 덮는가.
+///
+/// 선언이 둘 이상이라는 것은 증명이 아니다. `#[cfg(windows)] const FILTER`와 `#[cfg(target_os = "android")]
+/// const FILTER`는 linux에 없고, 그 빌드의 `FILTER`는 글롭이 들인 다른 상수일 수 있다 — 두 선언의 값이 같다고
+/// 확정하면 linux의 라우트가 틀린 메서드로 나간다. 덮는다고 보는 것은 조건 없는 선언이 있거나, 조건들이 모든
+/// 빌드를 나눠 가짐이 증명될 때(`cfg(X)`와 `cfg(not(X))`)뿐이다.
+#[derive(Default)]
+pub(super) struct Coverage {
+    /// 테스트가 아닌 모든 빌드에 있는 선언이 하나라도 있는가.
+    pub always: bool,
+    /// 조건부 선언마다의 조건.
+    conditions: Vec<String>,
+}
+
+impl Coverage {
+    /// 선언 하나를 더한다. `in_all_builds`는 선언이 놓인 묶음이 테스트가 아닌 모든 빌드에 있는가고, `cfg`는
+    /// 선언(과 그것을 감싼 `impl`)의 조건이다. 일부 빌드에만 있는 묶음의 선언은 그 묶음의 조건을 모르니 덮는
+    /// 빌드가 없다고 본다.
+    pub fn add(&mut self, in_all_builds: bool, cfg: Option<String>) {
+        if !in_all_builds {
+            return;
+        }
+        match cfg {
+            None => self.always = true,
+            Some(cfg) if cfg_is_always(&cfg) => self.always = true,
+            Some(cfg) => self.conditions.push(cfg),
+        }
+    }
+
+    /// 선언들이 테스트가 아닌 모든 빌드를 덮음이 증명되는가([`crate::cfgeval::exhaustive`]).
+    pub fn proven(&self) -> bool {
+        self.always
+            || crate::cfgeval::exhaustive(
+                self.conditions.iter().map(String::as_str),
+                &[("test", false)],
+            )
     }
 }
 
@@ -498,8 +537,9 @@ impl<'a> Ctx<'a> {
     /// 그 이름이 가리킬 수 있는 것을 모두 본다. `#[cfg(windows)] const ALT` 옆 `#[cfg(not(windows))] use
     /// defaults::ALT;`의 `ALT`는 windows 밖에서 다른 크레이트의 상수다 — 상수 표에 있는 후보 하나만 고르면 그
     /// 빌드에 없는 값이 사실이 된다. 선언이 하나뿐이고 조건부인 상수도 값을 확정하지 않는다: 조건이 꺼진 빌드에서
-    /// 그 이름이 무엇인지(글롭이 들인 이름일 수 있다) 증명하지 못한다. 확정하는 것은 조건 없는 선언이 있거나,
-    /// 조건부 선언 여럿이 모두 같은 리터럴이고 다른 임포트 대안이 없을 때뿐이다.
+    /// 그 이름이 무엇인지(글롭이 들인 이름일 수 있다) 증명하지 못한다. 선언이 둘이어도 조건들이 모든 빌드를
+    /// 나눠 갖지 않으면(`windows`와 `target_os = "android"`) 같다. 확정하는 것은 조건 없는 선언이 있거나, 모든
+    /// 빌드를 덮는 조건부 선언들([`ConstDef::covers_builds`])이 같은 리터럴이고 다른 임포트 대안이 없을 때뿐이다.
     pub fn const_str(&self, module: &str, segs: &[String]) -> Option<String> {
         let candidates: Vec<String> = self
             .resolve_candidates(module, segs)
@@ -518,10 +558,10 @@ impl<'a> Ctx<'a> {
         if !values.all(|v| v.as_deref() == Some(first.as_str())) {
             return None;
         }
-        let declared: usize = defs.iter().map(|(_, def)| def.exprs.len()).sum();
         let proven = !defs.iter().any(|(_, def)| def.mutable)
-            && (defs.iter().any(|(_, def)| def.unconditional)
-                || (declared >= 2 && !defs.iter().any(|(id, _)| self.has_import_alternative(id))));
+            && defs
+                .iter()
+                .any(|(id, def)| def.covers_builds(self.has_import_alternative(id)));
         proven.then_some(first)
     }
 
@@ -650,9 +690,12 @@ pub(super) fn cfg_is_test_only(cfg: &str) -> bool {
 /// 함수 안의 `#[cfg(unix)] const URL`은 unix가 아닌 빌드에서 바깥의 같은 이름을 가리지 않는다 — 조건을 증명하지
 /// 못한 지역 선언의 값을 확정하면 다른 빌드의 요청·경로를 사실로 낸다.
 pub(super) fn is_unconditional(attrs: &[syn::Attribute]) -> bool {
-    crate::modtree::cfg_of(attrs).is_none_or(|cfg| {
-        crate::cfgeval::eval(&cfg, &crate::cfgeval::Facts::test_off()) == Some(true)
-    })
+    crate::modtree::cfg_of(attrs).is_none_or(|cfg| cfg_is_always(&cfg))
+}
+
+/// 조건이 테스트 밖에서 늘 참인가(`not(test)`).
+fn cfg_is_always(cfg: &str) -> bool {
+    crate::cfgeval::eval(cfg, &crate::cfgeval::Facts::test_off()) == Some(true)
 }
 
 /// 블록이 직접 선언한 테스트가 아닌 `const`·`static` 이름마다의 선언 수와, 그 선언이 모두 무조건인가.
@@ -707,11 +750,12 @@ fn collect_consts(parts: &Parts) -> BTreeMap<String, ConstDef> {
                     .or_insert_with(|| ConstDef {
                         module: module.clone(),
                         exprs: Vec::new(),
-                        unconditional: false,
+                        coverage: Coverage::default(),
                         mutable: false,
                     });
                 def.exprs.push(expr);
-                def.unconditional |= in_all_builds && is_unconditional(attrs);
+                def.coverage
+                    .add(in_all_builds, crate::modtree::cfg_of(attrs));
                 def.mutable |= mutable;
             }
         }
