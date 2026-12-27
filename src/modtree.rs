@@ -366,6 +366,11 @@ pub struct Module {
     /// 기준이다. 그런 모듈은 파일 모듈로 서고(`file_module`), 인라인 본문은 부모의 AST에서 찾는다. 예전에는
     /// 뒤의 선언을 limitation만 남기고 버려, 그 선언만 부르는 코드가 미도달로 나왔다.
     pub inline_dir: Option<PathBuf>,
+    /// 파일 선언이 여럿일 때([`Module::file_cfgs`]) 선언마다의 파일 → 그 파일에 선언된 자식의 기준 디렉터리.
+    /// `#[cfg(test)] #[path = "fake/mod.rs"] mod api;`와 `#[cfg(not(test))] #[path = "real/mod.rs"] mod api;`가 저마다
+    /// `pub mod child;`를 두면 자식은 `fake/child.rs`와 `real/child.rs`다 — 첫 선언의 디렉터리([`Module::dir`]) 하나만
+    /// 쓰면 두 선언이 같은 파일을 읽어 다른 빌드의 하위 트리가 사라진다. 선언이 하나면 비어 있다.
+    pub file_dirs: BTreeMap<PathBuf, PathBuf>,
     /// 파일 루트 모듈인가 — false면 부모 AST 안의 인라인 `mod x {}`다.
     pub file_module: bool,
     /// `pub mod`로 선언됐는가 — 크레이트 루트는 항상 true다.
@@ -426,6 +431,7 @@ impl Module {
             extra_files: Vec::new(),
             file_cfgs: BTreeMap::new(),
             inline_dir: None,
+            file_dirs: BTreeMap::new(),
             file_module,
             public,
             cfg: None,
@@ -460,6 +466,15 @@ pub struct ModTree {
     /// `#[path = ".."]`가 가리켰지만 싣지 못한 자리(없는 파일, 정규 파일이 아닌 것) — 정점도 위치도 남지 않는
     /// 수확 입력이다. 그 자리에 파일이 생기면 결과가 달라지므로 캐시가 함께 지켜본다.
     pub unread_path_targets: BTreeSet<PathBuf>,
+    /// 파일을 찾지 못한 일반 `mod x;` 선언이 찾아본 자리(`x.rs`, `x/mod.rs`) — [`ModTree::unread_path_targets`]처럼
+    /// 정점도 위치도 남지 않는 수확 입력이다. 둘 중 하나가 생기면 그 모듈이 실리므로 캐시가 함께 지켜본다.
+    pub probed_mod_files: BTreeSet<PathBuf>,
+    /// 모듈 경로 → 그 모듈의 아이템을 묶음 순서대로 펼친 목록에서 아이템마다, 놓인 묶음의 `#[cfg]`. 호출자가
+    /// [`fill_items`]·[`fill_imports_settled`] 전에 채운다(같은 목록을 넘겨야 한다 — 길이가 다르면 쓰지 않는다).
+    /// `#[cfg]`로 갈린 같은 이름의 선언이 합쳐진 모듈에서 아이템과 `use`는 제 선언의 조건 아래에만 있다 — 잃으면
+    /// 테스트 선언의 `pub fn run()`이 일반 선언의 `pub use crate::prod::run;`을 모든 빌드에서 가린다. 비어 있으면
+    /// 모든 아이템이 조건 없는 묶음에 있다.
+    pub item_bundle_cfgs: BTreeMap<String, Vec<Option<String>>>,
     /// 2015 판 타깃의 루트 모듈(크레이트) 경로 — 호출자가 채운다. 이 해석기는 2018 판 이후의 경로 규칙이라, 2015 판의
     /// 크레이트 기준 `use` 경로(`use foo::bar`가 `crate::foo::bar`)를 모른다. 그런 크레이트의 모듈에서는
     /// [`fill_imports_settled`]가 앞 바퀴의 대상을 거둬 지우지 않는다(거둔 쪽이 2015 판의 제 대상일 수 있다).
@@ -512,17 +527,22 @@ pub fn mod_file(dir: &Path, name: &str, path_attr: Option<&str>) -> Option<PathB
         let f = dir.join(p);
         return f.exists().then(|| f.canonicalize().unwrap_or(f));
     }
-    // r#은 식별자 표기이고 파일명 일부가 아니다. 명시적 #[path] 문자열은 위에서 그대로 쓴다.
-    let name = name.strip_prefix("r#").unwrap_or(name);
-    for cand in [
-        dir.join(format!("{name}.rs")),
-        dir.join(name).join("mod.rs"),
-    ] {
+    for cand in mod_file_candidates(dir, name) {
         if cand.exists() {
             return Some(cand.canonicalize().unwrap_or(cand));
         }
     }
     None
+}
+
+/// `#[path]` 없는 `mod name;`이 찾아보는 두 자리 — `name.rs`와 `name/mod.rs`. r#은 식별자 표기이고 파일명 일부가
+/// 아니다.
+fn mod_file_candidates(dir: &Path, name: &str) -> [PathBuf; 2] {
+    let name = name.strip_prefix("r#").unwrap_or(name);
+    [
+        dir.join(format!("{name}.rs")),
+        dir.join(name).join("mod.rs"),
+    ]
 }
 
 /// 모듈의 파일이 있는 디렉터리 — `mod x;`의 상대 기준.
@@ -1229,6 +1249,7 @@ struct ChildBases {
     file_module: bool,
     dir: PathBuf,
     inline_dir: Option<PathBuf>,
+    file_dirs: BTreeMap<PathBuf, PathBuf>,
 }
 
 impl ChildBases {
@@ -1241,6 +1262,7 @@ impl ChildBases {
             file_module: parent.file_module,
             dir: parent.dir.clone(),
             inline_dir: parent.inline_dir.clone(),
+            file_dirs: parent.file_dirs.clone(),
         }
     }
 
@@ -1264,9 +1286,10 @@ impl ChildBases {
         };
         match inline_dir {
             Some(dir) => (dir.clone(), dir.clone(), decl.file.to_path_buf()),
+            // 파일 선언이 여럿이면 자식의 기준은 그 선언의 파일이 정한다.
             None => (
                 decl.file.parent().unwrap_or(Path::new(".")).to_path_buf(),
-                self.dir.clone(),
+                self.file_dirs.get(decl.file).unwrap_or(&self.dir).clone(),
                 decl.file.to_path_buf(),
             ),
         }
@@ -1363,8 +1386,14 @@ pub(crate) fn collect_target_submodules(
                     Some((f, true, dir))
                 }
                 None => {
-                    if let Some(p) = &path_attr {
-                        tree.unread_path_targets.insert(base.join(p));
+                    match &path_attr {
+                        Some(p) => {
+                            tree.unread_path_targets.insert(base.join(p));
+                        }
+                        // 찾아본 두 자리를 적어 둔다 — 나중에 생기면 이 모듈이 실린다.
+                        None => tree
+                            .probed_mod_files
+                            .extend(mod_file_candidates(base, &name)),
                     }
                     None
                 }
@@ -1435,16 +1464,22 @@ fn merge_duplicate_mod(
                         .file_cfgs
                         .insert(existing.file.clone(), existing.cfg.clone());
                 }
+                existing
+                    .file_dirs
+                    .entry(existing.file.clone())
+                    .or_insert_with(|| existing.dir.clone());
                 existing.file_cfgs.insert(file.clone(), cfg.clone());
+                existing.file_dirs.insert(file.clone(), dir);
                 existing.extra_files.push(file);
             }
         }
         (false, false) => {}
         (false, true) => {
-            existing.inline_dir = Some(std::mem::replace(&mut existing.dir, dir));
+            existing.inline_dir = Some(std::mem::replace(&mut existing.dir, dir.clone()));
             existing.file_module = true;
             existing.file = file.clone();
-            existing.file_cfgs.insert(file, cfg.clone());
+            existing.file_cfgs.insert(file.clone(), cfg.clone());
+            existing.file_dirs.insert(file, dir);
         }
         (true, false) => {
             if existing.file_cfgs.is_empty() {
@@ -1452,6 +1487,10 @@ fn merge_duplicate_mod(
                     .file_cfgs
                     .insert(existing.file.clone(), existing.cfg.clone());
             }
+            existing
+                .file_dirs
+                .entry(existing.file.clone())
+                .or_insert_with(|| existing.dir.clone());
             existing.inline_dir.get_or_insert(dir);
         }
     }
@@ -1530,6 +1569,16 @@ pub fn cfg_of(attrs: &[syn::Attribute]) -> Option<String> {
     }
 }
 
+/// 모듈 `path`의 아이템 `count`개에 맞는 묶음 조건 목록([`ModTree::item_bundle_cfgs`]) — 없거나 길이가 다르면 빈
+/// 목록이다(모든 아이템이 조건 없는 묶음에 있다).
+fn bundle_cfgs(tree: &ModTree, path: &str, count: usize) -> Vec<Option<String>> {
+    tree.item_bundle_cfgs
+        .get(path)
+        .filter(|cfgs| cfgs.len() == count)
+        .cloned()
+        .unwrap_or_default()
+}
+
 /// 모듈의 직접 아이템 이름을 채운다(1단계).
 /// `use` 해석은 다른 모듈의 아이템 표에 의존하므로, 전 모듈의 아이템 표가
 /// 완성된 뒤 fill_imports가 따로 돌아야 한다 — 같은 패스로 하면 알파벳 순서에
@@ -1540,7 +1589,8 @@ pub fn fill_items(tree: &mut ModTree, path: &str, items: &[&syn::Item]) {
     let mut scopes: BTreeMap<String, Scope> = BTreeMap::new();
     // (이름, 이름공간) → 이 호출에서 본 그 선언들의 `#[cfg]` 조건 — 조건 없는 선언이 하나라도 있으면 `None`.
     let mut gated: BTreeMap<(String, Ns), Option<Vec<String>>> = BTreeMap::new();
-    for item in items {
+    let bundles = bundle_cfgs(tree, path, items.len());
+    for (index, item) in items.iter().enumerate() {
         // (이름, 가시성, 차지하는 이름공간, 속성). 튜플·유닛 struct는 생성자로 값 이름공간도 차지한다.
         // `macro_rules!`은 경로 가시성이 없어 지금처럼 어디서나 보이는 것으로 둔다.
         let (ident, vis, namespaces, attrs): (_, _, &[Ns], &[syn::Attribute]) = match item {
@@ -1562,7 +1612,8 @@ pub fn fill_items(tree: &mut ModTree, path: &str, items: &[&syn::Item]) {
             },
             _ => continue,
         };
-        let condition = cfg_of(attrs);
+        // 갈린 선언의 묶음에 놓인 아이템은 그 선언의 조건 아래에만 있다.
+        let condition = with_import_cfg(&cfg_of(attrs), &bundles.get(index).cloned().flatten());
         for ns in namespaces {
             let seen = gated
                 .entry((ident.to_string(), *ns))
@@ -1735,9 +1786,11 @@ fn fill_imports_from(
     let resolver: &ModTree = frozen.unwrap_or(tree);
     let derive_names = derive_macro_names(path, items);
     let mut uses: Vec<(Vec<String>, Option<String>, Scope)> = Vec::new();
-    for item in items {
+    let bundles = bundle_cfgs(resolver, path, items.len());
+    for (index, item) in items.iter().enumerate() {
         if let syn::Item::Use(u) = item {
-            let cfg = cfg_of(&u.attrs);
+            // 갈린 선언의 묶음에 놓인 `use`는 그 선언의 조건 아래에만 있다.
+            let cfg = with_import_cfg(&cfg_of(&u.attrs), &bundles.get(index).cloned().flatten());
             let scope = scope_of(&u.vis, path);
             flatten_use(&u.tree, &mut Vec::new(), &mut |segs| {
                 uses.push((segs, cfg.clone(), scope.clone()));

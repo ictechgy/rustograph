@@ -716,6 +716,31 @@ fn reexporting_dependency_counts_as_used() {
             "facadetype",
             "struct Holder { _c: facade::Config }\nfn main() { let _ = Holder { _c: facade::Config }; }\n",
         ),
+        // 재노출된 트레이트를 들여 메서드만 부른다 — 경로로는 다시 쓰이지 않지만 `facade` 없이는 빌드되지 않는다.
+        (
+            "facadetrait",
+            "use facade::Ping;\nfn main() { 1u8.ping() }\n",
+        ),
+        (
+            "facadetraitanon",
+            "use facade::Ping as _;\nfn main() { 1u8.ping() }\n",
+        ),
+        (
+            "facadetraitblock",
+            "fn main() { use facade::Ping; 1u8.ping() }\n",
+        ),
+        (
+            "facadetraitblockanon",
+            "fn main() { { use facade::Ping as _; 1u8.ping() } }\n",
+        ),
+        (
+            "facadetraitcfg",
+            "fn main() { #[cfg(not(test))] use facade::Ping as _; #[cfg(test)] use facade::Ping as _; 1u8.ping() }\n",
+        ),
+        (
+            "facadetraitgroup",
+            "fn main() { use facade::{Ping as _}; 1u8.ping() }\n",
+        ),
     ] {
         let root = std::env::temp_dir().join(format!(
             "rustograph-graph-soundness-{tag}-{}",
@@ -740,12 +765,13 @@ fn reexporting_dependency_counts_as_used() {
             ),
             (
                 "facade/src/lib.rs",
-                "pub use corelib::ping;\npub use corelib::Config;\n".to_string(),
+                "pub use corelib::ping;\npub use corelib::Config;\npub use corelib::Ping;\n".to_string(),
             ),
             ("corelib/Cargo.toml", package("corelib", "")),
             (
                 "corelib/src/lib.rs",
-                "pub fn ping() {}\npub struct Config;\n".to_string(),
+                "pub fn ping() {}\npub struct Config;\npub trait Ping { fn ping(&self); }\nimpl Ping for u8 { fn ping(&self) {} }\n"
+                    .to_string(),
             ),
         ];
         for (path, text) in &files {
@@ -901,4 +927,299 @@ fn cfg_split_block_imports_keep_every_candidate() {
         ),
         [Some("test".to_string())]
     );
+}
+
+/// 고유 메서드의 조건은 `impl`에 직접 단 `#[cfg]`만이 아니다 — `#[cfg(test)] mod fake { impl super::S { .. } }`의
+/// 메서드는 선언한 모듈의 조건 아래에만 있다. 일반 빌드의 `S::ping()`은 여전히 트레이트 구현이고 그것이 부르는
+/// `live`는 살아 있다. 조상 모듈의 조건과 `impl` 자신의 조건은 함께 성립해야 한다.
+#[test]
+fn inherent_method_in_a_cfg_module_shadows_only_under_that_cfg() {
+    let doc = harvest(
+        "modinherent",
+        "struct S;\ntrait Tr { fn ping(); }\n\
+         #[cfg(test)]\nmod fake { impl super::S { pub fn ping() {} } }\n\
+         impl Tr for S { fn ping() { live() } }\n\
+         fn live() {}\nfn main() { S::ping() }\n",
+    );
+    let main = "modinherent::main";
+    assert_eq!(
+        firm(&doc, main, "modinherent::S::ping", EdgeKind::Call),
+        [Some("test".to_string())]
+    );
+    assert_eq!(
+        firm(&doc, main, "modinherent::S::<Tr>::ping", EdgeKind::Call),
+        [Some("not (test)".to_string())]
+    );
+    assert_eq!(dead_ids_without_tests(&doc), ["modinherent::Tr::ping"]);
+
+    // 조상 모듈이 조건을 달고 `impl`도 제 조건을 달면 둘 다 성립해야 가린다.
+    let nested = harvest(
+        "modinherentnest",
+        "struct S;\ntrait Tr { fn ping(); }\n\
+         #[cfg(test)]\nmod outer { pub mod inner { #[cfg(unix)] impl crate::S { pub fn ping() {} } } }\n\
+         impl Tr for S { fn ping() { live() } }\n\
+         fn live() {}\nfn main() { S::ping() }\n",
+    );
+    let main = "modinherentnest::main";
+    assert_eq!(
+        firm(&nested, main, "modinherentnest::S::ping", EdgeKind::Call),
+        [Some("all(test , unix)".to_string())]
+    );
+    assert_eq!(
+        firm(
+            &nested,
+            main,
+            "modinherentnest::S::<Tr>::ping",
+            EdgeKind::Call
+        ),
+        [Some("not (all(test , unix))".to_string())]
+    );
+    assert_eq!(
+        dead_ids_without_tests(&nested),
+        ["modinherentnest::Tr::ping"]
+    );
+
+    // 같은 고유 메서드를 조건마다 선언하면 어느 하나가 켜진 빌드에 있다 — 한 선언의 조건만 남기면 다른
+    // 선언이 켜진 빌드에서 `S::ping()`이 끊긴다. 두 조건이 모든 빌드를 덮으면 트레이트 구현으로는 가지 않는다.
+    for (tag, first, second) in [
+        ("modinherentboth", "#[cfg(test)]", "#[cfg(not(test))]"),
+        ("modinherentbothrev", "#[cfg(not(test))]", "#[cfg(test)]"),
+    ] {
+        let both = harvest(
+            tag,
+            &format!(
+                "struct S;\ntrait Tr {{ fn ping(); }}\n\
+                 {first}\nmod a {{ impl super::S {{ pub fn ping() {{ super::live() }} }} }}\n\
+                 {second}\nmod b {{ impl super::S {{ pub fn ping() {{ super::live() }} }} }}\n\
+                 impl Tr for S {{ fn ping() {{}} }}\n\
+                 fn live() {{}}\nfn main() {{ S::ping() }}\n"
+            ),
+        );
+        let dead = dead_ids_without_tests(&both);
+        assert!(!dead.contains(&format!("{tag}::live")), "{tag}: {dead:?}");
+        assert!(
+            !dead.contains(&format!("{tag}::S::ping")),
+            "{tag}: {dead:?}"
+        );
+    }
+}
+
+/// 안쪽 블록의 조건부 `use`는 그 조건이 켜진 빌드에서만 바깥의 같은 이름을 가린다 — 꺼진 빌드에서는 바깥
+/// 블록(또는 모듈)의 `use`가 그대로 대상이다. 안쪽 겹에서 곧장 모듈로 넘어가면 바깥 블록의 `prod::run`이
+/// 사라져 일반 빌드에서 실제로 도는 함수가 unreachable이 됐다.
+#[test]
+fn conditional_inner_block_import_falls_back_to_the_outer_scope() {
+    let mods = "mod prod { pub fn run() {} }\nmod mock { pub fn run() {} }\n";
+    for (tag, body) in [
+        // 바깥 블록의 `use`.
+        (
+            "blockouter",
+            "fn main() { use crate::prod::run; { #[cfg(test)] use crate::mock::run; run(); } }\n",
+        ),
+        // 모듈의 `use`.
+        (
+            "blockmodule",
+            "use crate::prod::run;\nfn main() { { #[cfg(test)] use crate::mock::run; run(); } }\n",
+        ),
+        // 겹이 둘 사이에 더 있어도 같다.
+        (
+            "blockdeep",
+            "fn main() { use crate::prod::run; { { #[cfg(test)] use crate::mock::run; { run(); } } } }\n",
+        ),
+    ] {
+        let doc = harvest(tag, &format!("{mods}{body}"));
+        let main = format!("{tag}::main");
+        assert_eq!(
+            firm(&doc, &main, &format!("{tag}::prod::run"), EdgeKind::Call),
+            [Some("not (test)".to_string())],
+            "{tag}"
+        );
+        assert_eq!(
+            firm(&doc, &main, &format!("{tag}::mock::run"), EdgeKind::Call),
+            [Some("test".to_string())],
+            "{tag}"
+        );
+        assert_eq!(
+            dead_ids_without_tests(&doc),
+            [format!("{tag}::mock::run")],
+            "{tag}"
+        );
+    }
+}
+
+/// 조건마다 다른 모듈을 글롭으로 들이면 후보마다 그 조건의 간선이다 — 처음 풀린 글롭 하나만 남기면 다른 빌드의
+/// 대상이 사라진다. 선언 순서와 무관하다.
+#[test]
+fn cfg_split_block_globs_keep_every_candidate() {
+    let prod = "#[cfg(not(test))] use crate::prod::*;";
+    let mock = "#[cfg(test)] use crate::mock::*;";
+    for (tag, first, second) in [("globalt", prod, mock), ("globaltrev", mock, prod)] {
+        let doc = harvest(
+            tag,
+            &format!(
+                "mod prod {{ pub fn run() {{}} }}\nmod mock {{ pub fn run() {{}} }}\n\
+                 fn main() {{ {first} {second} run(); }}\n"
+            ),
+        );
+        let main = format!("{tag}::main");
+        assert_eq!(
+            firm(&doc, &main, &format!("{tag}::prod::run"), EdgeKind::Call),
+            [Some("not (test)".to_string())],
+            "{tag}"
+        );
+        assert_eq!(
+            firm(&doc, &main, &format!("{tag}::mock::run"), EdgeKind::Call),
+            [Some("test".to_string())],
+            "{tag}"
+        );
+        assert_eq!(
+            dead_ids_without_tests(&doc),
+            [format!("{tag}::mock::run")],
+            "{tag}"
+        );
+    }
+
+    // 조건부 글롭 하나뿐이면 꺼진 빌드에서 모듈의 이름이 쓰인다.
+    let doc = harvest(
+        "globaltouter",
+        "mod mock { pub fn run() {} }\nfn run() {}\n\
+         fn main() { #[cfg(test)] use crate::mock::*; run(); }\n",
+    );
+    assert_eq!(
+        firm(
+            &doc,
+            "globaltouter::main",
+            "globaltouter::run",
+            EdgeKind::Call
+        ),
+        [Some("not (test)".to_string())]
+    );
+}
+
+/// 블록 안의 조건부 아이템도 그 조건에서만 모듈의 같은 이름을 가린다 — `#[cfg(test)] fn run() {}`가 있는
+/// 블록의 `run()`은 일반 빌드에서 모듈의 `run`이다. 조건 없는 지역 아이템은 여전히 혼자 대상이다.
+#[test]
+fn conditional_block_item_shadows_only_under_its_cfg() {
+    let doc = harvest(
+        "blockitemcfg",
+        "fn live() {}\nfn run() { live() }\nfn main() { #[cfg(test)] fn run() {} run(); }\n",
+    );
+    assert_eq!(
+        firm(
+            &doc,
+            "blockitemcfg::main",
+            "blockitemcfg::run",
+            EdgeKind::Call
+        ),
+        [Some("not (test)".to_string())]
+    );
+    assert_eq!(dead_ids_without_tests(&doc), Vec::<String>::new());
+
+    let plain = harvest(
+        "blockitemplain",
+        "fn run() {}\nfn main() { fn run() {} run(); }\n",
+    );
+    assert!(!any_edge(
+        &plain,
+        "blockitemplain::main",
+        "blockitemplain::run"
+    ));
+}
+
+/// 조건마다 다른 `#[path]` 파일로 선언한 모듈이 저마다 `pub mod child;`를 두면 자식은 선언마다의 디렉터리에서
+/// 찾는다(`fake/child.rs`와 `real/child.rs`) — 첫 선언의 디렉터리만 쓰면 두 선언이 같은 파일을 읽어, 일반 빌드에서
+/// 실제로 도는 `real/child.rs`의 `run → live`가 사라졌다. 선언 순서와 무관하다.
+#[test]
+fn children_of_cfg_split_path_modules_load_from_their_own_directory() {
+    let fake = "#[cfg(test)]\n#[path = \"fake/mod.rs\"]\nmod api;\n";
+    let real = "#[cfg(not(test))]\n#[path = \"real/mod.rs\"]\nmod api;\n";
+    let rest = "fn live() {}\nfn main() { api::child::run() }\n";
+    for (tag, first, second) in [("splitchild", fake, real), ("splitchildrev", real, fake)] {
+        let manifest =
+            format!("[package]\nname='{tag}'\nversion='0.1.0'\nedition='2021'\n[workspace]\n");
+        let doc = harvest_files(
+            tag,
+            &[
+                ("Cargo.toml", &manifest),
+                ("src/main.rs", &format!("{first}{second}{rest}")),
+                ("src/fake/mod.rs", "pub mod child;\n"),
+                ("src/fake/child.rs", "pub fn run() {}\n"),
+                ("src/real/mod.rs", "pub mod child;\n"),
+                (
+                    "src/real/child.rs",
+                    "pub mod deep;\npub fn run() { deep::go() }\n",
+                ),
+                // 자식의 자식도 제 선언의 디렉터리를 따른다(`real/child/deep.rs`).
+                ("src/real/child/deep.rs", "pub fn go() { crate::live() }\n"),
+            ],
+        );
+        assert_eq!(dead_ids_without_tests(&doc), Vec::<String>::new(), "{tag}");
+        assert_eq!(dead_ids(&doc), Vec::<String>::new(), "{tag}");
+        let mut runs: Vec<_> = doc
+            .vertices
+            .iter()
+            .filter(|v| {
+                v.id.starts_with(&format!("{tag}::api::child::")) && v.id.ends_with("::run")
+            })
+            .map(|v| (v.cfg.clone(), v.position.clone().unwrap_or_default()))
+            .collect();
+        runs.sort();
+        assert_eq!(runs.len(), 2, "{tag}: {runs:?}");
+        assert_eq!(runs[0].0.as_deref(), Some("not (test)"), "{tag}");
+        assert!(runs[0].1.contains("real/child.rs"), "{tag}: {runs:?}");
+        assert_eq!(runs[1].0.as_deref(), Some("test"), "{tag}");
+        assert!(runs[1].1.contains("fake/child.rs"), "{tag}: {runs:?}");
+        assert!(
+            !doc.limitations
+                .iter()
+                .any(|l| l.contains("orphan") || l.contains("no file")),
+            "{tag}: {:?}",
+            doc.limitations
+        );
+    }
+}
+
+/// 갈린 선언의 아이템과 `use`는 제 선언의 조건 아래에만 있다 — 테스트 선언의 `pub fn run()`이 일반 선언의
+/// `pub use crate::prod::run;`을 모든 빌드에서 가리면, 일반 빌드의 `api::run()`이 부르는 `prod::run`과 그것이
+/// 부르는 `live`가 unreachable이 된다. 파일 선언이든 인라인 선언이든, 어느 쪽이 먼저든 같다.
+#[test]
+fn cfg_split_module_items_do_not_shadow_the_other_declarations_imports() {
+    let rest =
+        "mod prod { pub fn run() { crate::live() } }\nfn live() {}\nfn main() { api::run() }\n";
+    let files: [(&str, &str, &str); 2] = [
+        (
+            "#[cfg(test)]\n#[path = \"fake.rs\"]\nmod api;\n",
+            "#[cfg(not(test))]\n#[path = \"real.rs\"]\nmod api;\n",
+            "file",
+        ),
+        (
+            "#[cfg(test)]\nmod api { pub fn run() {} }\n",
+            "#[cfg(not(test))]\nmod api { pub use crate::prod::run; }\n",
+            "inline",
+        ),
+    ];
+    for (fake, real, kind) in files {
+        for (order, first, second) in [("a", fake, real), ("b", real, fake)] {
+            let tag = format!("splitscope{kind}{order}");
+            let manifest =
+                format!("[package]\nname='{tag}'\nversion='0.1.0'\nedition='2021'\n[workspace]\n");
+            let doc = harvest_files(
+                &tag,
+                &[
+                    ("Cargo.toml", &manifest),
+                    ("src/main.rs", &format!("{first}{second}{rest}")),
+                    ("src/fake.rs", "pub fn run() {}\n"),
+                    ("src/real.rs", "pub use crate::prod::run;\n"),
+                ],
+            );
+            let main = format!("{tag}::main");
+            assert_eq!(
+                firm(&doc, &main, &format!("{tag}::prod::run"), EdgeKind::Call),
+                [Some("not (test)".to_string())],
+                "{tag}"
+            );
+            assert_eq!(dead_ids_without_tests(&doc), Vec::<String>::new(), "{tag}");
+            assert_eq!(dead_ids(&doc), Vec::<String>::new(), "{tag}");
+        }
+    }
 }

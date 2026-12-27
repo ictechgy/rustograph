@@ -1956,6 +1956,32 @@ impl BodyVisitor<'_> {
                 frame.add(item);
             }
         }
+        // 블록 `use`는 묶은 이름을 경로로 다시 쓰지 않아도 그 크레이트 없이는 빌드되지 않는다 — `use facade::Ping
+        // as _; 1u8.ping()`은 트레이트를 범위에 들이기만 한다. 모듈의 `use`처럼 들인 자리에서 의존 증거를 남긴다.
+        // 다른 크레이트의 정점은 그 크레이트 루트로 잇는다(의존 증거일 뿐 그 아이템을 쓴 증거는 아니다).
+        let own = crate_of(self.module);
+        for leaf in std::mem::take(&mut frame.leaves) {
+            let found = self
+                .tree
+                .resolve_all(self.module, &leaf.path, self.dep_crates, None);
+            let targets = found.iter().map(|to| to.target.as_str());
+            let entry = self
+                .tree
+                .entry_crate(self.module, &leaf.path, self.dep_crates, targets);
+            let crates: BTreeSet<(String, Option<String>)> = found
+                .iter()
+                .map(|to| (crate_of(&to.target), to.cfg.clone()))
+                .filter(|(krate, _)| *krate != own)
+                .chain(entry.map(|head| (head, None)))
+                .collect();
+            for (krate, via) in crates {
+                self.push(
+                    krate,
+                    &with_import_cfg(&leaf.cfg, &via),
+                    EdgeKind::References,
+                );
+            }
+        }
         self.block_items.push(frame);
     }
 
@@ -1963,92 +1989,130 @@ impl BodyVisitor<'_> {
     /// 먼저다. `None`이면 블록에 묶이지 않았다. 블록 안 아이템 자체는 정점이 없어 빈 결과다.
     ///
     /// 같은 이름을 묶는 `use`가 여럿이면(`#[cfg(not(test))] use prod::run; #[cfg(test)] use mock::run;`)
-    /// 후보마다 그 조건으로 해석한다 — 마지막 하나만 남기면 다른 빌드의 대상이 사라진다. 조건 없는
-    /// `use`가 없으면 모든 후보가 꺼지는 조건에서만 모듈의 이름이 쓰인다.
+    /// 후보마다 그 조건으로 해석한다 — 마지막 하나만 남기면 다른 빌드의 대상이 사라진다.
+    ///
+    /// 한 겹의 후보가 모든 빌드를 덮지 못하면 남은 조건으로 바깥 겹을 이어 찾는다 — `use crate::prod::run;
+    /// { #[cfg(test)] use crate::mock::run; run(); }`의 일반 빌드는 바깥 블록의 `prod::run`이다. 안쪽 겹에서
+    /// 곧장 모듈로 넘어가면 바깥 블록의 `use`가 사라졌다. 글롭과 조건부 지역 아이템도 같은 규칙이다.
     fn resolve_block_item(&self, segs: &[String], ns: Option<Ns>) -> Option<BlockHit> {
         let first = segs.first()?;
+        let single = segs.len() == 1;
+        let mut hit = BlockHit::default();
+        // 어느 겹에든 묶였는가, 그리고 지금까지 본 겹의 후보가 모두 꺼지는 조건(없으면 조건 없이 넘어온다).
+        let mut bound = false;
+        let mut remaining: Option<String> = None;
         for frame in self.block_items.iter().rev() {
-            let single = segs.len() == 1;
-            let local_value = frame.values.contains(first);
-            let local_type = frame.types.contains(first);
-            let hit = match (single, ns) {
-                // 경로 앞부분은 타입 이름공간이다.
-                (false, _) => local_type,
-                (true, Some(Ns::Value)) => local_value,
-                (true, Some(Ns::Type)) => local_type,
-                (true, Some(Ns::Macro)) => frame.macros.contains(first),
-                (true, None) => local_value || local_type,
+            let named = |unconditional: &BTreeSet<String>,
+                         conditional: &BTreeMap<String, Vec<String>>|
+             -> (bool, Vec<String>) {
+                (
+                    unconditional.contains(first),
+                    conditional.get(first).cloned().unwrap_or_default(),
+                )
             };
-            if hit {
-                return Some(BlockHit::default());
+            let (value, value_if) = named(&frame.values, &frame.cond_values);
+            let (ty, type_if) = named(&frame.types, &frame.cond_types);
+            let (mac, macro_if) = named(&frame.macros, &frame.cond_macros);
+            let (local, local_if) = match (single, ns) {
+                // 경로 앞부분은 타입 이름공간이다.
+                (false, _) => (ty, type_if),
+                (true, Some(Ns::Value)) => (value, value_if),
+                (true, Some(Ns::Type)) => (ty, type_if),
+                (true, Some(Ns::Macro)) => (mac, macro_if),
+                (true, None) => (value || ty, [value_if, type_if].concat()),
+            };
+            if local {
+                return Some(hit);
+            }
+            // 조건부 지역 아이템(`#[cfg(test)] fn run() {}`)은 그 조건에서만 가린다.
+            let mut off = BlockOff::default();
+            for condition in &local_if {
+                bound = true;
+                off.add(&Some(condition.clone()));
             }
             if let Some(imports) = frame.uses.get(first) {
-                let mut hit = BlockHit::default();
-                // 조건부 `use`가 모두 꺼지는 조건 — 조건 없는 `use`가 있으면 그런 빌드는 없다.
-                let mut all_off: Option<String> = None;
-                let mut unconditional = false;
+                bound = true;
                 for import in imports {
                     let mut full = import.path.clone();
                     full.extend(segs[1..].iter().cloned());
-                    let mut found = self
-                        .tree
-                        .resolve_all(self.module, &full, self.dep_crates, ns);
-                    // 대상은 정의 위치로 정규화된다 — 재노출을 제공한 크레이트를 쓴 증거를 따로 남긴다.
-                    let targets = found.iter().map(|to| to.target.as_str());
-                    if let Some(head) =
-                        self.tree
-                            .entry_crate(self.module, &full, self.dep_crates, targets)
-                    {
-                        hit.entries.push(Resolved {
-                            target: head,
-                            cfg: import.cfg.clone(),
-                        });
-                    }
-                    match &import.cfg {
-                        Some(condition) => {
-                            for r in &mut found {
-                                r.cfg = with_import_cfg(&r.cfg, &Some(condition.clone()));
-                            }
-                            all_off =
-                                with_import_cfg(&all_off, &Some(format!("not ({condition})")));
-                        }
-                        None => unconditional = true,
-                    }
-                    hit.found.extend(found);
+                    let via = with_import_cfg(&import.cfg, &remaining);
+                    self.block_candidates(&full, ns, &via, &mut hit);
+                    off.add(&import.cfg);
                 }
-                if !unconditional {
-                    let mut outer =
-                        self.tree
-                            .resolve_all_scoped(self.module, segs, self.dep_crates, ns);
-                    for r in &mut outer {
-                        r.cfg = with_import_cfg(&r.cfg, &all_off);
-                    }
-                    hit.found.extend(outer);
-                }
+            }
+            if off.unconditional {
                 return Some(hit);
             }
+            // 명시 `use`가 꺼진 빌드에서는 같은 겹의 글롭이 그 이름을 낸다.
+            let explicit_off = with_import_cfg(&remaining, &off.all_off);
             for glob in &frame.globs {
-                let mut full = glob.clone();
+                let mut full = glob.path.clone();
                 full.extend(segs.iter().cloned());
-                let found = self
-                    .tree
-                    .resolve_all(self.module, &full, self.dep_crates, ns);
-                if !found.is_empty() {
-                    let targets = found.iter().map(|to| to.target.as_str());
-                    let entries = self
-                        .tree
-                        .entry_crate(self.module, &full, self.dep_crates, targets)
-                        .map(|head| Resolved {
-                            target: head,
-                            cfg: None,
-                        })
-                        .into_iter()
-                        .collect();
-                    return Some(BlockHit { found, entries });
+                let via = with_import_cfg(&glob.cfg, &explicit_off);
+                if self.block_candidates(&full, ns, &via, &mut hit) {
+                    bound = true;
+                    off.add(&glob.cfg);
                 }
             }
+            if off.unconditional {
+                return Some(hit);
+            }
+            remaining = with_import_cfg(&remaining, &off.all_off);
         }
-        None
+        if !bound {
+            return None;
+        }
+        // 블록의 후보가 모두 꺼지는 빌드에서만 모듈의 이름이 쓰인다.
+        let mut outer = self
+            .tree
+            .resolve_all_scoped(self.module, segs, self.dep_crates, ns);
+        let targets = outer.iter().map(|to| to.target.as_str());
+        if let Some(head) = self
+            .tree
+            .entry_crate(self.module, segs, self.dep_crates, targets)
+        {
+            hit.entries.push(Resolved {
+                target: head,
+                cfg: remaining.clone(),
+            });
+        }
+        for r in &mut outer {
+            r.cfg = with_import_cfg(&r.cfg, &remaining);
+        }
+        hit.found.extend(outer);
+        Some(hit)
+    }
+
+    /// 블록 `use`·글롭이 가리킨 전체 경로 `full`의 대상을 조건 `via` 아래 `hit`에 더한다. 대상은 정의 위치로
+    /// 정규화되니 재노출을 제공한 크레이트를 쓴 증거도 같은 조건으로 남긴다. 반환: 대상이 있었는가.
+    fn block_candidates(
+        &self,
+        full: &[String],
+        ns: Option<Ns>,
+        via: &Option<String>,
+        hit: &mut BlockHit,
+    ) -> bool {
+        let mut found = self
+            .tree
+            .resolve_all(self.module, full, self.dep_crates, ns);
+        if found.is_empty() {
+            return false;
+        }
+        let targets = found.iter().map(|to| to.target.as_str());
+        if let Some(head) = self
+            .tree
+            .entry_crate(self.module, full, self.dep_crates, targets)
+        {
+            hit.entries.push(Resolved {
+                target: head,
+                cfg: via.clone(),
+            });
+        }
+        for r in &mut found {
+            r.cfg = with_import_cfg(&r.cfg, via);
+        }
+        hit.found.extend(found);
+        true
     }
 
     /// 타입 `owner` 범위의 이름 `name` 메서드 후보 — 후보마다 조건과 확정 여부를 싣는다.
@@ -2587,14 +2651,41 @@ struct BlockItems {
     /// `use`가 묶은 이름 → 임포트들. `#[cfg]`로 갈린 `use`가 같은 이름을 묶을 수 있어 모두 둔다 —
     /// 하나만 두면 적힌 순서의 마지막 것이 다른 빌드의 대상을 지운다.
     uses: BTreeMap<String, Vec<BlockUse>>,
-    /// 글롭 `use`의 앞부분 경로.
-    globs: Vec<Vec<String>>,
+    /// 글롭 `use`의 앞부분 경로와 조건 — `#[cfg(test)] use mock::*; #[cfg(not(test))] use prod::*;`는 조건마다
+    /// 다른 모듈의 이름을 낸다.
+    globs: Vec<BlockUse>,
     /// 값 이름공간의 지역 아이템(fn·const·static).
     values: BTreeSet<String>,
     /// 타입 이름공간의 지역 아이템(struct·enum·union·trait·type·mod).
     types: BTreeSet<String>,
     /// 지역 `macro_rules!`.
     macros: BTreeSet<String>,
+    /// `#[cfg]`가 붙은 지역 아이템 → 선언마다의 조건. 조건 없는 선언이 함께 있으면 위의 집합에만 둔다 —
+    /// 조건부 아이템은 그 조건이 켜진 빌드에서만 바깥의 같은 이름을 가린다.
+    cond_values: BTreeMap<String, Vec<String>>,
+    cond_types: BTreeMap<String, Vec<String>>,
+    cond_macros: BTreeMap<String, Vec<String>>,
+    /// `use`가 가리킨 경로 전부 — 이름을 묶지 않는 `as _`와 글롭의 앞부분도 든다. 겹을 쌓을 때 의존 증거를
+    /// 남기고 비운다([`BodyVisitor::push_block_items`]).
+    leaves: Vec<BlockUse>,
+}
+
+/// 한 겹의 후보들이 모두 꺼지는 조건을 모은다 — 조건 없는 후보가 하나라도 있으면 그런 빌드는 없다.
+#[derive(Default)]
+struct BlockOff {
+    unconditional: bool,
+    all_off: Option<String>,
+}
+
+impl BlockOff {
+    fn add(&mut self, cfg: &Option<String>) {
+        match cfg {
+            Some(condition) => {
+                self.all_off = with_import_cfg(&self.all_off, &Some(format!("not ({condition})")));
+            }
+            None => self.unconditional = true,
+        }
+    }
 }
 
 /// 블록에 묶인 이름의 해석 — 대상들과, 재노출을 거쳐 들어선 다른 크레이트(직접 의존을 쓴 증거).
@@ -2620,48 +2711,43 @@ struct BlockUse {
 
 impl BlockItems {
     fn add(&mut self, item: &syn::Item) {
+        let (mut value, mut ty, mut mac) = (None, None, None);
         match item {
             syn::Item::Use(u) => {
                 let cfg = cfg_of(&u.attrs);
                 self.add_use(&u.tree, &mut Vec::new(), &cfg);
             }
-            syn::Item::Fn(f) => {
-                self.values.insert(f.sig.ident.to_string());
-            }
-            syn::Item::Const(c) => {
-                self.values.insert(c.ident.to_string());
-            }
-            syn::Item::Static(s) => {
-                self.values.insert(s.ident.to_string());
-            }
+            syn::Item::Fn(f) => value = Some(f.sig.ident.to_string()),
+            syn::Item::Const(c) => value = Some(c.ident.to_string()),
+            syn::Item::Static(s) => value = Some(s.ident.to_string()),
             syn::Item::Struct(s) => {
-                self.types.insert(s.ident.to_string());
+                ty = Some(s.ident.to_string());
                 // 튜플·유닛 구조체는 값 이름공간에도 생성자를 둔다.
                 if !matches!(s.fields, syn::Fields::Named(_)) {
-                    self.values.insert(s.ident.to_string());
+                    value = Some(s.ident.to_string());
                 }
             }
-            syn::Item::Enum(e) => {
-                self.types.insert(e.ident.to_string());
-            }
-            syn::Item::Union(u) => {
-                self.types.insert(u.ident.to_string());
-            }
-            syn::Item::Trait(t) => {
-                self.types.insert(t.ident.to_string());
-            }
-            syn::Item::Type(t) => {
-                self.types.insert(t.ident.to_string());
-            }
-            syn::Item::Mod(m) => {
-                self.types.insert(m.ident.to_string());
-            }
-            syn::Item::Macro(m) => {
-                if let Some(name) = &m.ident {
-                    self.macros.insert(name.to_string());
-                }
-            }
+            syn::Item::Enum(e) => ty = Some(e.ident.to_string()),
+            syn::Item::Union(u) => ty = Some(u.ident.to_string()),
+            syn::Item::Trait(t) => ty = Some(t.ident.to_string()),
+            syn::Item::Type(t) => ty = Some(t.ident.to_string()),
+            syn::Item::Mod(m) => ty = Some(m.ident.to_string()),
+            syn::Item::Macro(m) => mac = m.ident.as_ref().map(ToString::to_string),
             _ => {}
+        }
+        let cfg = cfg_of(attrs_of(item));
+        for (name, unconditional, conditional) in [
+            (value, &mut self.values, &mut self.cond_values),
+            (ty, &mut self.types, &mut self.cond_types),
+            (mac, &mut self.macros, &mut self.cond_macros),
+        ] {
+            let Some(name) = name else { continue };
+            match &cfg {
+                Some(condition) => conditional.entry(name).or_default().push(condition.clone()),
+                None => {
+                    unconditional.insert(name);
+                }
+            }
         }
     }
 
@@ -2685,18 +2771,27 @@ impl BlockItems {
                     path.push(name.clone());
                     name
                 };
+                self.leaves.push(BlockUse {
+                    path: path.clone(),
+                    cfg: cfg.clone(),
+                });
                 self.uses.entry(bound).or_default().push(BlockUse {
                     path,
                     cfg: cfg.clone(),
                 });
             }
             syn::UseTree::Rename(r) => {
-                if r.rename == "_" {
-                    return;
-                }
                 let mut path = prefix.clone();
                 if r.ident != "self" {
                     path.push(r.ident.to_string());
+                }
+                self.leaves.push(BlockUse {
+                    path: path.clone(),
+                    cfg: cfg.clone(),
+                });
+                // `as _`는 이름을 묶지 않는다(트레이트를 범위에 들일 뿐이다).
+                if r.rename == "_" {
+                    return;
                 }
                 self.uses
                     .entry(r.rename.to_string())
@@ -2706,7 +2801,14 @@ impl BlockItems {
                         cfg: cfg.clone(),
                     });
             }
-            syn::UseTree::Glob(_) => self.globs.push(prefix.clone()),
+            syn::UseTree::Glob(_) => {
+                for list in [&mut self.globs, &mut self.leaves] {
+                    list.push(BlockUse {
+                        path: prefix.clone(),
+                        cfg: cfg.clone(),
+                    });
+                }
+            }
             syn::UseTree::Group(g) => {
                 for t in &g.items {
                     self.add_use(t, prefix, cfg);
@@ -2717,7 +2819,7 @@ impl BlockItems {
 }
 
 /// 식에 붙은 속성 — 문장 자리의 `#[cfg(..)] f();`·`#[cfg(..)] { .. }`를 읽는다.
-fn expr_attrs(e: &syn::Expr) -> &[syn::Attribute] {
+pub(crate) fn expr_attrs(e: &syn::Expr) -> &[syn::Attribute] {
     match e {
         syn::Expr::Array(x) => &x.attrs,
         syn::Expr::Assign(x) => &x.attrs,

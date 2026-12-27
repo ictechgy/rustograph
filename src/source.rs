@@ -307,16 +307,30 @@ impl Parts {
     /// 모듈로 합쳐지고 모듈 정점의 조건이 비므로, 묶음의 조건을 보지 않으면 테스트 선언의 라우트·HTTP 호출·상수·
     /// 임포트가 `sourceSets.tests: "excluded"`인 문서에 실린다.
     pub(crate) fn module_items(&self, module: &str) -> Vec<(PathBuf, &'static [syn::Item])> {
+        self.module_bundles(module)
+            .into_iter()
+            .map(|(file, items, _)| (file, items))
+            .collect()
+    }
+
+    /// [`Parts::module_items`]와 같은 묶음에, 묶음마다 테스트가 아닌 모든 빌드에 있는가를 붙인다 — 갈린 선언의
+    /// 조건이 테스트 밖에서 늘 참이 아니면(`#[cfg(unix)] mod sys`와 `#[cfg(windows)] mod sys`) 그 묶음의 상수는
+    /// 일부 빌드에만 있다.
+    pub(crate) fn module_bundles(
+        &self,
+        module: &str,
+    ) -> Vec<(PathBuf, &'static [syn::Item], bool)> {
         let test_off = crate::cfgeval::Facts::test_off();
         module_groups(&self.tree, &self.arena, module)
             .unwrap_or_default()
             .into_iter()
-            .filter(|g| {
-                g.cfg
+            .filter_map(|g| {
+                let state = g
+                    .cfg
                     .as_deref()
-                    .is_none_or(|cfg| crate::cfgeval::eval(cfg, &test_off) != Some(false))
+                    .map_or(Some(true), |cfg| crate::cfgeval::eval(cfg, &test_off));
+                (state != Some(false)).then_some((g.file, g.items, state == Some(true)))
             })
-            .map(|g| (g.file, g.items))
             .collect()
     }
 }
@@ -605,7 +619,7 @@ fn fingerprint(dir: &Path, meta: &Metadata, opts: &Options) -> Option<u64> {
         dir,
         meta,
         opts,
-        b"rustograph-cache-v5-read-inputs",
+        b"rustograph-cache-v6-probed-inputs",
         Some(producer_fingerprint()),
     )
 }
@@ -1259,8 +1273,17 @@ fn harvest(
     // 하기 때문 — 한 패스로 하면 처리 순서에 따라 크로스 크레이트 임포트가
     // 조용히 유실된다.
     for mp in tree.modules.keys().cloned().collect::<Vec<_>>() {
-        if let Some(groups) = module_items(&tree, &arena, &mp) {
-            modtree::fill_items(&mut tree, &mp, &flatten_items(&groups));
+        if let Some(groups) = module_groups(&tree, &arena, &mp) {
+            // 갈린 선언의 묶음마다 조건이 다르다 — 아이템과 `use`가 제 묶음의 조건을 잃지 않게 적어 둔다.
+            if groups.iter().any(|g| g.cfg.is_some()) {
+                let cfgs = groups
+                    .iter()
+                    .flat_map(|g| g.items.iter().map(|_| g.cfg.clone()))
+                    .collect();
+                tree.item_bundle_cfgs.insert(mp.clone(), cfgs);
+            }
+            let items: Vec<&syn::Item> = groups.iter().flat_map(|g| g.items.iter()).collect();
+            modtree::fill_items(&mut tree, &mp, &items);
         }
     }
     // 재노출(`pub use`)을 따라가는 해석은 다른 모듈의 임포트 표를 읽는다 — 표가 더 바뀌지 않을 때까지
@@ -1432,6 +1455,8 @@ fn harvest(
         // ra가 해석하지 못한 호출에만 쓰인다). 후보는 본문 크레이트의 의존 폐포로 좁힌다.
         let fan_out_scope = fan_out_reach(meta);
         let mut method_index: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        // 메서드 ID → 선언마다의 조건(`None`은 조건 없는 선언). 같은 ID의 선언이 여럿일 수 있다.
+        let mut declared: BTreeMap<&str, Vec<Option<String>>> = BTreeMap::new();
         for v in &vertices {
             if v.kind == Kind::Method {
                 if let Some(name) = v.id.rsplit("::").next() {
@@ -1440,13 +1465,33 @@ fn harvest(
                         .or_default()
                         .push(v.id.clone());
                 }
-                // 조건부 고유 메서드는 그 조건에서만 트레이트 구현을 가린다.
-                if let Some(cfg) = &v.cfg {
-                    harvest
-                        .conditional_methods
-                        .insert(v.id.clone(), cfg.clone());
-                }
+                // 조건부 고유 메서드는 그 조건에서만 트레이트 구현을 가린다. 조건은 메서드·`impl`에 단 것만이
+                // 아니다 — `#[cfg(test)] mod fake { impl super::S { .. } }`의 메서드는 선언한 모듈과 그 조상의
+                // 조건 아래에만 있다(정점 ID는 타입의 경로라 모듈 조건이 ID에 드러나지 않는다).
+                let declared_under = module_cfg_chain(&tree, &v.module)
+                    .into_iter()
+                    .fold(v.cfg.clone(), |all, cfg| {
+                        modtree::with_import_cfg(&all, &Some(cfg))
+                    });
+                declared.entry(&v.id).or_default().push(declared_under);
             }
+        }
+        // 선언 하나라도 조건이 없으면 그 메서드는 늘 있다. 조건부 선언만 여럿이면(`#[cfg(test)]`와
+        // `#[cfg(unix)]`의 같은 메서드) 어느 하나가 켜진 빌드에 있다 — 마지막 선언의 조건만 남기면 다른
+        // 선언이 켜진 빌드의 호출이 끊긴다.
+        for (id, conditions) in declared {
+            let Some(mut all) = conditions.into_iter().collect::<Option<Vec<String>>>() else {
+                continue;
+            };
+            all.sort();
+            all.dedup();
+            let condition = match all.len() {
+                1 => all.remove(0),
+                _ => format!("any({})", all.join(" , ")),
+            };
+            harvest
+                .conditional_methods
+                .insert(id.to_string(), condition);
         }
 
         // 2패스: 본문 — 모든 정점이 준비된 뒤에 해석한다.
@@ -1643,6 +1688,7 @@ fn harvest(
             .chain(&oversized)
             .chain(&too_deep)
             .chain(&tree.unread_path_targets)
+            .chain(&tree.probed_mod_files)
             .chain(
                 tree.modules
                     .values()
@@ -3083,6 +3129,65 @@ mod tests {
             "a #[path] target that did not exist at harvest time must miss once it appears"
         );
         std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// 파일이 없어 싣지 못한 일반 `mod child;`도 수확 입력이다 — 찾아본 두 자리(`child.rs`, `child/mod.rs`)를 캐시가
+    /// 지켜본다. 지문 걷기가 들어가지 않는 숨김 디렉터리(`#[path = ".generated"] mod api { .. }`)에 그 파일이 나중에
+    /// 생기면 키는 그대로라, 적어 두지 않으면 캐시가 `child`가 없는 그래프를 계속 돌려준다.
+    #[test]
+    fn cache_watches_probed_module_files_that_do_not_exist_yet() {
+        for created in [".generated/child.rs", ".generated/child/mod.rs"] {
+            let tmp = std::env::temp_dir().join(format!(
+                "rustograph-cache-probed-{}-{}",
+                created.replace(['/', '.'], "_"),
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp);
+            std::fs::create_dir_all(tmp.join("src")).unwrap();
+            let tmp = tmp.canonicalize().unwrap();
+            std::fs::write(
+                tmp.join("Cargo.toml"),
+                "[package]\nname='probed_cache'\nversion='0.1.0'\nedition='2021'\n[workspace]\n",
+            )
+            .unwrap();
+            std::fs::write(
+                tmp.join("src/main.rs"),
+                "#[path = \".generated\"]\nmod api {\n    #[cfg(test)]\n    pub mod child;\n}\nfn main() {}\n",
+            )
+            .unwrap();
+            let meta = cargo_meta::load(&tmp).unwrap();
+            let root = meta.workspace_root.clone();
+            let opts = Options {
+                symbol_level: true,
+                ..Default::default()
+            };
+            let mut sink = Sink {
+                want_edges: true,
+                ..Default::default()
+            };
+            let (doc, _) = harvest(&tmp, &meta, &opts, Some(&mut sink)).unwrap();
+            let read = unwalked_read_files(&sink.read_files, &root);
+            let probed: BTreeSet<PathBuf> = [".generated/child.rs", ".generated/child/mod.rs"]
+                .iter()
+                .map(|rel| tmp.join("src").join(rel))
+                .collect();
+            assert!(probed.is_subset(&read), "{read:?}");
+            let path = cache_path(&meta);
+            write_cache(&path, 9, &doc, &read);
+            assert!(
+                read_cache(&path, 9, &root).is_some(),
+                "{created}: unchanged inputs hit"
+            );
+
+            let file = tmp.join("src").join(created);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, "pub fn added() {}\n").unwrap();
+            assert!(
+                read_cache(&path, 9, &root).is_none(),
+                "{created}: a module file that appears after the harvest must miss"
+            );
+            std::fs::remove_dir_all(&tmp).ok();
+        }
     }
 
     /// 캐시는 분석 대상 저장소 안의 경로다 — 그 자리에 심볼릭 링크가 있으면 따라가 읽지도 쓰지도 않는다.
