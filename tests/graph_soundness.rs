@@ -1207,6 +1207,336 @@ fn glob_members_shadow_only_under_their_own_cfg() {
     assert!(!any_edge(&doc, "globplain::main", "globplain::run"));
 }
 
+/// 글롭이 들이는 이름의 후보는 저마다 제 조건을 갖는다 — `mod api { #[cfg(test)] pub fn run() {} #[cfg(not(test))]
+/// pub use crate::prod::run; }`의 `use crate::api::*;`에서 `test`는 직접 선언한 `api::run`의 조건이고 재노출한
+/// `prod::run`의 조건은 `not(test)`다. 직접 선언의 조건을 모든 후보에 달면 `prod::run`이 `test`와 `not(test)`를
+/// 함께 요구하는 간선이 돼, 일반 빌드에서 실제로 도는 `prod::run`과 `live`가 미도달이 됐다. 재노출뿐인 이름
+/// (`#[cfg(test)] pub use crate::fake::run;`)도 그 조건에서만 바깥의 `run`을 가린다. 선언 순서와 무관하다.
+#[test]
+fn glob_member_candidates_keep_their_own_cfg() {
+    let direct = "#[cfg(test)] pub fn run() {}";
+    let reexport = "#[cfg(not(test))] pub use crate::prod::run;";
+    for (tag, first, second) in [
+        ("globsplit", direct, reexport),
+        ("globsplitrev", reexport, direct),
+    ] {
+        let doc = harvest(
+            tag,
+            &format!(
+                "fn live() {{}}\nmod prod {{ pub fn run() {{ crate::live() }} }}\n\
+                 mod api {{ {first} {second} }}\n\
+                 fn main() {{ use crate::api::*; run(); }}\n"
+            ),
+        );
+        let main = format!("{tag}::main");
+        assert_eq!(
+            firm(&doc, &main, &format!("{tag}::prod::run"), EdgeKind::Call),
+            [Some("not (test)".to_string())],
+            "{tag}"
+        );
+        assert_eq!(
+            firm(&doc, &main, &format!("{tag}::api::run"), EdgeKind::Call),
+            [Some("test".to_string())],
+            "{tag}"
+        );
+        assert_eq!(dead_ids_without_tests(&doc), Vec::<String>::new(), "{tag}");
+    }
+
+    // 재노출뿐인 이름 — 글롭이 그 이름을 내는 것은 재노출의 조건이 켜진 빌드에서만이다.
+    for (tag, first, second) in [
+        (
+            "globreexport",
+            "mod mock { #[cfg(test)] pub use crate::fake::run; }",
+            "fn run() { live() }",
+        ),
+        (
+            "globreexportrev",
+            "fn run() { live() }",
+            "mod mock { #[cfg(test)] pub use crate::fake::run; }",
+        ),
+    ] {
+        let doc = harvest(
+            tag,
+            &format!(
+                "fn live() {{}}\n#[cfg(test)] mod fake {{ pub fn run() {{}} }}\n{first}\n{second}\n\
+                 fn main() {{ use mock::*; run(); }}\n"
+            ),
+        );
+        let main = format!("{tag}::main");
+        assert_eq!(
+            firm(&doc, &main, &format!("{tag}::run"), EdgeKind::Call),
+            [Some("not (test)".to_string())],
+            "{tag}"
+        );
+        assert_eq!(
+            firm(&doc, &main, &format!("{tag}::fake::run"), EdgeKind::Call),
+            [Some("test".to_string())],
+            "{tag}"
+        );
+        assert_eq!(dead_ids_without_tests(&doc), Vec::<String>::new(), "{tag}");
+    }
+
+    // 경로 앞부분이 글롭의 이름일 때도 같다 — `imp`는 테스트에서 직접 선언한 모듈, 그 밖에서 재노출한 모듈이다.
+    let doc = harvest(
+        "globprefix",
+        "fn live() {}\nmod prod { pub fn run() { crate::live() } }\n\
+         mod api { #[cfg(test)] pub mod imp { pub fn run() {} } #[cfg(not(test))] pub use crate::prod as imp; }\n\
+         fn main() { use crate::api::*; imp::run(); }\n",
+    );
+    assert_eq!(
+        firm(
+            &doc,
+            "globprefix::main",
+            "globprefix::prod::run",
+            EdgeKind::Call
+        ),
+        [Some("not (test)".to_string())]
+    );
+    assert_eq!(
+        firm(
+            &doc,
+            "globprefix::main",
+            "globprefix::api::imp::run",
+            EdgeKind::Call
+        ),
+        [Some("test".to_string())]
+    );
+    assert_eq!(dead_ids_without_tests(&doc), Vec::<String>::new());
+}
+
+/// 조건부 `let`은 제 겹과 그 바깥의 이름만 가린다 — `#[cfg(not(test))] let run = || {}; { use crate::prod::run;
+/// run(); }`의 호출은 어느 빌드에서나 안쪽 블록이 들인 `prod::run`이다. `let`의 조건의 부정을 더 안쪽 `use`·아이템의
+/// 대상에까지 달면 일반 빌드에서 실제로 도는 `prod::run`이 테스트 전용 간선만 남아 미도달이 됐다. 같은 겹과 바깥의
+/// 이름은 여전히 `let`이 꺼진 빌드에서만 대상이다.
+#[test]
+fn conditional_let_does_not_gate_nearer_block_names() {
+    let mods = "fn live() {}\nmod prod { pub fn run() { crate::live() } }\nfn run() {}\n";
+    for (tag, body) in [
+        (
+            "condletuse",
+            "fn main() { #[cfg(not(test))] let run = || {}; { use crate::prod::run; run(); } }",
+        ),
+        (
+            "condletglob",
+            "fn main() { #[cfg(not(test))] let run = || {}; { use crate::prod::*; run(); } }",
+        ),
+        (
+            "condletdeep",
+            "fn main() { #[cfg(not(test))] let run = || {}; { { use crate::prod::run; { run(); } } } }",
+        ),
+    ] {
+        let doc = harvest(tag, &format!("{mods}{body}\n"));
+        let main = format!("{tag}::main");
+        assert_eq!(
+            firm(&doc, &main, &format!("{tag}::prod::run"), EdgeKind::Call),
+            [None],
+            "{tag}"
+        );
+        assert!(!any_edge(&doc, &main, &format!("{tag}::run")), "{tag}");
+        assert!(
+            !dead_ids_without_tests(&doc).contains(&format!("{tag}::prod::run")),
+            "{tag}"
+        );
+        assert!(
+            !dead_ids_without_tests(&doc).contains(&format!("{tag}::live")),
+            "{tag}"
+        );
+    }
+
+    // 같은 블록의 `use`와 바깥 블록의 `use`는 `let`에 가린다 — `let`이 꺼진 빌드에서만 대상이다.
+    for (tag, body) in [
+        (
+            "condletsame",
+            "fn main() { use crate::prod::run; #[cfg(not(test))] let run = || {}; run(); }",
+        ),
+        (
+            "condletouter",
+            "fn main() { use crate::prod::run; { #[cfg(not(test))] let run = || {}; run(); } }",
+        ),
+    ] {
+        let doc = harvest(tag, &format!("{mods}{body}\n"));
+        assert_eq!(
+            firm(
+                &doc,
+                &format!("{tag}::main"),
+                &format!("{tag}::prod::run"),
+                EdgeKind::Call
+            ),
+            [Some("not (not (test))".to_string())],
+            "{tag}"
+        );
+    }
+
+    // 안쪽의 조건부 `use`가 꺼진 빌드에서는 `let`이 꺼졌을 때만 모듈의 이름이다.
+    let doc = harvest(
+        "condletboth",
+        &format!(
+            "{mods}fn main() {{ #[cfg(test)] let run = || {{}}; {{ #[cfg(unix)] use crate::prod::run; run(); }} }}\n"
+        ),
+    );
+    assert_eq!(
+        firm(
+            &doc,
+            "condletboth::main",
+            "condletboth::prod::run",
+            EdgeKind::Call
+        ),
+        [Some("unix".to_string())]
+    );
+    assert_eq!(
+        firm(
+            &doc,
+            "condletboth::main",
+            "condletboth::run",
+            EdgeKind::Call
+        ),
+        [Some("all(not (test) , not (unix))".to_string())]
+    );
+}
+
+/// 블록 `use` 경로의 첫 이름은 그 블록(과 바깥 블록)이 묶은 이름이 먼저다 — `use crate::prod; use prod::run;`의
+/// `prod`는 앞의 `use`가 들인 모듈이고, 적힌 순서와 무관하다. 2018 판 이후 하위 모듈의 `use prod::run;`은 모듈에서
+/// 찾으면 외부 크레이트 이름일 뿐이라, 블록의 이름을 먼저 보지 않으면 `run()`이 미해석이 되고 실제로 도는
+/// `prod::run`과 `live`가 미도달이 됐다. 다른 이름으로 들인 모듈, 이어진 `use`, 글롭의 앞부분, `#[cfg]`로 갈린
+/// 앞부분도 같다. 블록이 선언한 `mod`의 이름이면 정점이 없는 지역 아이템이다.
+#[test]
+fn block_use_paths_start_from_names_the_block_binds() {
+    let mods = "fn live() {}\nmod prod { pub fn run() { crate::live() } pub mod deep { pub fn run() { crate::live() } } }\n\
+                mod mock { pub fn run() {} }\n";
+    for (tag, body) in [
+        ("blockprefix", "use crate::prod; use prod::run; run();"),
+        ("blockprefixrev", "use prod::run; use crate::prod; run();"),
+        ("blockprefixas", "use p::run; use crate::prod as p; run();"),
+        ("blockprefixglob", "use prod::*; use crate::prod; run();"),
+        (
+            "blockprefixouter",
+            "use crate::prod; { use prod::run; run(); }",
+        ),
+        ("blockprefixpath", "use crate::prod; { prod::run(); }"),
+    ] {
+        let doc = harvest(
+            tag,
+            &format!("{mods}mod sub {{ pub fn go() {{ {body} }} }}\nfn main() {{ sub::go() }}\n"),
+        );
+        assert_eq!(
+            firm(
+                &doc,
+                &format!("{tag}::sub::go"),
+                &format!("{tag}::prod::run"),
+                EdgeKind::Call
+            ),
+            [None],
+            "{tag}"
+        );
+        let dead = dead_ids(&doc);
+        assert!(
+            !dead.contains(&format!("{tag}::prod::run")),
+            "{tag}: {dead:?}"
+        );
+        assert!(!dead.contains(&format!("{tag}::live")), "{tag}: {dead:?}");
+    }
+
+    // 첫 이름이 블록의 글롭이 들인 것이고 그 글롭의 앞부분도 블록의 이름이다.
+    let doc = harvest(
+        "blockprefixglobbed",
+        &format!(
+            "{mods}mod sub {{ pub fn go() {{ use deep::run; use prod::*; use crate::prod; run(); }} }}\n\
+             fn main() {{ sub::go() }}\n"
+        ),
+    );
+    assert_eq!(
+        firm(
+            &doc,
+            "blockprefixglobbed::sub::go",
+            "blockprefixglobbed::prod::deep::run",
+            EdgeKind::Call
+        ),
+        [None]
+    );
+
+    // 이어진 `use` — 순서를 뒤섞어도 끝까지 따라간다.
+    let doc = harvest(
+        "blockprefixchain",
+        &format!(
+            "{mods}mod sub {{ pub fn go() {{ use deep::run; use prod::deep; use crate::prod; run(); }} }}\n\
+             fn main() {{ sub::go() }}\n"
+        ),
+    );
+    assert_eq!(
+        firm(
+            &doc,
+            "blockprefixchain::sub::go",
+            "blockprefixchain::prod::deep::run",
+            EdgeKind::Call
+        ),
+        [None]
+    );
+
+    // 앞부분이 `#[cfg]`로 갈렸으면 대상마다 그 조건이다.
+    let doc = harvest(
+        "blockprefixcfg",
+        &format!(
+            "{mods}mod sub {{ pub fn go() {{\n\
+                 #[cfg(test)] use crate::mock as imp;\n\
+                 #[cfg(not(test))] use crate::prod as imp;\n\
+                 use imp::run; run();\n\
+             }} }}\nfn main() {{ sub::go() }}\n"
+        ),
+    );
+    assert_eq!(
+        firm(
+            &doc,
+            "blockprefixcfg::sub::go",
+            "blockprefixcfg::prod::run",
+            EdgeKind::Call
+        ),
+        [Some("not (test)".to_string())]
+    );
+    assert_eq!(
+        firm(
+            &doc,
+            "blockprefixcfg::sub::go",
+            "blockprefixcfg::mock::run",
+            EdgeKind::Call
+        ),
+        [Some("test".to_string())]
+    );
+    assert!(!dead_ids_without_tests(&doc).contains(&"blockprefixcfg::live".to_string()));
+
+    // 바깥 블록의 `use`가 쓴 이름은 그 블록에서 읽는다 — 안쪽 블록이 같은 이름을 다시 묶어도 바뀌지 않는다.
+    let doc = harvest(
+        "blockprefixscope",
+        "mod api { pub mod thing { pub fn x() {} } }\nmod other { pub mod thing { pub fn x() {} } }\n\
+         fn main() { use api::thing; { use crate::other as api; use thing::x; x(); } }\n",
+    );
+    assert_eq!(
+        firm(
+            &doc,
+            "blockprefixscope::main",
+            "blockprefixscope::api::thing::x",
+            EdgeKind::Call
+        ),
+        [None]
+    );
+    assert!(!any_edge(
+        &doc,
+        "blockprefixscope::main",
+        "blockprefixscope::other::thing::x"
+    ));
+
+    // 블록이 선언한 모듈의 이름 — 크레이트 루트의 같은 이름 모듈이 아니다.
+    let doc = harvest(
+        "blockprefixlocal",
+        "mod prod { pub fn run() {} }\n\
+         fn main() { mod prod { pub fn run() {} } use prod::run; run(); }\n",
+    );
+    assert!(!any_edge(
+        &doc,
+        "blockprefixlocal::main",
+        "blockprefixlocal::prod::run"
+    ));
+}
+
 /// 블록의 `use`·아이템과 지역 묶음은 더 안쪽 것이 이긴다 — `let run = || {}; { use crate::prod::run; run(); }`의
 /// 호출은 `prod::run`이다. 지역 묶음을 늘 먼저 보면 안쪽 블록이 들인 함수가 미도달이 됐다. 같은 블록의 앞선
 /// `let`과 더 안쪽의 묶음(클로저·중첩 함수의 매개변수)은 여전히 `use`를 가린다.
