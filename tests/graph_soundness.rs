@@ -2098,3 +2098,320 @@ fn children_of_cfg_split_inline_modules_load_from_their_own_directory() {
         );
     }
 }
+
+/// 한 세그먼트 `use run as go;`의 `run`은 끝 이름이라 값·타입·매크로 이름공간 모두에서 읽는다 — 이웃 `use
+/// crate::prod::run;`이 함수를 들였으면 `go()`는 그 함수다. 경로 앞부분처럼 타입 이름공간에서만 읽으면 그
+/// `use`가 바깥의 `run`으로 읽혀 `go()`가 미해석이 되고 실제로 도는 `prod::run`이 미도달이 됐다.
+#[test]
+fn single_name_block_imports_keep_every_namespace() {
+    let mods = "fn live() {}\nmod prod { pub fn run() { crate::live() } }\n";
+    for (tag, body) in [
+        ("oneseg", "use crate::prod::run; use run as go; go();"),
+        ("onesegrev", "use run as go; use crate::prod::run; go();"),
+        ("onesegglob", "use crate::prod::*; use run as go; go();"),
+        ("oneseggrev", "use run as go; use crate::prod::*; go();"),
+        (
+            "onesegchain",
+            "use crate::prod::run; use run as a; use a as b; b();",
+        ),
+        (
+            "onesegouter",
+            "use crate::prod::run; { use run as go; go(); }",
+        ),
+    ] {
+        let doc = harvest(tag, &format!("{mods}fn main() {{ {body} }}\n"));
+        assert_eq!(
+            firm(
+                &doc,
+                &format!("{tag}::main"),
+                &format!("{tag}::prod::run"),
+                EdgeKind::Call
+            ),
+            [None],
+            "{tag}"
+        );
+        let dead = dead_ids(&doc);
+        assert!(
+            !dead.contains(&format!("{tag}::prod::run")),
+            "{tag}: {dead:?}"
+        );
+        assert!(!dead.contains(&format!("{tag}::live")), "{tag}: {dead:?}");
+    }
+
+    // 이름공간마다 따로 간다 — 값 `run`은 이웃 `use`의 함수고 타입 `run`은 바깥의 모듈이다.
+    let doc = harvest(
+        "onesegsplit",
+        &format!(
+            "{mods}mod run {{ pub fn deep() {{ crate::live() }} }}\n\
+             fn main() {{ use crate::prod::run; use run as go; go(); go::deep(); }}\n"
+        ),
+    );
+    for to in ["onesegsplit::prod::run", "onesegsplit::run::deep"] {
+        assert_eq!(
+            firm(&doc, "onesegsplit::main", to, EdgeKind::Call),
+            [None],
+            "{to}"
+        );
+    }
+
+    // 타입만 있는 이름과 두 이름공간에 다 있는 이름(유닛 struct)도 같다.
+    let doc = harvest(
+        "onesegtype",
+        "mod prod { pub struct Thing { pub x: u8 } pub struct Unit; }\n\
+         fn main() { use crate::prod::Thing; use Thing as T; let _ = T { x: 1 };\n\
+         use crate::prod::Unit; use Unit as U; let _ = U; }\n",
+    );
+    for to in ["onesegtype::prod::Thing", "onesegtype::prod::Unit"] {
+        assert_eq!(
+            firm(&doc, "onesegtype::main", to, EdgeKind::References),
+            [None],
+            "{to}"
+        );
+    }
+
+    // 블록이 선언한 함수의 다른 이름은 정점 없는 지역 아이템이다 — 바깥의 같은 이름으로 가지 않는다.
+    let doc = harvest(
+        "oneseglocal",
+        "fn run() {}\nfn main() { fn run() {} use run as go; go(); }\n",
+    );
+    assert!(!any_edge(&doc, "oneseglocal::main", "oneseglocal::run"));
+}
+
+/// 블록 `use`의 사슬(`use crate::a; use a::b; use b::c; ..`)은 길이와 무관하게 끝까지 따라간다 — 걸음 수로
+/// 끊으면 유효한 긴 사슬의 끝이 바뀌지 않은 채 모듈에서 읽혀 실제로 도는 호출이 미해석·미도달이 됐다.
+#[test]
+fn long_block_use_chains_resolve_to_their_end() {
+    // 모듈 `m0`‥과 그것을 한 걸음씩 들이는 `use`들. `nested`면 `m0 { m1 { .. { run } } }`로 겹쳐 선언하고,
+    // 아니면 나란히 두고 `m0`이 `m1`을 재노출한다(아주 깊은 겹침은 구문 분석부터 스택을 많이 쓴다). `sub`의 끝
+    // 이름과 같은 모듈은 끝 `use`가 바뀌지 않은 채 모듈에서 읽혔을 때 걸리는 미끼다.
+    let chain = |steps: usize, reversed: bool, nested: bool| -> (String, String) {
+        let mut mods = String::new();
+        let body = "pub fn run() { crate::live() }";
+        if nested {
+            for at in 0..steps {
+                mods.push_str(&format!("pub mod m{at} {{ "));
+            }
+            mods.push_str(body);
+            mods.push_str(&" }".repeat(steps));
+        } else {
+            for at in 0..steps - 1 {
+                mods.push_str(&format!(
+                    "pub mod m{at} {{ pub use crate::m{}; }}\n",
+                    at + 1
+                ));
+            }
+            mods.push_str(&format!("pub mod m{} {{ {body} }}", steps - 1));
+        }
+        let mut uses = vec!["use crate::m0;".to_string()];
+        for at in 1..steps {
+            uses.push(format!("use m{}::m{at};", at - 1));
+        }
+        uses.push(format!("use m{}::run;", steps - 1));
+        if reversed {
+            uses.reverse();
+        }
+        let target = if nested {
+            (0..steps).map(|at| format!("::m{at}")).collect::<String>()
+        } else {
+            format!("::m{}", steps - 1)
+        };
+        let main = format!(
+            "fn live() {{}}\n{mods}\n\
+             mod sub {{ pub mod m{last} {{ pub fn run() {{}} }}\n\
+             pub fn go() {{ {uses} run(); }} }}\n\
+             fn main() {{ sub::go(); }}\n",
+            last = steps - 1,
+            uses = uses.join(" "),
+        );
+        (main, format!("{target}::run"))
+    };
+    for (tag, steps, reversed, nested) in [
+        ("chain9", 9, false, true),
+        ("chain9rev", 9, true, true),
+        ("chain20rev", 20, true, true),
+        ("chain40", 40, false, false),
+        ("chain40rev", 40, true, false),
+        ("chain100rev", 100, true, false),
+    ] {
+        let (main, target) = chain(steps, reversed, nested);
+        let doc = harvest(tag, &main);
+        assert_eq!(
+            firm(
+                &doc,
+                &format!("{tag}::sub::go"),
+                &format!("{tag}{target}"),
+                EdgeKind::Call
+            ),
+            [None],
+            "{tag}"
+        );
+        assert!(
+            !any_edge(
+                &doc,
+                &format!("{tag}::sub::go"),
+                &format!("{tag}::sub::m{}::run", steps - 1)
+            ),
+            "{tag}"
+        );
+        let dead = dead_ids(&doc);
+        assert!(!dead.contains(&format!("{tag}::live")), "{tag}: {dead:?}");
+        assert!(
+            !doc.limitations
+                .iter()
+                .any(|l| l.contains("could not be resolved")),
+            "{tag}: {:?}",
+            doc.limitations
+        );
+    }
+
+    // 상한보다 긴 사슬은 끝까지 가지 못해도 다른 아이템으로 확정 간선을 달지 않는다 — 못 따라간 `use`는 센다.
+    let (main, _) = chain(300, true, false);
+    let doc = harvest("chain300rev", &main);
+    assert!(!any_edge(
+        &doc,
+        "chain300rev::sub::go",
+        "chain300rev::sub::m299::run"
+    ));
+    assert!(
+        doc.limitations
+            .iter()
+            .any(|l| l.contains("could not be resolved")),
+        "{:?}",
+        doc.limitations
+    );
+
+    // 서로를 가리키는 `use`는 컴파일되지 않는다 — 끝나기만 하면 된다.
+    let doc = harvest(
+        "usecycle",
+        "mod a { pub fn run() {} }\nmod b { pub fn run() {} }\n\
+         fn main() { use a as b; use b as a; a::run(); b::run(); }\n",
+    );
+    assert!(doc.vertices.iter().any(|v| v.id == "usecycle::main"));
+
+    // 조건으로 갈려 서로를 가리키는 것처럼 보이는 `use`는 빌드마다 바깥의 이름이다 — 테스트 빌드의 두 호출은
+    // `a::run`이고 일반 빌드의 두 호출은 `b::run`이다.
+    let doc = harvest(
+        "usecyclecfg",
+        "mod a { pub fn run() {} }\nmod b { pub fn run() {} }\n\
+         fn main() { #[cfg(test)] use a as b; #[cfg(not(test))] use b as a; a::run(); b::run(); }\n",
+    );
+    for to in ["usecyclecfg::a::run", "usecyclecfg::b::run"] {
+        assert!(
+            !firm(&doc, "usecyclecfg::main", to, EdgeKind::Call).is_empty(),
+            "{to}"
+        );
+    }
+    let plain = doc.without_tests();
+    assert!(!firm(
+        &plain,
+        "usecyclecfg::main",
+        "usecyclecfg::b::run",
+        EdgeKind::Call
+    )
+    .is_empty());
+    assert!(!any_edge(
+        &plain,
+        "usecyclecfg::main",
+        "usecyclecfg::a::run"
+    ));
+}
+
+/// 블록 `use`가 이름을 묶는 이름공간은 선언마다 본다 — 모듈과 함수가 같은 이름(같은 정점)으로 다른 조건에 있어도
+/// 타입 이름은 모듈이 있는 빌드에서만 묶이고, `type` 별칭·트레이트는 값 이름을 묶지 않는다.
+#[test]
+fn block_imports_bind_each_namespace_under_its_own_declarations() {
+    // 테스트 빌드에서만 모듈인 이름 — 일반 빌드의 `prod::run`은 바깥의 모듈이다.
+    for (tag, body) in [
+        ("declsplit", "use crate::mock::prod; use prod::run; run();"),
+        (
+            "declsplitrev",
+            "use prod::run; use crate::mock::prod; run();",
+        ),
+        ("declsplitpath", "use crate::mock::prod; prod::run();"),
+        ("declsplitglob", "use crate::mock::*; use prod::run; run();"),
+    ] {
+        let doc = harvest(
+            tag,
+            &format!(
+                "fn live() {{}}\nmod prod {{ pub fn run() {{ crate::live() }} }}\n\
+                 mod mock {{ #[cfg(test)] pub mod prod {{ pub fn run() {{}} }}\n\
+                 #[cfg(not(test))] pub fn prod() {{}} }}\n\
+                 fn main() {{ {body} }}\n"
+            ),
+        );
+        assert_eq!(
+            firm(
+                &doc,
+                &format!("{tag}::main"),
+                &format!("{tag}::mock::prod::run"),
+                EdgeKind::Call
+            ),
+            [Some("test".to_string())],
+            "{tag}"
+        );
+        assert_eq!(
+            firm(
+                &doc,
+                &format!("{tag}::main"),
+                &format!("{tag}::prod::run"),
+                EdgeKind::Call
+            ),
+            [Some("not (test)".to_string())],
+            "{tag}"
+        );
+        let dead = dead_ids_without_tests(&doc);
+        assert!(
+            !dead.contains(&format!("{tag}::prod::run")),
+            "{tag}: {dead:?}"
+        );
+        assert!(!dead.contains(&format!("{tag}::live")), "{tag}: {dead:?}");
+    }
+
+    // `type` 별칭·트레이트는 타입 이름공간뿐이다 — 값 자리 `run()`은 바깥의 함수다.
+    for (tag, decl, body) in [
+        ("declalias", "pub type run = u8;", "use crate::types::run;"),
+        (
+            "declaliasglob",
+            "pub type run = u8;",
+            "use crate::types::*;",
+        ),
+        ("decltrait", "pub trait run {}", "use crate::types::run;"),
+        ("decltraitglob", "pub trait run {}", "use crate::types::*;"),
+        (
+            "declaliasas",
+            "pub type run = u8;",
+            "use crate::types::run; use run as go; let _: go = 0;",
+        ),
+    ] {
+        let doc = harvest(
+            tag,
+            &format!(
+                "#![allow(non_camel_case_types)]\nfn live() {{}}\nmod types {{ {decl} }}\n\
+                 fn run() {{ live(); }}\nfn main() {{ {body} run(); }}\n"
+            ),
+        );
+        assert_eq!(
+            firm(
+                &doc,
+                &format!("{tag}::main"),
+                &format!("{tag}::run"),
+                EdgeKind::Call
+            ),
+            [None],
+            "{tag}"
+        );
+        assert!(
+            firm(
+                &doc,
+                &format!("{tag}::main"),
+                &format!("{tag}::types::run"),
+                EdgeKind::Call
+            )
+            .is_empty(),
+            "{tag}"
+        );
+        let dead = dead_ids(&doc);
+        assert!(!dead.contains(&format!("{tag}::run")), "{tag}: {dead:?}");
+        assert!(!dead.contains(&format!("{tag}::live")), "{tag}: {dead:?}");
+    }
+}
