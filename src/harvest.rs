@@ -2018,6 +2018,9 @@ impl BodyVisitor<'_> {
     ///
     /// `gate`는 같은 이름의 조건부 `let`이다 — 그 `let`이 묶인 겹과 그 바깥의 후보(모듈 포함)는 `let`이 꺼진
     /// 빌드에서만 대상이고, 더 안쪽 블록의 후보는 `let`을 가리니 그 조건과 무관하다.
+    ///
+    /// `use`는 경로가 가리키는 이름공간에만 이름을 묶는다([`Self::import_presence`]) — `use crate::mock::prod;`가
+    /// 함수 `prod`를 들였으면 `prod::run()`의 `prod`(타입 이름공간)는 여전히 바깥의 모듈이다.
     fn resolve_block_item(
         &self,
         segs: &[String],
@@ -2070,14 +2073,16 @@ impl BodyVisitor<'_> {
                 bound = true;
                 off.add(&Some(condition.clone()));
             }
-            if let Some(imports) = frame.uses.get(first) {
-                bound = true;
-                for import in imports {
+            // 경로 앞부분은 타입 이름공간에서 읽는다 — `use`는 경로가 가리키는 이름공간에만 이름을 묶는다.
+            let member_ns = if single { ns } else { Some(Ns::Type) };
+            for import in frame.uses.get(first).into_iter().flatten() {
+                for presence in self.import_presence(import, member_ns) {
+                    bound = true;
                     let mut full = import.path.clone();
                     full.extend(segs[1..].iter().cloned());
-                    let via = with_import_cfg(&import.cfg, &remaining);
+                    let via = with_import_cfg(&presence, &remaining);
                     self.block_candidates(&full, ns, &via, &mut hit);
-                    off.add(&import.cfg);
+                    off.add(&presence);
                 }
             }
             if off.unconditional {
@@ -2085,7 +2090,6 @@ impl BodyVisitor<'_> {
             }
             // 명시 `use`가 꺼진 빌드에서는 같은 겹의 글롭이 그 이름을 낸다.
             let explicit_off = with_import_cfg(&remaining, &off.all_off);
-            let member_ns = if single { ns } else { Some(Ns::Type) };
             for glob in &frame.globs {
                 let mut full = glob.path.clone();
                 full.extend(segs.iter().cloned());
@@ -2186,6 +2190,66 @@ impl BodyVisitor<'_> {
                 .all(|to| self.dep_crates.external.contains(to.target.as_str()))
     }
 
+    /// 정점 `target`이 이름공간 `ns`의 이름일 수 있는가 — 선언한 모듈의 아이템 표로 본다. 표가 모르는 정점
+    /// (배리언트·외부 크레이트)과 자리를 모르는 이름(`ns`가 없다)은 그렇다고 본다.
+    ///
+    /// 값 자리는 모듈만 뺀다([`Self::resolve_value_at`]과 같은 규칙 — 타입은 생성자가 값일 수 있다). 타입 자리
+    /// (경로 앞부분 포함)는 함수·상수·static·매크로뿐인 이름을 빼고, 매크로 자리는 매크로가 아닌 아이템을 뺀다.
+    fn fits_namespace(&self, target: &str, ns: Option<Ns>) -> bool {
+        let Some(ns) = ns else {
+            return true;
+        };
+        let module = self.tree.modules.contains_key(target);
+        let owner = target
+            .rsplit_once("::")
+            .and_then(|(parent, name)| Some((self.tree.modules.get(parent)?, name)));
+        let (value, ty, mac) = owner.map_or((false, false, false), |(m, name)| {
+            (
+                m.value_items.contains(name),
+                m.type_items.contains(name),
+                m.macro_items.contains(name),
+            )
+        });
+        match ns {
+            Ns::Value => !module || value,
+            Ns::Type => module || ty || !(value || mac),
+            Ns::Macro => mac || !(module || value || ty),
+        }
+    }
+
+    /// 블록 `use` 하나가 이름공간 `ns`에 이름을 묶는 조건들(`use`의 `#[cfg]` 포함) — 묶지 않으면 비어 있다.
+    ///
+    /// `use`는 경로가 가리키는 아이템이 있는 이름공간에만 이름을 묶는다. `mod mock { pub fn prod() {} }`의 `use
+    /// crate::mock::prod;`는 값 이름 `prod`뿐이라, 그 블록의 `use prod::run;`·`prod::run()`의 `prod`는 여전히 바깥의
+    /// 모듈이다 — 이름만 보고 묶였다고 하면 실제로 도는 `prod::run`이 미도달이 된다. 경로를 읽지 못했거나 그 이름이
+    /// 어느 이름공간에서 찾아도 `ns`의 것이면 `use`가 있는 빌드에서 늘 묶는다(컴파일되는 `use`는 대상이 있다).
+    /// 다른 이름공간에만 있는 대상이 섞였으면(`#[cfg(test)] pub use crate::stub as prod; #[cfg(not(test))] pub fn
+    /// prod() {}`) `ns`의 대상이 있는 조건에서만이다.
+    fn import_presence(&self, import: &BlockUse, ns: Option<Ns>) -> Vec<Option<String>> {
+        let (Some((last, owner)), Some(ns)) = (import.path.split_last(), ns) else {
+            return vec![import.cfg.clone()];
+        };
+        let lookup =
+            |space: Ns| self.glob_candidates(owner, std::slice::from_ref(last), Some(space));
+        let fits = |r: &Resolved| self.fits_namespace(&r.target, Some(ns));
+        let found = lookup(ns);
+        let foreign = [Ns::Value, Ns::Type, Ns::Macro]
+            .into_iter()
+            .filter(|space| *space != ns)
+            .flat_map(lookup)
+            .any(|r| !fits(&r));
+        if !foreign && found.iter().all(fits) {
+            return vec![import.cfg.clone()];
+        }
+        let presences: BTreeSet<Option<String>> = found
+            .iter()
+            .filter(|r| fits(r))
+            .map(|r| with_import_cfg(&import.cfg, &r.cfg))
+            .filter(|cfg| !cfg.as_deref().is_some_and(|c| cfg_contradicts([c])))
+            .collect();
+        presences.into_iter().collect()
+    }
+
     /// 글롭 `glob::*`을 거쳐 읽은 경로 `segs`의 대상들 — 대상마다 그 이름이 그 대상인 조건을 싣는다.
     ///
     /// 조건은 후보마다 다르다. 재노출로 들어온 대상(`#[cfg(not(test))] pub use crate::prod::run;`)은 해석 결과가
@@ -2279,7 +2343,10 @@ impl BodyVisitor<'_> {
         // use prod::*; use deep::run;`).
         let settled = |list: &[BlockUse], globs: &[BlockUse]| -> Vec<BlockUse> {
             list.iter()
-                .flat_map(|import| self.settle_block_use(frame, globs, import).0)
+                .flat_map(|import| {
+                    self.settle_block_use(frame, globs, import, MAX_BLOCK_USE_STEPS)
+                        .0
+                })
                 .collect()
         };
         let globs = settled(&frame.globs, &frame.globs);
@@ -2288,7 +2355,8 @@ impl BodyVisitor<'_> {
         let mut local: Vec<(String, Option<String>)> = Vec::new();
         for (name, imports) in &frame.uses {
             for import in imports {
-                let (paths, hidden) = self.settle_block_use(frame, &globs, import);
+                let (paths, hidden) =
+                    self.settle_block_use(frame, &globs, import, MAX_BLOCK_USE_STEPS);
                 if !paths.is_empty() {
                     uses.entry(name.clone()).or_default().extend(paths);
                 }
@@ -2324,109 +2392,131 @@ impl BodyVisitor<'_> {
     /// 첫 이름을 묶은 `use`가 `#[cfg]`로 갈렸으면 후보마다 그 조건의 경로 하나고, 모두 꺼진 빌드에서는 바깥 겹과
     /// 모듈의 이름이다([`Self::resolve_block_item`]과 같은 규칙). 바깥 겹의 `use`가 쓴 이름은 그 겹에서 읽은
     /// 것이라, 안쪽 겹이 같은 이름을 다시 묶어도 바꾼 경로를 다시 바꾸지 않는다.
+    ///
+    /// 경로의 첫 이름은 타입 이름공간에서 읽는다. 이웃 `use`가 값만 들였으면(`use crate::mock::prod;`의 함수
+    /// `prod`) 그 이름은 여전히 바깥의 모듈이고, 글롭이 내는 이름은 그 멤버가 있는 빌드에서만 바깥 이름을 가린다
+    /// (`mod mock { #[cfg(test)] pub use crate::stub as prod; }`의 `use crate::mock::*;`는 일반 빌드에서 `prod`를
+    /// 내지 않는다). 이름이 있는지와 글롭의 조건만 보면 일반 빌드의 `prod::run`이 사라진다. 이웃 `use`의 이름공간은
+    /// 그 경로를 먼저 바꿔야 알 수 있어 그것부터 바꾼다 — `depth`는 서로를 가리키는 `use`(`use a::x as b; use b::y
+    /// as a;`)에서 멈추는 남은 걸음 수다.
     fn settle_block_use(
         &self,
         frame: &BlockItems,
         globs: &[BlockUse],
         import: &BlockUse,
+        depth: usize,
     ) -> (Vec<BlockUse>, Vec<Option<String>>) {
         let top = self.block_items.len();
+        let first = import.path.first().map(String::as_str).unwrap_or_default();
+        if import.settled || depth == 0 || matches!(first, "" | "crate" | "self" | "super") {
+            let unchanged = BlockUse {
+                settled: true,
+                ..import.clone()
+            };
+            return (vec![unchanged], Vec::new());
+        }
         let (mut done, mut local) = (Vec::new(), Vec::new());
-        // (경로, 조건, 첫 이름을 찾기 시작할 겹) — 겹이 없으면 다 바꾼 경로다.
-        let mut work = vec![(
-            import.path.clone(),
-            import.cfg.clone(),
-            (!import.settled).then_some(top),
-        )];
-        // `use a::x as b; use b::y as a;`처럼 서로를 가리키는 경로는 끝나지 않는다 — 걸음 수로 막는다.
-        let mut steps = MAX_BLOCK_USE_STEPS;
-        while let Some((path, cfg, from)) = work.pop() {
-            let first = path.first().map(String::as_str).unwrap_or_default();
-            let from = match from {
-                Some(from) if steps > 0 && !matches!(first, "" | "crate" | "self" | "super") => {
-                    from
-                }
-                _ => {
-                    done.push(BlockUse {
-                        path,
-                        cfg,
-                        settled: true,
-                    });
+        let same = |other: &BlockUse| other.path == import.path && other.cfg == import.cfg;
+        let mut remaining = import.cfg.clone();
+        for at in (0..=top).rev() {
+            let scope = if at == top {
+                frame
+            } else {
+                &self.block_items[at]
+            };
+            if scope.types.contains(first) {
+                local.push(remaining);
+                return (done, local);
+            }
+            let mut off = BlockOff::default();
+            for condition in scope.cond_types.get(first).into_iter().flatten() {
+                let gate = Some(condition.clone());
+                local.push(with_import_cfg(&remaining, &gate));
+                off.add(&gate);
+            }
+            for binding in scope.uses.get(first).into_iter().flatten() {
+                // `use`는 제 경로의 첫 이름을 스스로 묶지 못한다.
+                if at == top && same(binding) {
                     continue;
                 }
-            };
-            steps -= 1;
-            let mut remaining = cfg;
-            let mut covered = false;
-            for at in (0..=from).rev() {
-                let scope = if at == top {
-                    frame
+                let (paths, hidden) = if at == top {
+                    self.settle_block_use(frame, globs, binding, depth - 1)
                 } else {
-                    &self.block_items[at]
+                    (vec![binding.clone()], Vec::new())
                 };
-                if scope.types.contains(first) {
-                    local.push(remaining.clone());
-                    covered = true;
-                    break;
-                }
-                let mut off = BlockOff::default();
-                for condition in scope.cond_types.get(first).into_iter().flatten() {
-                    let gate = Some(condition.clone());
+                // 이웃이 지역 모듈의 아이템을 들였다 — 이름공간을 모르니 타입 이름으로 본다.
+                for gate in hidden {
                     local.push(with_import_cfg(&remaining, &gate));
                     off.add(&gate);
                 }
-                for binding in scope.uses.get(first).into_iter().flatten() {
-                    // `use`는 제 경로의 첫 이름을 스스로 묶지 못한다.
-                    if at == top && binding.path == import.path && binding.cfg == import.cfg {
-                        continue;
+                for settled in paths {
+                    for presence in self.import_presence(&settled, Some(Ns::Type)) {
+                        let mut next = settled.path.clone();
+                        next.extend(import.path[1..].iter().cloned());
+                        done.push(BlockUse {
+                            path: next,
+                            cfg: with_import_cfg(&remaining, &presence),
+                            settled: true,
+                        });
+                        off.add(&presence);
                     }
-                    let mut next = binding.path.clone();
-                    next.extend(path[1..].iter().cloned());
-                    let again = (at == top && !binding.settled).then_some(top);
-                    work.push((next, with_import_cfg(&remaining, &binding.cfg), again));
-                    off.add(&binding.cfg);
                 }
-                if off.unconditional {
-                    covered = true;
-                    break;
-                }
-                // 명시 `use`가 꺼진 빌드에서는 같은 겹의 글롭이 그 이름을 낸다 — 글롭은 제 앞부분을 스스로 내지
-                // 못한다.
-                let explicit_off = with_import_cfg(&remaining, &off.all_off);
-                let scope_globs = if at == top { globs } else { &scope.globs };
-                for glob in scope_globs {
-                    if at == top && glob.path == import.path && glob.cfg == import.cfg {
-                        continue;
-                    }
-                    let mut member = glob.path.clone();
-                    member.push(first.to_string());
-                    let named = !self
-                        .tree
-                        .resolve_all_use(self.module, &member, self.dep_crates, Some(Ns::Type))
-                        .is_empty();
-                    if !named {
-                        continue;
-                    }
-                    let mut next = glob.path.clone();
-                    next.extend(path.iter().cloned());
-                    work.push((next, with_import_cfg(&explicit_off, &glob.cfg), None));
-                    off.add(&glob.cfg);
-                }
-                if off.unconditional {
-                    covered = true;
-                    break;
-                }
-                remaining = with_import_cfg(&remaining, &off.all_off);
             }
-            if !covered && !remaining.as_deref().is_some_and(|c| cfg_contradicts([c])) {
-                done.push(BlockUse {
-                    path,
-                    cfg: remaining,
-                    settled: true,
-                });
+            if off.unconditional {
+                return (done, local);
+            }
+            // 명시 `use`가 꺼진 빌드에서는 같은 겹의 글롭이 그 이름을 낸다 — 글롭은 제 앞부분을 스스로 내지 못한다.
+            let explicit_off = with_import_cfg(&remaining, &off.all_off);
+            let scope_globs = if at == top { globs } else { &scope.globs };
+            for glob in scope_globs {
+                if at == top && same(glob) {
+                    continue;
+                }
+                // 멤버가 있는 조건마다 바꾼 경로 하나다 — 직접 선언한 멤버(`#[cfg(test)] pub mod prod`)의 조건은
+                // 바꾼 경로를 읽을 때 해석이 싣지 않으니 여기서 단다(재노출의 조건은 겹쳐도 같은 표기다).
+                for member in self.glob_prefix_members(glob, &import.path[..1]) {
+                    let mut next = glob.path.clone();
+                    next.extend(import.path.iter().cloned());
+                    done.push(BlockUse {
+                        path: next,
+                        cfg: with_import_cfg(&explicit_off, &member),
+                        settled: true,
+                    });
+                    off.add(&member);
+                }
+            }
+            if off.unconditional {
+                return (done, local);
+            }
+            remaining = with_import_cfg(&remaining, &off.all_off);
+            if remaining.as_deref().is_some_and(|c| cfg_contradicts([c])) {
+                return (done, local);
             }
         }
+        done.push(BlockUse {
+            path: import.path.clone(),
+            cfg: remaining,
+            settled: true,
+        });
         (done, local)
+    }
+
+    /// 블록 글롭 `glob`이 경로 앞부분 이름 `name`(한 세그먼트)을 타입 이름공간에 내는 조건들(글롭의 `#[cfg]`
+    /// 포함) — 내지 않으면 비어 있다.
+    ///
+    /// 멤버마다 제 조건이 있다([`Self::glob_candidates`]) — `#[cfg(test)] pub use crate::stub as prod;`는 테스트
+    /// 빌드에서만 `prod`다. 값뿐인 멤버(`pub fn prod`)는 앞부분이 될 수 없고, 안을 볼 수 없는 외부 크레이트의
+    /// 글롭은 어떤 이름이든 그 크레이트 정점으로 읽히니 그 이름을 낸다고 보지 않는다(바깥의 이름이 남는다).
+    fn glob_prefix_members(&self, glob: &BlockUse, name: &[String]) -> Vec<Option<String>> {
+        let members: BTreeSet<Option<String>> = self
+            .glob_candidates(&glob.path, name, Some(Ns::Type))
+            .into_iter()
+            .filter(|r| !self.dep_crates.external.contains(r.target.as_str()))
+            .filter(|r| self.fits_namespace(&r.target, Some(Ns::Type)))
+            .map(|r| with_import_cfg(&glob.cfg, &r.cfg))
+            .filter(|cfg| !cfg.as_deref().is_some_and(|c| cfg_contradicts([c])))
+            .collect();
+        members.into_iter().collect()
     }
 
     /// 블록 `use`·글롭이 가리킨 전체 경로 `full`의 대상을 조건 `via` 아래 `hit`에 더한다. 대상은 정의 위치로
@@ -3067,6 +3157,7 @@ struct MethodPick {
 }
 
 /// 블록 안 `use` 하나가 묶은 이름.
+#[derive(Clone)]
 struct BlockUse {
     path: Vec<String>,
     /// `use`에 붙은 `#[cfg]` — 첫 이름을 블록의 다른 `use`로 바꿨으면 그 `use`의 조건도 든다.
@@ -3076,8 +3167,8 @@ struct BlockUse {
     settled: bool,
 }
 
-/// [`BodyVisitor::settle_block_use`]가 `use` 하나의 첫 이름을 바꿔 가는 걸음 수의 상한.
-const MAX_BLOCK_USE_STEPS: usize = 32;
+/// [`BodyVisitor::settle_block_use`]가 `use` 하나의 첫 이름을 이웃 `use`를 따라 바꿔 가는 걸음 수의 상한.
+const MAX_BLOCK_USE_STEPS: usize = 8;
 
 /// `#[cfg]`가 붙은 `let`이 묶은 이름 하나.
 #[derive(Clone)]

@@ -1540,6 +1540,283 @@ fn block_use_paths_start_from_names_the_block_binds() {
 /// 블록의 `use`·아이템과 지역 묶음은 더 안쪽 것이 이긴다 — `let run = || {}; { use crate::prod::run; run(); }`의
 /// 호출은 `prod::run`이다. 지역 묶음을 늘 먼저 보면 안쪽 블록이 들인 함수가 미도달이 됐다. 같은 블록의 앞선
 /// `let`과 더 안쪽의 묶음(클로저·중첩 함수의 매개변수)은 여전히 `use`를 가린다.
+/// `use`는 경로가 가리키는 이름공간에만 이름을 묶는다 — 값만 들인 `use crate::mock::prod;`(함수)는 경로 앞부분
+/// `prod::`(타입 이름공간)를 가리지 않는다. 이름만 보고 가렸다고 하면 실제로 도는 `prod::run`이 미도달이 된다.
+#[test]
+fn value_only_block_imports_do_not_shadow_path_prefixes() {
+    let mods = "fn live() {}\nmod prod { pub fn run() { crate::live() } }\nmod mock { pub fn prod() {} }\n";
+    for (tag, body) in [
+        ("nsprefix", "use crate::mock::prod; use prod::run; run();"),
+        (
+            "nsprefixrev",
+            "use prod::run; use crate::mock::prod; run();",
+        ),
+        ("nsprefixglob", "use crate::mock::*; use prod::run; run();"),
+        (
+            "nsprefixglobrev",
+            "use prod::run; use crate::mock::*; run();",
+        ),
+        ("nsprefixpath", "use crate::mock::prod; prod::run();"),
+        ("nsprefixglobpath", "use crate::mock::*; prod::run();"),
+        (
+            "nsprefixouter",
+            "use crate::mock::prod; { use prod::run; run(); }",
+        ),
+        (
+            "nsprefixas",
+            "use crate::mock::prod as p; use crate::prod as q; use q::run; run(); p();",
+        ),
+    ] {
+        let doc = harvest(tag, &format!("{mods}fn main() {{ {body} }}\n"));
+        assert_eq!(
+            firm(
+                &doc,
+                &format!("{tag}::main"),
+                &format!("{tag}::prod::run"),
+                EdgeKind::Call
+            ),
+            [None],
+            "{tag}"
+        );
+        let dead = dead_ids(&doc);
+        assert!(
+            !dead.contains(&format!("{tag}::prod::run")),
+            "{tag}: {dead:?}"
+        );
+        assert!(!dead.contains(&format!("{tag}::live")), "{tag}: {dead:?}");
+    }
+
+    // 값 자리의 같은 이름은 여전히 들인 함수다 — 두 이름공간이 따로 간다.
+    let doc = harvest(
+        "nsprefixboth",
+        &format!("{mods}fn main() {{ use crate::mock::prod; use prod::run; run(); prod(); }}\n"),
+    );
+    for to in ["nsprefixboth::prod::run", "nsprefixboth::mock::prod"] {
+        assert_eq!(
+            firm(&doc, "nsprefixboth::main", to, EdgeKind::Call),
+            [None],
+            "{to}"
+        );
+    }
+
+    // 거꾸로 모듈만 들인 `use`는 값 자리의 같은 이름을 가리지 않는다.
+    let doc = harvest(
+        "nsvalue",
+        "fn live() {}\nfn run() { live() }\nmod types { pub mod run { pub fn go() {} } }\n\
+         fn main() { use crate::types::run; run(); run::go(); }\n",
+    );
+    for to in ["nsvalue::run", "nsvalue::types::run::go"] {
+        assert_eq!(
+            firm(&doc, "nsvalue::main", to, EdgeKind::Call),
+            [None],
+            "{to}"
+        );
+    }
+    assert!(!dead_ids(&doc).contains(&"nsvalue::live".to_string()));
+
+    // 두 이름공간에 다 있는 이름(모듈과 함수)을 들였으면 앞부분은 들인 모듈이다.
+    let doc = harvest(
+        "nsprefixdual",
+        "mod prod { pub fn run() {} }\n\
+         mod mock { pub fn prod() {} pub mod prod { pub fn run() {} } }\n\
+         fn main() { use crate::mock::prod; use prod::run; run(); }\n",
+    );
+    assert_eq!(
+        firm(
+            &doc,
+            "nsprefixdual::main",
+            "nsprefixdual::mock::prod::run",
+            EdgeKind::Call
+        ),
+        [None]
+    );
+    assert!(!any_edge(
+        &doc,
+        "nsprefixdual::main",
+        "nsprefixdual::prod::run"
+    ));
+
+    // 들인 이름이 빌드에 따라 모듈이거나 함수면, 모듈인 빌드에서만 앞부분을 가린다.
+    for (tag, body) in [
+        (
+            "nsprefixsplit",
+            "use crate::mock::prod; use prod::run; run();",
+        ),
+        (
+            "nsprefixsplitrev",
+            "use prod::run; use crate::mock::prod; run();",
+        ),
+        ("nsprefixsplitpath", "use crate::mock::prod; prod::run();"),
+    ] {
+        let doc = harvest(
+            tag,
+            &format!(
+                "fn live() {{}}\nmod prod {{ pub fn run() {{ crate::live() }} }}\n\
+                 pub mod stub {{ pub fn run() {{}} }}\n\
+                 mod mock {{ #[cfg(test)] pub use crate::stub as prod; #[cfg(not(test))] pub fn prod() {{}} }}\n\
+                 fn main() {{ {body} }}\n"
+            ),
+        );
+        assert_eq!(
+            firm(
+                &doc,
+                &format!("{tag}::main"),
+                &format!("{tag}::stub::run"),
+                EdgeKind::Call
+            ),
+            [Some("test".to_string())],
+            "{tag}"
+        );
+        assert_eq!(
+            firm(
+                &doc,
+                &format!("{tag}::main"),
+                &format!("{tag}::prod::run"),
+                EdgeKind::Call
+            ),
+            [Some("not (test)".to_string())],
+            "{tag}"
+        );
+        let dead = dead_ids_without_tests(&doc);
+        assert!(
+            !dead.contains(&format!("{tag}::prod::run")),
+            "{tag}: {dead:?}"
+        );
+        assert!(!dead.contains(&format!("{tag}::live")), "{tag}: {dead:?}");
+    }
+}
+
+/// 글롭이 내는 앞부분 이름은 그 멤버가 있는 빌드에서만 바깥 이름을 가린다 — `#[cfg(test)] pub use crate::stub as
+/// prod;`를 낸 `use crate::mock::*;`는 일반 빌드에서 `prod`를 내지 않으니 `prod::run`은 바깥 모듈의 것이다.
+#[test]
+fn glob_prefix_members_shadow_only_under_their_own_cfg() {
+    let head = "fn live() {}\nmod prod { pub fn run() { crate::live() } }\npub mod stub { pub fn run() {} }\n";
+    let reexport = "mod mock { #[cfg(test)] pub use crate::stub as prod; }\n";
+    let direct = "mod mock { #[cfg(test)] pub mod prod { pub fn run() {} } }\n";
+    for (tag, mock, body, test_target) in [
+        (
+            "globprefix",
+            reexport,
+            "use crate::mock::*; use prod::run; run();",
+            "stub::run",
+        ),
+        (
+            "globprefixrev",
+            reexport,
+            "use prod::run; use crate::mock::*; run();",
+            "stub::run",
+        ),
+        (
+            "globprefixpath",
+            reexport,
+            "use crate::mock::*; prod::run();",
+            "stub::run",
+        ),
+        (
+            "globprefixouter",
+            reexport,
+            "use crate::mock::*; { use prod::run; run(); }",
+            "stub::run",
+        ),
+        (
+            "globprefixmod",
+            direct,
+            "use crate::mock::*; use prod::run; run();",
+            "mock::prod::run",
+        ),
+        (
+            "globprefixmodrev",
+            direct,
+            "use prod::run; use crate::mock::*; run();",
+            "mock::prod::run",
+        ),
+    ] {
+        let doc = harvest(tag, &format!("{head}{mock}fn main() {{ {body} }}\n"));
+        assert_eq!(
+            firm(
+                &doc,
+                &format!("{tag}::main"),
+                &format!("{tag}::{test_target}"),
+                EdgeKind::Call
+            ),
+            [Some("test".to_string())],
+            "{tag}"
+        );
+        assert_eq!(
+            firm(
+                &doc,
+                &format!("{tag}::main"),
+                &format!("{tag}::prod::run"),
+                EdgeKind::Call
+            ),
+            [Some("not (test)".to_string())],
+            "{tag}"
+        );
+        // 테스트를 빼든 넣든 일반 빌드의 호출 대상은 살아 있다.
+        for dead in [dead_ids(&doc), dead_ids_without_tests(&doc)] {
+            assert!(
+                !dead.contains(&format!("{tag}::prod::run")),
+                "{tag}: {dead:?}"
+            );
+            assert!(!dead.contains(&format!("{tag}::live")), "{tag}: {dead:?}");
+        }
+    }
+
+    // 글롭 자체가 `#[cfg]`를 달았으면 멤버의 조건과 겹친다 — 나머지 빌드는 모두 바깥 모듈이다.
+    let doc = harvest(
+        "globprefixboth",
+        &format!(
+            "{head}mod mock {{ #[cfg(unix)] pub use crate::stub as prod; }}\n\
+             fn main() {{ #[cfg(test)] use crate::mock::*; use prod::run; run(); }}\n"
+        ),
+    );
+    assert_eq!(
+        firm(
+            &doc,
+            "globprefixboth::main",
+            "globprefixboth::stub::run",
+            EdgeKind::Call
+        ),
+        [Some("all(test , unix)".to_string())]
+    );
+    let outer = firm(
+        &doc,
+        "globprefixboth::main",
+        "globprefixboth::prod::run",
+        EdgeKind::Call,
+    );
+    assert_eq!(outer.len(), 1, "{outer:?}");
+    assert!(outer[0].is_some(), "{outer:?}");
+    let dead = dead_ids_without_tests(&doc);
+    assert!(
+        !dead.contains(&"globprefixboth::prod::run".to_string()),
+        "{dead:?}"
+    );
+
+    // 조건 없는 멤버는 여전히 바깥 이름을 완전히 가린다.
+    let doc = harvest(
+        "globprefixplain",
+        &format!(
+            "{head}mod mock {{ pub use crate::stub as prod; }}\n\
+             fn main() {{ use prod::run; use crate::mock::*; run(); }}\n"
+        ),
+    );
+    assert_eq!(
+        firm(
+            &doc,
+            "globprefixplain::main",
+            "globprefixplain::stub::run",
+            EdgeKind::Call
+        ),
+        [None]
+    );
+    assert!(!any_edge(
+        &doc,
+        "globprefixplain::main",
+        "globprefixplain::prod::run"
+    ));
+}
+
 #[test]
 fn inner_block_imports_shadow_outer_locals() {
     let mods = "mod prod { pub fn run() {} }\nmod mock { pub fn run() {} }\nfn noop() {}\n";
