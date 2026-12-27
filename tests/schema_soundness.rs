@@ -936,4 +936,271 @@ pub mod imported { use sqlx::query; pub fn function() { query("from real_use"); 
     )
     .doc();
     assert_eq!(statics(&doc), set(&["real_main"]), "{doc:#}");
+    // 답이 갈린 `db.rs`의 두 호출은 버리지 않고 동적 사실로 남긴다.
+    assert_eq!(dynamics(&doc), 2, "{doc:#}");
+
+    // 루트 파일을 읽지 못한 2015 판 타깃의 모듈도 같다 — 루트가 그 이름을 묶었는지 모른다.
+    let doc = Workspace::with_edition(
+        "edition-unread",
+        "2015",
+        &[("lib.rs", "mod db;\nfn broken( {\n"), ("db.rs", db)],
+    )
+    .doc();
+    assert_eq!(statics(&doc), set(&[]), "{doc:#}");
+    assert_eq!(dynamics(&doc), 2, "{doc:#}");
+}
+
+/// `#[cfg]`가 붙은 크레이트 루트의 선언은 그 빌드에서만 이름을 묶는다 — 2015 판의 `::sqlx::..`·`use sqlx::..`가
+/// 읽는 이름이다. 어느 빌드에도 없는 `#[cfg(any())] mod sqlx {}`를 선언으로 치면 진짜 sqlx 호출이 없는 모듈의
+/// 것으로 읽혀 `from real_…`이 사실도 한계도 없이 사라졌다. 테스트 빌드에만 있는 `#[cfg(test)] mod sqlx`는 테스트
+/// 코드에서만 가리고, 일부 빌드에만 있는 선언(`#[cfg(feature = "mock")] mod sqlx`)은 어느 쪽인지 모르는 것이다 —
+/// 확정한 관계도 조용한 누락도 아닌 동적 사실로 남는다.
+#[test]
+fn conditional_crate_root_names_bind_only_in_their_builds() {
+    let db = "use sqlx::query_scalar;\n\
+              pub fn in_module() { ::sqlx::query(\"from module_function\"); query_scalar(\"from module_use\"); }\n";
+
+    // 어느 빌드에도 없는 선언은 이름을 묶지 않는다 — 판과 무관하다.
+    let lib = r#"
+extern crate sqlx;
+#[cfg(any())] mod sqlx { pub fn query(_: &str) {} }
+#[cfg(all(test, not(test)))] use other as sqlx;
+mod other { pub fn query(_: &str) {} }
+mod db;
+pub fn absolute() { ::sqlx::query("from real_absolute"); }
+pub fn imported() { use sqlx::query; query("from real_import"); }
+pub fn relative() { sqlx::query("from real_relative"); }
+pub fn macro_path() { ::sqlx::query!("from real_macro"); }
+pub mod sub { use sqlx::*; pub fn glob() { query_as("from real_glob"); } }
+"#;
+    for edition in ["2015", "2018", "2021"] {
+        let doc = Workspace::with_edition(
+            &format!("cfg-dead-{edition}"),
+            edition,
+            &[("lib.rs", lib), ("db.rs", db)],
+        )
+        .doc();
+        assert_eq!(
+            statics(&doc),
+            set(&[
+                "real_absolute",
+                "real_import",
+                "real_relative",
+                "real_macro",
+                "real_glob",
+                "module_function",
+                "module_use",
+            ]),
+            "{edition}: {doc:#}"
+        );
+        assert_eq!(dynamics(&doc), 0, "{edition}: {doc:#}");
+    }
+
+    // 테스트 빌드에만 있는 선언은 테스트 코드에서만 가린다.
+    let lib = r#"
+#[cfg(not(test))] extern crate sqlx;
+#[cfg(test)] mod sqlx { pub fn query(_: &str) {} pub fn query_scalar(_: &str) {} }
+mod db;
+use sqlx::query_scalar;
+pub fn absolute() { ::sqlx::query("from real_absolute"); }
+pub fn imported() { use sqlx::query; query("from real_import"); }
+pub fn root_import() { query_scalar("from real_root_import"); }
+pub fn relative() { sqlx::query("from real_relative"); }
+#[cfg(not(test))] pub mod prod { pub fn only() { ::sqlx::query("from real_prod_only"); } }
+#[cfg(test)]
+mod tests {
+    use sqlx::query;
+    pub fn absolute() { ::sqlx::query("from ghost_test_absolute"); }
+    pub fn imported() { query("from ghost_test_import"); }
+}
+#[test]
+fn direct() {
+    ::sqlx::query("from ghost_test_fn");
+    sqlx::query("from ghost_test_relative");
+    query_scalar("from ghost_test_root_import");
+}
+"#;
+    let doc = Workspace::with_edition("cfg-test", "2015", &[("lib.rs", lib), ("db.rs", db)]).doc();
+    assert_eq!(
+        statics(&doc),
+        set(&[
+            "real_absolute",
+            "real_import",
+            "real_root_import",
+            "real_relative",
+            "real_prod_only",
+            "module_function",
+            "module_use",
+        ]),
+        "{doc:#}"
+    );
+    assert_eq!(dynamics(&doc), 0, "{doc:#}");
+
+    // 일부 빌드에만 있는 선언 — 나머지 빌드에서는 외부 크레이트다(`extern crate`를 적었든 아니든).
+    let calls = r#"
+pub fn absolute() { ::sqlx::query("from maybe_absolute"); }
+pub fn imported() { use sqlx::query; query("from maybe_import"); }
+pub fn relative() { sqlx::query("from maybe_relative"); }
+pub fn macro_path() { ::sqlx::query!("from maybe_macro"); }
+pub fn glob() { use sqlx::*; query_as("from maybe_glob"); }
+pub fn sentence() { ::sqlx::query("SELECT id FROM sentence_call"); }
+pub fn sentence_macro() { ::sqlx::query!("SELECT id FROM sentence_macro"); }
+"#;
+    let mock = "#[cfg(feature = \"mock\")] mod sqlx { pub fn query(_: &str) {} }\n";
+    for (tag, head) in [
+        (
+            "cfg-feature-extern",
+            "#[cfg(not(feature = \"mock\"))] extern crate sqlx;\n",
+        ),
+        ("cfg-feature-bare", ""),
+    ] {
+        let lib = format!("{head}{mock}{calls}");
+        let doc = Workspace::with_edition(tag, "2015", &[("lib.rs", &lib)]).doc();
+        // 그것만으로 SQL 문장인 리터럴은 어느 함수에 넘겼든 읽는다 — 동적 사실을 겹쳐 내지 않는다.
+        assert_eq!(
+            statics(&doc),
+            set(&["sentence_call", "sentence_macro"]),
+            "{tag}: {doc:#}"
+        );
+        assert_eq!(dynamics(&doc), 5, "{tag}: {doc:#}");
+        assert!(
+            limitations(&doc)
+                .iter()
+                .any(|l| l.starts_with("unjoined-dynamic-relations: 5 ")),
+            "{tag}: {doc:#}"
+        );
+    }
+
+    // 조건들이 모든 빌드를 덮으면 그 이름은 어느 빌드에서나 지역 모듈이다.
+    let lib = format!(
+        "{mock}#[cfg(not(feature = \"mock\"))] mod sqlx {{ pub fn query(_: &str) {{}} }}\n{calls}"
+    );
+    let doc = Workspace::with_edition("cfg-feature-covered", "2015", &[("lib.rs", &lib)]).doc();
+    assert_eq!(
+        statics(&doc),
+        set(&["sentence_call", "sentence_macro"]),
+        "{doc:#}"
+    );
+    assert_eq!(dynamics(&doc), 0, "{doc:#}");
+}
+
+/// 모듈과 블록의 `#[cfg]` 선언도 그 빌드에서만 이름을 묶는다. 조건을 보지 않으면 없는 선언이 SQL API 이름을 가려
+/// 실제 호출이 사라진다(`#[cfg(any())] fn query`, 테스트가 아닌 코드에서 본 `#[cfg(test)] use crate::mock::query;`).
+/// 일부 빌드에서만 가려지는 이름은 동적 사실이고, 선언이 있는 빌드에서 늘 SQL 크레이트의 것인 이름
+/// (`#[cfg(feature = "pg")] use sqlx::query;`)은 그대로 확정한다.
+#[test]
+fn conditional_declarations_shadow_sql_names_only_in_their_builds() {
+    let lib = r#"
+use sqlx::query;
+mod mock { pub fn query(_: &str) {} pub fn query_as(_: &str) {} }
+#[cfg(any())] mod sqlx { pub fn query(_: &str) {} }
+pub fn dead_mod() { sqlx::query("from real_dead_mod"); }
+pub fn dead_fn() { #[cfg(any())] fn query(_: &str) {} query("from real_dead_fn"); }
+pub mod view {
+    use sqlx::query;
+    pub fn prod() { #[cfg(test)] use crate::mock::query; query("from real_prod_view"); }
+    #[test] fn test() { #[cfg(test)] use crate::mock::query; query("from ghost_test_view"); }
+    #[cfg(test)] fn helper() { #[cfg(not(test))] use crate::mock::query; query("from real_test_view"); }
+}
+pub mod feature {
+    use sqlx::query;
+    pub fn shadowed() { #[cfg(feature = "mock")] use crate::mock::query; query("from maybe_feature_fn"); }
+    pub fn covered() {
+        #[cfg(feature = "mock")] use crate::mock::query;
+        #[cfg(not(feature = "mock"))] fn query(_: &str) {}
+        query("from ghost_feature_covered");
+    }
+}
+pub mod pg {
+    #[cfg(feature = "pg")] use sqlx::query;
+    #[cfg(feature = "pg")] pub fn gated() { query("from real_feature_import"); }
+}
+pub mod split {
+    #[cfg(feature = "pg")] use sqlx::query;
+    #[cfg(not(feature = "pg"))] use crate::mock::query;
+    pub fn either() { query("from maybe_split_import"); }
+}
+pub mod alias {
+    #[cfg(test)] use crate::mock as sqlx;
+    pub fn prod() { sqlx::query("from real_alias_prod"); }
+    #[test] fn test() { sqlx::query("from ghost_alias_test"); }
+}
+pub mod feature_alias {
+    #[cfg(feature = "mock")] use crate::mock as sqlx;
+    pub fn either() { sqlx::query("from maybe_alias_feature"); }
+}
+pub mod test_import {
+    #[cfg(test)] use sqlx::query_as;
+    #[cfg(test)] fn helper() { query_as("from real_test_import"); }
+    pub fn unbound() { query_as("from maybe_absent_import"); }
+}
+"#;
+    let doc = doc_of("cfg-scopes", lib);
+    assert_eq!(
+        statics(&doc),
+        set(&[
+            "real_dead_mod",
+            "real_dead_fn",
+            "real_prod_view",
+            "real_test_view",
+            "real_feature_import",
+            "real_alias_prod",
+            "real_test_import",
+        ]),
+        "{doc:#}"
+    );
+    // maybe_feature_fn, maybe_split_import, maybe_alias_feature, maybe_absent_import.
+    assert_eq!(dynamics(&doc), 4, "{doc:#}");
+    assert!(
+        limitations(&doc)
+            .iter()
+            .any(|l| l.starts_with("unjoined-dynamic-relations: 4 ")),
+        "{doc:#}"
+    );
+}
+
+/// `use sqlx;`는 크레이트 이름을 그대로 들인다 — 뒤따르는 `sqlx::query(..)`는 그 크레이트의 호출이다. 다른 경로의
+/// 임포트처럼 적으면 `sqlx`가 가려진 이름이 되어 SQL 호출이 사실도 한계도 없이 사라졌다. 2015 판에서는 그
+/// `use`도 크레이트 루트의 이름을 읽는다.
+#[test]
+fn single_name_crate_imports_keep_the_crate_name() {
+    let lib = r#"
+pub mod plain { use sqlx; pub fn f() { sqlx::query("from real_single"); } }
+pub mod grouped { use sqlx::{self, query_as}; pub fn f() { sqlx::query("from real_self"); query_as("from real_grouped"); } }
+pub mod orm { use diesel; pub fn f() { diesel::sql_query("from real_orm"); } }
+pub fn block() { use sqlx; sqlx::query("from real_block"); }
+pub mod other { pub mod sqlx { pub fn query(_: &str) {} } }
+pub mod nested { use super::other::sqlx; pub fn f() { sqlx::query("from ghost_nested"); } }
+"#;
+    let all = [
+        "real_single",
+        "real_self",
+        "real_grouped",
+        "real_orm",
+        "real_block",
+    ];
+    for edition in ["2015", "2021"] {
+        let head = if edition == "2015" {
+            "extern crate sqlx;\nextern crate diesel;\n"
+        } else {
+            ""
+        };
+        let doc = Workspace::with_edition(
+            &format!("single-{edition}"),
+            edition,
+            &[("lib.rs", &format!("{head}{lib}"))],
+        )
+        .doc();
+        assert_eq!(statics(&doc), set(&all), "{edition}: {doc:#}");
+        assert_eq!(dynamics(&doc), 0, "{edition}: {doc:#}");
+    }
+
+    // 2015 판 루트가 그 이름을 지역 모듈로 묶었으면 `use sqlx;`가 들이는 것도 그 모듈이다.
+    let lib = r#"
+mod sqlx { pub fn query(_: &str) {} }
+pub mod plain { use sqlx; pub fn f() { sqlx::query("from ghost_single"); } }
+"#;
+    let doc = Workspace::with_edition("single-local", "2015", &[("lib.rs", lib)]).doc();
+    assert_eq!(statics(&doc), set(&[]), "{doc:#}");
+    assert_eq!(dynamics(&doc), 0, "{doc:#}");
 }

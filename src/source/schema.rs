@@ -24,6 +24,7 @@
 //! 조인하지 못하는 이유를 소비자가 셀 수 있어야 한다.
 
 use crate::cargo_meta;
+use crate::cfgeval;
 use crate::source::HarvestInputs;
 use proc_macro2::{Span, TokenStream, TokenTree};
 use serde::Serialize;
@@ -511,23 +512,40 @@ struct DieselDecl {
 /// 다른 모듈의 `use sqlx::query`가 이 모듈의 평범한 `fn query`를 SQL API로 만든다.
 #[derive(Default)]
 struct Scope {
-    binds: UseBindings,
-    /// 이 스코프가 정의한 fn 이름 — 글롭과 바깥 스코프의 임포트를 가린다. 아이템이라 블록 어디에
-    /// 적혀도 블록 전체에서 보인다.
-    local_fns: BTreeSet<String>,
+    /// `#[cfg]`가 없는 아이템이 묶은 이름.
+    items: Items,
+    /// `#[cfg]`가 붙은 아이템이 묶은 이름 — 조건마다 한 층이다. 조건이 성립하는 빌드에서만 이름을 묶는다
+    /// ([`Scope::layers`]).
+    gated: Vec<Gated>,
     /// 이 스코프에서 **지금까지** 묶인 값 이름 — 함수·클로저 매개변수, 패턴 바인딩, 이미 지나온
     /// `let`. 아이템과 달리 적힌 자리 뒤에서만 보이고, 같은 스코프의 `use`·fn보다 먼저다(`use
     /// sqlx::query; let query = other;` 뒤의 `query(..)`는 지역 값이다).
     values: BTreeSet<String>,
     /// 함수 아이템의 매개변수 스코프인가 — 중첩 fn은 바깥 함수의 지역 값을 보지 못한다(아이템은 본다).
     fn_boundary: bool,
-    /// 이 스코프가 정의한 `macro_rules!` 이름.
-    local_macros: BTreeSet<String>,
-    /// 이 스코프가 정의한 타입 이름공간의 이름(mod·struct·enum·union·trait·type) — 한정 경로의 첫 세그먼트가
-    /// 이 이름이면 바깥의 크레이트 별칭이 아니다([`crate_name_scoped`]).
-    local_types: BTreeSet<String>,
     /// 모듈 스코프인가 — 모듈은 바깥의 `use`를 물려받지 않는다.
     module: bool,
+}
+
+/// 스코프의 아이템들이 묶은 이름 — 아이템이라 블록 어디에 적혀도 블록 전체에서 보인다.
+#[derive(Default)]
+struct Items {
+    binds: UseBindings,
+    /// 정의한 fn 이름 — 글롭과 바깥 스코프의 임포트를 가린다.
+    local_fns: BTreeSet<String>,
+    /// 정의한 `macro_rules!` 이름.
+    local_macros: BTreeSet<String>,
+    /// 정의한 타입 이름공간의 이름(mod·struct·enum·union·trait·type) — 한정 경로의 첫 세그먼트가
+    /// 이 이름이면 바깥의 크레이트 별칭이 아니다([`crate_name_scoped`]).
+    local_types: BTreeSet<String>,
+}
+
+/// 같은 `#[cfg]` 조건이 붙은 아이템들의 층.
+struct Gated {
+    cfg: String,
+    /// 테스트가 아닌 빌드와 테스트 빌드에서 이 조건의 아이템이 있는가([`build_facts`]).
+    present: [Present; 2],
+    items: Items,
 }
 
 impl Scope {
@@ -573,7 +591,54 @@ impl Scope {
         }
     }
 
+    /// 아이템 하나가 묶는 이름을 넣는다 — `#[cfg]`가 붙은 아이템은 그 조건의 층에 넣는다.
+    ///
+    /// 조건을 보지 않고 한 표에 넣으면 없는 선언이 이름을 가린다: `#[cfg(any())] mod sqlx {}`나 테스트가
+    /// 아닌 코드에서 본 `#[cfg(test)] mod sqlx { .. }` 아래의 `sqlx::query(..)`가 없는 모듈의 것으로 읽혀 실제
+    /// SQL 호출이 사라진다. 어느 빌드에도 없는 선언은 층도 만들지 않는다.
     fn add_item(&mut self, item: &syn::Item) {
+        let Some(cfg) = crate::modtree::cfg_of(item_attrs(item)) else {
+            return self.items.add(item);
+        };
+        let present = [false, true].map(|tests| present(Some(&cfg), &build_facts(tests)));
+        if present == [Present::Never; 2] {
+            return;
+        }
+        let at = match self.gated.iter().position(|layer| layer.cfg == cfg) {
+            Some(at) => at,
+            None => {
+                self.gated.push(Gated {
+                    cfg,
+                    present,
+                    items: Items::default(),
+                });
+                self.gated.len() - 1
+            }
+        };
+        self.gated[at].items.add(item);
+    }
+
+    /// 이 스코프의 층들 — (`tests` 빌드에 있는가, 조건, 이름). 조건 없는 아이템의 층이 먼저다.
+    fn layers(&self, tests: bool) -> impl Iterator<Item = (Present, Option<&str>, &Items)> {
+        let gated = self.gated.iter().map(move |layer| {
+            let present = layer.present[usize::from(tests)];
+            (present, Some(layer.cfg.as_str()), &layer.items)
+        });
+        std::iter::once((Present::Always, None, &self.items)).chain(gated)
+    }
+
+    /// 이 스코프가 `macro_rules! name`을 정의했는가 — 조건이 붙은 것도 센다.
+    fn defines_macro(&self, name: &str) -> bool {
+        self.items.local_macros.contains(name)
+            || self
+                .gated
+                .iter()
+                .any(|layer| layer.items.local_macros.contains(name))
+    }
+}
+
+impl Items {
+    fn add(&mut self, item: &syn::Item) {
         match item {
             syn::Item::Use(u) => {
                 let mut prefix = Vec::new();
@@ -587,27 +652,71 @@ impl Scope {
                     self.local_macros.insert(name.to_string());
                 }
             }
-            syn::Item::Mod(m) => {
-                self.local_types.insert(m.ident.to_string());
-            }
-            syn::Item::Struct(s) => {
-                self.local_types.insert(s.ident.to_string());
-            }
-            syn::Item::Enum(e) => {
-                self.local_types.insert(e.ident.to_string());
-            }
-            syn::Item::Union(u) => {
-                self.local_types.insert(u.ident.to_string());
-            }
-            syn::Item::Trait(t) => {
-                self.local_types.insert(t.ident.to_string());
-            }
-            syn::Item::Type(t) => {
-                self.local_types.insert(t.ident.to_string());
-            }
-            _ => {}
+            other => self.local_types.extend(type_item_name(other)),
         }
     }
+
+    /// 이 층이 직접 묶은 이름 `name` — SQL 크레이트에서 들였으면 그 (크레이트, 원래 이름), 다른 경로에서
+    /// 들였거나 직접 정의했으면(지역 fn·`macro_rules!`) 안쪽 None이다. 묶지 않았으면 None이다.
+    fn explicit(&self, name: &str, macro_position: bool) -> Option<Option<(&'static str, String)>> {
+        if let Some((krate, orig)) = self.binds.db_imports.get(name) {
+            return Some(Some((*krate, orig.clone())));
+        }
+        let defined = if macro_position {
+            self.local_macros.contains(name)
+        } else {
+            self.local_fns.contains(name)
+        };
+        (defined || self.binds.other_imports.contains(name)).then_some(None)
+    }
+}
+
+/// 아이템이 타입 이름공간에 묶는 이름(mod·struct·enum·union·trait·type).
+fn type_item_name(item: &syn::Item) -> Option<String> {
+    let ident = match item {
+        syn::Item::Mod(m) => &m.ident,
+        syn::Item::Struct(s) => &s.ident,
+        syn::Item::Enum(e) => &e.ident,
+        syn::Item::Union(u) => &u.ident,
+        syn::Item::Trait(t) => &t.ident,
+        syn::Item::Type(t) => &t.ident,
+        _ => return None,
+    };
+    Some(ident.to_string())
+}
+
+/// 아이템의 속성 — `use`·`extern crate`까지 본다([`crate::harvest::attrs_of`]는 정점이 되는 아이템만 안다).
+fn item_attrs(item: &syn::Item) -> &[syn::Attribute] {
+    match item {
+        syn::Item::Use(u) => &u.attrs,
+        syn::Item::ExternCrate(x) => &x.attrs,
+        other => crate::harvest::attrs_of(other),
+    }
+}
+
+/// `#[cfg]`가 붙은 선언이 있는 빌드.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Present {
+    Always,
+    Never,
+    Sometimes,
+}
+
+/// 조건 `cfg`의 선언이 팩트 `facts`의 빌드에 있는가 — 조건이 없으면 늘 있고, 팩트로 증명하지 못한 조건
+/// (feature·플랫폼)은 일부 빌드에만 있다.
+fn present(cfg: Option<&str>, facts: &cfgeval::Facts) -> Present {
+    match cfgeval::eval_opt(cfg, facts) {
+        Some(true) => Present::Always,
+        Some(false) => Present::Never,
+        None => Present::Sometimes,
+    }
+}
+
+/// 테스트 빌드인가만 아는 팩트 — 그 밖의 조건은 미지다.
+fn build_facts(tests: bool) -> cfgeval::Facts {
+    let mut facts = cfgeval::Facts::default();
+    facts.flags.insert("test".to_string(), tests);
+    facts
 }
 
 /// 함수 시그니처의 매개변수가 묶는 이름들.
@@ -669,54 +778,19 @@ struct UseBindings {
     other_imports: BTreeSet<String>,
 }
 
-impl UseBindings {
-    /// 크레이트 `krate`에서 들였다고 적은 이름을 SQL API가 아닌 이름으로 돌린다 — 그 `use` 경로의 첫 이름이
-    /// 외부 크레이트가 아닐 때다([`RootNames::shadowed`]).
-    fn demote(&mut self, krate: &str) {
-        let imported: Vec<String> = self
-            .db_imports
-            .iter()
-            .filter(|(_, (from, _))| *from == krate)
-            .map(|(name, _)| name.clone())
-            .collect();
-        for name in imported {
-            self.db_imports.remove(&name);
-            self.other_imports.insert(name);
-        }
-        let aliases: Vec<String> = self
-            .crate_aliases
-            .iter()
-            .filter(|(_, from)| **from == krate)
-            .map(|(name, _)| name.clone())
-            .collect();
-        for name in aliases {
-            self.crate_aliases.remove(&name);
-            self.other_imports.insert(name);
-        }
-        match krate {
-            "sqlx" => self.sqlx_glob = false,
-            "diesel" => self.diesel_glob = false,
-            _ => {}
-        }
-    }
-}
-
 /// 한 파일의 사실을 모은다. 모듈·블록에 들어설 때마다 그 스코프의 `use`와 지역
 /// 정의를 먼저 모아(뒤에 적힌 `use`도 앞의 사용처에 보인다) 이름을 그 스코프에서 푼다.
 fn scan_file(scan: &mut SchemaScan, file: &Path, src: &str, ast: &syn::File, roots: RootNames<'_>) {
-    let shadowed = roots.shadowed();
     let mut ctx = FileCtx {
         scan,
         lines: LineIndex::new(src),
         file,
         roots,
-        shadowed,
-        scopes: Vec::new(),
+        tests: usize::from(test_only(&ast.attrs)),
+        scopes: vec![Scope::of_items(&ast.items)],
         open: BTreeMap::new(),
         open_macros: BTreeMap::new(),
     };
-    let root = ctx.scope(Scope::of_items(&ast.items));
-    ctx.scopes.push(root);
     ctx.visit_file(ast);
 }
 
@@ -775,8 +849,9 @@ struct FileCtx<'a> {
     file: &'a Path,
     /// 이 파일을 실을 수 있는 크레이트 루트들 — 앞 `::`가 붙은 경로의 첫 이름을 읽는 데 쓴다.
     roots: RootNames<'a>,
-    /// 이 파일의 `use`가 SQL 크레이트로 읽으면 안 되는 크레이트 이름들([`RootNames::shadowed`]).
-    shadowed: Vec<&'static str>,
+    /// 지금 자리를 감싸는 테스트 전용 아이템(`#[cfg(test)]`·`#[test]`)의 수 — 0이 아니면 테스트 빌드의 코드로,
+    /// 아니면 테스트가 아닌 빌드의 코드로 읽는다. `#[cfg(test)] mod sqlx { .. }`는 테스트 코드의 `sqlx`만 가린다.
+    tests: usize,
     /// 안쪽이 뒤인 스코프 스택 — 맨 앞은 파일의 루트 모듈이다.
     scopes: Vec<Scope>,
     /// `+`로 이어 붙는 문자열 리터럴(시작 바이트) → 열린 경계.
@@ -796,11 +871,17 @@ impl<'ast> Visit<'ast> for FileCtx<'ast> {
         syn::visit::visit_attribute(self, node);
     }
 
+    fn visit_item(&mut self, node: &'ast syn::Item) {
+        let tests = usize::from(test_only(item_attrs(node)));
+        self.tests += tests;
+        syn::visit::visit_item(self, node);
+        self.tests -= tests;
+    }
+
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
         match &node.content {
             Some((_, items)) => {
-                let scope = self.scope(Scope::of_items(items));
-                self.scopes.push(scope);
+                self.scopes.push(Scope::of_items(items));
                 syn::visit::visit_item_mod(self, node);
                 self.scopes.pop();
             }
@@ -809,8 +890,7 @@ impl<'ast> Visit<'ast> for FileCtx<'ast> {
     }
 
     fn visit_block(&mut self, node: &'ast syn::Block) {
-        let scope = self.scope(Scope::of_block(node));
-        self.scopes.push(scope);
+        self.scopes.push(Scope::of_block(node));
         syn::visit::visit_block(self, node);
         self.scopes.pop();
     }
@@ -831,9 +911,12 @@ impl<'ast> Visit<'ast> for FileCtx<'ast> {
     }
 
     fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        let tests = usize::from(test_only(&node.attrs));
+        self.tests += tests;
         self.scopes.push(Scope::of_signature(&node.sig));
         syn::visit::visit_impl_item_fn(self, node);
         self.scopes.pop();
+        self.tests -= tests;
     }
 
     fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
@@ -1032,6 +1115,10 @@ fn collect_use(tree: &syn::UseTree, prefix: &mut Vec<String>, binds: &mut UseBin
             let name = n.ident.to_string();
             if let Some(k) = krate {
                 binds.db_imports.insert(name.clone(), (k, name));
+            } else if let (Some(k), true) = (db_crate(Some(name.as_str())), prefix.is_empty()) {
+                // `use sqlx;` — 크레이트 이름을 그 이름 그대로 들인다. 다른 경로의 임포트로 적으면 뒤따르는
+                // `sqlx::query(..)`의 `sqlx`가 가려진 이름이 되어 SQL 호출이 사라진다.
+                binds.crate_aliases.insert(name, k);
             } else if name == "self" {
                 // `use a::query::{self};`는 앞 세그먼트 이름을 묶는다.
                 binds.other_imports.extend(prefix.last().cloned());
@@ -1081,16 +1168,25 @@ fn db_crate(first: Option<&str>) -> Option<&'static str> {
     }
 }
 
-/// 비한정 이름을 바인딩으로 푼다 — `macro_position`이면 매크로 표, 아니면 함수 표로
-/// 글롭 근거를 가른다.
+/// 비한정 이름을 바인딩으로 푼다 — 명시적 임포트가 먼저고, 없으면 글롭이다.
 fn resolve_use_name(
     name: &str,
     binds: &UseBindings,
     macro_position: bool,
 ) -> Option<(&'static str, String)> {
-    if let Some((k, orig)) = binds.db_imports.get(name) {
-        return Some((*k, orig.clone()));
+    match binds.db_imports.get(name) {
+        Some((k, orig)) => Some((*k, orig.clone())),
+        None => resolve_use_glob(name, binds, macro_position),
     }
+}
+
+/// 비한정 이름을 글롭 임포트로 푼다 — `macro_position`이면 매크로 표, 아니면 함수 표로
+/// 글롭 근거를 가른다. 글롭은 그 크레이트가 실제로 가진 이름일 때만 근거가 된다.
+fn resolve_use_glob(
+    name: &str,
+    binds: &UseBindings,
+    macro_position: bool,
+) -> Option<(&'static str, String)> {
     if binds.sqlx_glob {
         let known = if macro_position {
             sqlx_macro_arg(name).is_some() || sqlx_file_macro_arg(name).is_some()
@@ -1114,43 +1210,129 @@ fn resolve_use_name(
     None
 }
 
-/// 비한정 이름을 스코프 스택에서 푼다 — 안쪽 블록부터 감싸는 모듈까지만 본다.
-/// 명시적 `use`가 먼저고, 그 스코프가 같은 이름을 직접 정의했거나(지역 fn·변수·
-/// `macro_rules!`) 다른 경로에서 들여왔으면 글롭과 바깥 스코프의 임포트는 가려진다.
+/// 비한정 이름을 스코프 스택에서 푼다 — 안쪽 블록부터 감싸는 모듈까지만 본다. 답은 (크레이트, 원래 이름,
+/// 확실한가)다.
+///
+/// 명시적 `use`가 먼저고, 그 스코프가 같은 이름을 직접 정의했거나(지역 fn·변수·`macro_rules!`) 다른 경로에서
+/// 들여왔으면 글롭과 바깥 스코프의 임포트는 가려진다. `tests`는 테스트 빌드의 코드에서 읽는가다 —
+/// `#[cfg]`가 붙은 선언은 그 빌드에 있을 때만 이름을 묶는다([`Scope::layers`]).
+///
+/// 확실하지 않은 답은 빌드에 따라 SQL 크레이트의 것이기도 하고 아니기도 한 이름이다: 일부 빌드에만 있는 선언
+/// (`#[cfg(feature = "mock")] fn query(..)`)이 가렸거나, 2015 판에서 `use sqlx::..`의 `sqlx`를 크레이트 루트가
+/// 일부 빌드에서만 다른 것으로 묶었다([`RootNames::absolute`]). SQL API가 아니라고 버리면 실제 빌드의 SQL 호출이
+/// 사실도 한계도 없이 사라지고, 맞다고 읽으면 평범한 함수에 넘긴 문자열이 테이블이 된다.
 fn resolve_scoped(
     scopes: &[Scope],
     name: &str,
     macro_position: bool,
-) -> Option<(&'static str, String)> {
+    tests: bool,
+    roots: &RootNames<'_>,
+) -> Option<(&'static str, String, bool)> {
+    let mut answers = Answers::default();
+    // 이 빌드에 없는 선언이 SQL 크레이트에서 들인 같은 이름 — 다른 답이 하나도 없을 때만 쓴다.
+    let mut absent = None;
     // 함수 아이템 경계를 넘으면 바깥의 지역 값은 보이지 않는다 — `use`와 fn 아이템만 보인다.
     let mut values_visible = true;
     for scope in scopes.iter().rev() {
         // 지역 값(매개변수·지나온 `let`)은 같은 스코프의 `use`보다 먼저다 — 매크로 이름공간은 가리지 않는다.
         if !macro_position && values_visible && scope.values.contains(name) {
-            return None;
+            answers.other = true;
+            break;
         }
         values_visible &= !scope.fn_boundary;
-        if let Some((k, orig)) = scope.binds.db_imports.get(name) {
-            return Some((*k, orig.clone()));
-        }
-        // 다른 경로에서 들여온 같은 이름은 글롭과 바깥 스코프의 SQL 임포트를 가린다.
-        let shadowed = scope.binds.other_imports.contains(name)
-            || if macro_position {
-                scope.local_macros.contains(name)
-            } else {
-                scope.local_fns.contains(name)
+        // 이 스코프가 모든 빌드에서 그 이름을 묶었는가 — 그러면 글롭과 바깥 스코프는 보이지 않는다.
+        let mut closed = false;
+        let mut conditions = Vec::new();
+        for (present, cfg, items) in scope.layers(tests) {
+            let Some(bound) = items.explicit(name, macro_position) else {
+                continue;
             };
-        if shadowed {
-            return None;
+            match present {
+                Present::Never => absent = absent.or(bound),
+                Present::Always => {
+                    answers.add(bound, tests, roots);
+                    closed = true;
+                }
+                Present::Sometimes => {
+                    answers.add(bound, tests, roots);
+                    conditions.extend(cfg);
+                }
+            }
         }
-        if let Some(hit) = resolve_use_name(name, &scope.binds, macro_position) {
-            return Some(hit);
+        closed |= cfgeval::exhaustive(conditions, &[("test", tests)]);
+        if closed {
+            break;
         }
-        if scope.module {
+        for (present, _, items) in scope.layers(tests) {
+            let Some(hit) = resolve_use_glob(name, &items.binds, macro_position) else {
+                continue;
+            };
+            match present {
+                Present::Never => absent = absent.or(Some(hit)),
+                // 글롭의 크레이트 이름이 SQL 크레이트가 아니면(2015 판 루트의 `mod sqlx`) 그 글롭은 근거가
+                // 아니다 — 이름을 가리지도 않는다.
+                Present::Always | Present::Sometimes => {
+                    closed |= answers.add_glob(hit, tests, roots) && present == Present::Always;
+                }
+            }
+        }
+        if closed || scope.module {
             break;
         }
     }
-    None
+    match (answers.sql, answers.unsure, answers.other) {
+        (Some((krate, orig)), None, false) => Some((krate, orig, true)),
+        (Some((krate, orig)), _, _) | (None, Some((krate, orig)), _) => Some((krate, orig, false)),
+        (None, None, true) => None,
+        (None, None, false) => absent.map(|(krate, orig)| (krate, orig, false)),
+    }
+}
+
+/// [`resolve_scoped`]가 스코프의 층들에서 모은 답.
+#[derive(Default)]
+struct Answers {
+    /// SQL 크레이트의 아이템이라는 답.
+    sql: Option<(&'static str, String)>,
+    /// 빌드나 크레이트 루트에 따라 SQL 크레이트의 아이템이라는 답.
+    unsure: Option<(&'static str, String)>,
+    /// SQL API가 아니라는 답이 있었다.
+    other: bool,
+}
+
+impl Answers {
+    /// 층 하나가 직접 묶은 이름의 답을 더한다([`Items::explicit`]).
+    fn add(&mut self, bound: Option<(&'static str, String)>, tests: bool, roots: &RootNames<'_>) {
+        match bound {
+            Some(hit) => self.other |= !self.add_glob(hit, tests, roots),
+            None => self.other = true,
+        }
+    }
+
+    /// SQL 크레이트 `krate`에서 들였다고 적힌 이름의 답을 더한다 — 그 `use` 경로의 `krate`가 이 빌드에서 외부
+    /// 크레이트가 아니면(2015 판의 `use` 경로는 크레이트 루트부터 읽는다) 더하지 않고 false다.
+    fn add_glob(
+        &mut self,
+        hit: (&'static str, String),
+        tests: bool,
+        roots: &RootNames<'_>,
+    ) -> bool {
+        let slot = match roots.absolute(hit.0, tests) {
+            Named::Crate(named) if named == hit.0 => &mut self.sql,
+            Named::Maybe(_) => &mut self.unsure,
+            _ => return false,
+        };
+        slot.get_or_insert(hit);
+        true
+    }
+}
+
+/// 테스트 빌드에만 있는 아이템인가 — `#[test]`·`#[bench]`이거나 `#[cfg]`가 테스트 없이는 성립하지 않는다.
+fn test_only(attrs: &[syn::Attribute]) -> bool {
+    crate::harvest::is_test_entry(attrs)
+        || present(
+            crate::modtree::cfg_of(attrs).as_deref(),
+            &build_facts(false),
+        ) == Present::Never
 }
 
 /// 한정 경로의 첫 세그먼트를 크레이트 이름으로 정규화한다 —
@@ -1159,72 +1341,189 @@ fn crate_name<'a>(seg: &'a str, binds: &UseBindings) -> &'a str {
     binds.crate_aliases.get(seg).copied().unwrap_or(seg)
 }
 
+/// 경로의 첫 이름이 가리키는 것.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Named<'s> {
+    /// 늘 이 이름의 크레이트다.
+    Crate(&'s str),
+    /// 빌드나 크레이트 루트에 따라 이 SQL 크레이트이기도 하고 다른 것이기도 하다.
+    Maybe(&'static str),
+    /// 크레이트가 아닌 다른 것(지역 모듈, 다른 경로의 별칭)이다.
+    Other,
+}
+
+/// 갈린 답들을 하나로 모은다 — 모두 같으면 그 답이고, 갈렸는데 SQL 크레이트일 수 있으면 [`Named::Maybe`]다.
+fn blend<'s>(answers: &BTreeSet<Named<'s>>) -> Named<'s> {
+    if let (Some(only), 1) = (answers.first(), answers.len()) {
+        return *only;
+    }
+    answers
+        .iter()
+        .find_map(|answer| match answer {
+            Named::Crate(krate) => db_crate(Some(krate)),
+            Named::Maybe(krate) => Some(*krate),
+            Named::Other => None,
+        })
+        .map_or(Named::Other, Named::Maybe)
+}
+
 /// [`crate_name`]의 스코프판 — 감싸는 모듈까지의 크레이트 별칭을 본다. 그 이름을 더 안쪽 스코프가 다른 경로에서
-/// 들였거나(`use crate::other as sql;`) 직접 정의했으면(`mod sql { .. }`) 크레이트가 아니라 `None`이다.
+/// 들였거나(`use crate::other as sql;`) 직접 정의했으면(`mod sql { .. }`) 크레이트가 아니다.
 ///
 /// 별칭 표만 보면 `use sqlx as sql;` 아래 `{ use crate::other as sql; sql::query("from ghost"); }`의 `sql`이
 /// 안쪽 임포트를 지나쳐 바깥 별칭으로 풀려, 평범한 함수에 넘긴 문자열이 확인된 SQL 인자로 읽혔다. 비한정 이름의
-/// [`resolve_scoped`]와 같은 규칙이다 — 같은 스코프에서는 크레이트 별칭이 먼저다.
+/// [`resolve_scoped`]와 같은 규칙이다 — `#[cfg]`가 붙은 선언은 `tests` 빌드에 있을 때만 이름을 묶고, 일부
+/// 빌드에만 있는 선언이 가린 이름은 나머지 빌드의 답과 섞어 [`Named::Maybe`]가 된다. 별칭이 가리키는 크레이트
+/// 이름(`use sqlx as db;`의 `sqlx`)은 2015 판에서 크레이트 루트의 이름이다([`RootNames::absolute`]).
 ///
 /// 앞 `::`가 붙은 경로는 이 스코프들에서 읽지 않는다([`FileCtx::crate_of`]).
-fn crate_name_scoped<'a>(seg: &'a str, scopes: &[Scope]) -> Option<&'a str> {
+fn crate_name_scoped<'a>(
+    seg: &'a str,
+    scopes: &[Scope],
+    tests: bool,
+    roots: &RootNames<'_>,
+) -> Named<'a> {
+    let mut answers = BTreeSet::new();
+    // 이 빌드에 없는 선언이 그 이름으로 들인 SQL 크레이트 — 다른 답이 하나도 없을 때만 쓴다.
+    let mut absent = None;
     for scope in scopes.iter().rev() {
-        if let Some(k) = scope.binds.crate_aliases.get(seg) {
-            return Some(k);
+        let mut conditions = Vec::new();
+        for (present, cfg, items) in scope.layers(tests) {
+            let alias = items.binds.crate_aliases.get(seg).copied();
+            let bound = alias.is_some()
+                || items.binds.other_imports.contains(seg)
+                || items.local_types.contains(seg);
+            if !bound {
+                continue;
+            }
+            if present == Present::Never {
+                absent = absent.or(alias);
+                continue;
+            }
+            answers.insert(alias.map_or(Named::Other, |krate| roots.absolute(krate, tests)));
+            if present == Present::Always {
+                return blend(&answers);
+            }
+            conditions.extend(cfg);
         }
-        if scope.binds.other_imports.contains(seg) || scope.local_types.contains(seg) {
-            return None;
+        if cfgeval::exhaustive(conditions, &[("test", tests)]) {
+            return blend(&answers);
         }
         if scope.module {
             break;
         }
     }
-    Some(seg)
+    match absent {
+        Some(krate) if answers.is_empty() && db_crate(Some(seg)).is_none() => Named::Maybe(krate),
+        _ => {
+            answers.insert(Named::Crate(seg));
+            blend(&answers)
+        }
+    }
 }
 
-/// 2015 판 크레이트 루트 하나가 묶은 이름 — 그 판에서 앞 `::`가 붙은 경로의 첫 이름은 여기서 찾는다.
+/// 2015 판 크레이트 루트 하나가 묶은 이름 — 그 판에서 앞 `::`가 붙은 경로와 `use` 경로의 첫 이름은 여기서 찾는다.
 struct LegacyRoot {
-    /// 루트 모듈의 `use`와 지역 정의.
-    scope: Scope,
-    /// `extern crate real as name;`이 묶은 이름 → 그 크레이트가 SQL 크레이트면 그 이름이다(아니면 None).
-    renamed: BTreeMap<String, Option<&'static str>>,
+    /// 루트의 선언이 이름마다 묶은 것 — 선언마다 하나다. `#[cfg]`로 갈린 선언이 같은 이름을 여러 번 묶는다.
+    names: BTreeMap<String, Vec<RootBinding>>,
+}
+
+/// 루트의 선언 하나가 이름 하나에 묶은 것.
+struct RootBinding {
+    /// 선언의 `#[cfg]` 조건.
+    cfg: Option<String>,
+    bound: Bound,
+}
+
+/// 루트의 선언이 이름에 묶은 것의 종류.
+#[derive(Clone, Copy)]
+enum Bound {
+    /// 외부 SQL 크레이트(`extern crate sqlx;`·`extern crate sqlx as db;`).
+    Crate(&'static str),
+    /// 루트의 이름 `sqlx`·`diesel`의 별칭(`use sqlx as db;`) — 루트가 그 이름을 무엇으로 묶었는지를 따른다.
+    Alias(&'static str),
+    /// 그 밖의 것(지역 모듈·타입, 다른 경로의 `use`, 다른 크레이트).
+    Other,
 }
 
 impl LegacyRoot {
     fn of(ast: &syn::File) -> LegacyRoot {
-        let mut renamed = BTreeMap::new();
+        let mut names: BTreeMap<String, Vec<RootBinding>> = BTreeMap::new();
         for item in &ast.items {
-            if let syn::Item::ExternCrate(x) = item {
-                if let Some((_, name)) = &x.rename {
-                    let real = match x.ident.to_string().as_str() {
-                        "sqlx" => Some("sqlx"),
-                        "diesel" => Some("diesel"),
-                        _ => None,
+            let cfg = crate::modtree::cfg_of(item_attrs(item));
+            let mut bind = |name: String, bound: Bound| {
+                names.entry(name).or_default().push(RootBinding {
+                    cfg: cfg.clone(),
+                    bound,
+                });
+            };
+            match item {
+                syn::Item::ExternCrate(x) => {
+                    let real = db_crate(Some(x.ident.to_string().as_str()));
+                    let name = match &x.rename {
+                        Some((_, name)) => name.to_string(),
+                        None => x.ident.to_string(),
                     };
-                    renamed.insert(name.to_string(), real);
+                    bind(name, real.map_or(Bound::Other, Bound::Crate));
+                }
+                syn::Item::Use(u) => {
+                    let mut binds = UseBindings::default();
+                    collect_use(&u.tree, &mut Vec::new(), &mut binds);
+                    for (name, krate) in binds.crate_aliases {
+                        // `use sqlx;`는 루트의 그 이름을 다시 들일 뿐이다 — 새로 묶는 것이 없다.
+                        if name != krate {
+                            bind(name, Bound::Alias(krate));
+                        }
+                    }
+                    for name in binds.other_imports {
+                        bind(name, Bound::Other);
+                    }
+                }
+                other => {
+                    if let Some(name) = type_item_name(other) {
+                        bind(name, Bound::Other);
+                    }
                 }
             }
         }
-        let mut root = LegacyRoot {
-            scope: Scope::of_items(&ast.items),
-            renamed,
-        };
-        // 루트 자신의 `use sqlx::..`·`use sqlx as db;`도 루트의 이름을 따른다 — 루트가 `sqlx`를 다른 것으로
-        // 묶었으면 그 `use`는 SQL 크레이트의 것이 아니다.
-        for krate in SQL_CRATES {
-            if root.crate_of(krate) != Some(krate) {
-                root.scope.binds.demote(krate);
-            }
-        }
-        root
+        LegacyRoot { names }
     }
 
-    /// 루트에서 읽은 이름 `seg`의 크레이트 — 루트가 그 이름으로 다른 것을 묶었으면 None이다.
-    fn crate_of<'s>(&self, seg: &'s str) -> Option<&'s str> {
-        match self.renamed.get(seg) {
-            Some(real) => *real,
-            None => crate_name_scoped(seg, std::slice::from_ref(&self.scope)),
+    /// 루트에서 읽은 이름 `seg`가 가리키는 것 — `tests`면 테스트 빌드, 아니면 테스트가 아닌 빌드에서다.
+    ///
+    /// 선언의 `#[cfg]`를 그 빌드에서 본다. 어느 빌드에도 없는 선언(`#[cfg(any())] mod sqlx {}`)과 그 빌드에 없는
+    /// 선언(테스트가 아닌 빌드의 `#[cfg(test)] mod sqlx {}`)은 이름을 묶지 않는다 — 묶었다고 보면 진짜 sqlx를
+    /// 부르는 `::sqlx::query(..)`와 `use sqlx::query;`가 없는 모듈의 것으로 읽혀 SQL 호출이 사라진다. 일부
+    /// 빌드에만 있는 선언(`#[cfg(feature = "mock")] mod sqlx { .. }`)은 그 빌드에서만 묶는다: 선언들이 모든 빌드를
+    /// 덮지 못하면 남은 빌드에서는 그 이름의 외부 크레이트고, 빌드마다 답이 갈리면 [`Named::Maybe`]다.
+    ///
+    /// `follow`는 별칭(`use sqlx as db;`)이 가리키는 루트 이름을 다시 읽는가다 — 서로를 가리키는 별칭
+    /// (`use sqlx as diesel; use diesel as sqlx;`)에서 멈추도록 한 번만 따라간다.
+    fn named<'s>(&self, seg: &'s str, tests: bool, follow: bool) -> Named<'s> {
+        let Some(bindings) = self.names.get(seg) else {
+            return Named::Crate(seg);
+        };
+        let facts = build_facts(tests);
+        let mut answers = BTreeSet::new();
+        let mut conditions: Vec<&str> = Vec::new();
+        let mut always = false;
+        for binding in bindings {
+            match present(binding.cfg.as_deref(), &facts) {
+                Present::Never => continue,
+                Present::Always => always = true,
+                Present::Sometimes => conditions.extend(binding.cfg.as_deref()),
+            }
+            answers.insert(match binding.bound {
+                Bound::Crate(krate) => Named::Crate(krate),
+                Bound::Alias(krate) if follow => self.named(krate, tests, false),
+                Bound::Alias(_) | Bound::Other => Named::Other,
+            });
         }
+        // 선언들이 덮지 못한 빌드에서는 그 이름의 외부 크레이트다.
+        if !always && !cfgeval::exhaustive(conditions.iter().copied(), &[("test", tests)]) {
+            answers.insert(Named::Crate(seg));
+        }
+        blend(&answers)
     }
 }
 
@@ -1242,34 +1541,23 @@ struct RootNames<'a> {
     modern: bool,
 }
 
-/// 이름으로 아는 SQL 크레이트.
-const SQL_CRATES: [&str; 2] = ["sqlx", "diesel"];
-
 impl RootNames<'_> {
-    /// 이 파일의 `use sqlx::..`·`use diesel::..`가 SQL 크레이트의 것이 아닌 크레이트 이름들. 2015 판의 `use`
-    /// 경로는 크레이트 루트부터 읽는다 — 루트가 `mod sqlx`를 정의한 크레이트에서는 하위 모듈의 `use
-    /// sqlx::query;`도 그 지역 함수를 들인다. 2018 판 이후의 타깃뿐이면 비어 있다.
-    fn shadowed(&self) -> Vec<&'static str> {
-        SQL_CRATES
-            .into_iter()
-            .filter(|krate| self.absolute(krate) != Some(*krate))
-            .collect()
-    }
-
-    /// 앞 `::`가 붙은 경로의 첫 이름 `seg`의 크레이트. 이 파일을 실을 수 있는 루트들의 답이 갈리거나 2015 판
-    /// 루트를 읽지 못했으면 어느 크레이트인지 모른다(None) — 가려진 이름처럼 SQL API로 보지 않는다.
-    fn absolute<'s>(&self, seg: &'s str) -> Option<&'s str> {
-        let mut answers: BTreeSet<Option<&'s str>> = BTreeSet::new();
+    /// 앞 `::`가 붙은 경로(2015 판에서는 `use` 경로도)의 첫 이름 `seg`가 가리키는 것 — `tests`면 테스트 빌드의
+    /// 코드에서다. 이 파일을 실을 수 있는 루트들의 답이 갈리거나 2015 판 루트를 읽지 못했으면 어느 쪽인지
+    /// 모른다 — SQL 크레이트일 수 있는 이름이면 [`Named::Maybe`]로 남겨, 호출 지점이 사실을 확정하지도 조용히
+    /// 버리지도 않게 한다.
+    fn absolute<'s>(&self, seg: &'s str, tests: bool) -> Named<'s> {
+        let mut answers = BTreeSet::new();
         if self.modern || self.legacy.is_empty() {
-            answers.insert(Some(seg));
+            answers.insert(Named::Crate(seg));
         }
         for root in &self.legacy {
-            answers.insert(root.and_then(|r| r.crate_of(seg)));
+            answers.insert(match root {
+                Some(root) => root.named(seg, tests, true),
+                None => db_crate(Some(seg)).map_or(Named::Other, Named::Maybe),
+            });
         }
-        match answers.len() {
-            1 => answers.into_iter().next().flatten(),
-            _ => None,
-        }
+        blend(&answers)
     }
 }
 
@@ -1353,23 +1641,62 @@ impl CrateRoots {
 }
 
 impl<'ast> FileCtx<'ast> {
-    /// 새 스코프의 `use`에서 SQL 크레이트의 것이 아닌 바인딩을 거둔다([`RootNames::shadowed`]).
-    fn scope(&self, mut scope: Scope) -> Scope {
-        for krate in &self.shadowed {
-            scope.binds.demote(krate);
-        }
-        scope
-    }
-
-    /// 한정 경로의 첫 세그먼트 `seg`의 크레이트 — 앞 `::`가 붙었으면(`absolute`) 크레이트 루트들에서
+    /// 한정 경로의 첫 세그먼트 `seg`가 가리키는 것 — 앞 `::`가 붙었으면(`absolute`) 크레이트 루트들에서
     /// ([`RootNames::absolute`]), 아니면 지금 스코프에서 읽는다([`crate_name_scoped`]). 앞 `::`가 붙은 이름은
     /// 스코프의 별칭도 풀지 않는다(2018 판 이후 `use sqlx as db;` 아래의 `::db`는 크레이트 `db`다).
-    fn crate_of<'s>(&self, seg: &'s str, absolute: bool) -> Option<&'s str> {
+    fn crate_of<'s>(&self, seg: &'s str, absolute: bool) -> Named<'s> {
         if absolute {
-            self.roots.absolute(seg)
+            self.roots.absolute(seg, self.tests > 0)
         } else {
-            crate_name_scoped(seg, &self.scopes)
+            crate_name_scoped(seg, &self.scopes, self.tests > 0, &self.roots)
         }
+    }
+
+    /// 한두 세그먼트 경로가 가리키는 SQL 크레이트의 아이템 — (크레이트, 원래 이름, 확실한가). 비한정 이름은
+    /// 스코프의 바인딩으로, 한정 경로는 첫 세그먼트의 크레이트로 푼다. `macro_position`이면 매크로 이름이다.
+    ///
+    /// 확실하지 않은 것은 빌드나 크레이트 루트에 따라 SQL 크레이트의 것이기도 하고 아니기도 한 이름이다
+    /// (`#[cfg(feature = "mock")] mod sqlx { .. }`를 둔 2015 판 루트의 `::sqlx::query(..)`). SQL API가 아니라고
+    /// 버리면 실제 빌드의 SQL 호출이 사실도 한계도 없이 사라지고, 맞다고 읽으면 평범한 함수에 넘긴 문자열이
+    /// 테이블이 된다 — 호출 지점이 인자를 동적 사실로 남긴다.
+    fn sql_item(
+        &self,
+        segs: &[String],
+        absolute: bool,
+        macro_position: bool,
+    ) -> Option<(&'static str, String, bool)> {
+        match segs {
+            [name] => resolve_scoped(
+                &self.scopes,
+                name,
+                macro_position,
+                self.tests > 0,
+                &self.roots,
+            ),
+            [krate, name] => {
+                let (krate, sure) = match self.crate_of(krate, absolute) {
+                    Named::Crate(krate) => (db_crate(Some(krate))?, true),
+                    Named::Maybe(krate) => (krate, false),
+                    Named::Other => return None,
+                };
+                Some((krate, name.clone(), sure))
+            }
+            _ => None,
+        }
+    }
+
+    /// 문맥 없이도 SQL 문장으로 읽히는 문자열 리터럴인가 — 그런 리터럴은 어느 함수에 넘겼든 리터럴 스캔이
+    /// 관계를 읽는다([`FileCtx::visit_lit_str`]).
+    fn reads_alone(&self, expr: &Expr) -> bool {
+        let Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(lit),
+            ..
+        }) = expr
+        else {
+            return false;
+        };
+        let open = self.open.get(&lit.span().byte_range().start);
+        looks_like_sql(&lit.value(), open.is_some_and(|open| open.start))
     }
 
     /// `if`·`while`의 조건을 읽고, 조건이 묶은 이름의 스코프를 **쌓아 둔 채** 돌아온다 — 호출자가
@@ -1394,19 +1721,6 @@ impl<'ast> FileCtx<'ast> {
         }
     }
 
-    /// 비한정 매크로 이름을 (크레이트, 원래 이름)으로 푼다.
-    /// 글롭은 그 크레이트가 실제로 가진 이름일 때만 근거가 된다 —
-    /// `use diesel::*`가 sqlx 매크로 이름을 열어주지 않게 한다.
-    fn resolve_macro(&self, name: &str) -> Option<(&'static str, String)> {
-        resolve_scoped(&self.scopes, name, true)
-    }
-
-    /// 비한정 함수 이름을 (크레이트, 원래 이름)으로 푼다 — 글롭은 그
-    /// 크레이트의 SQL 함수 목록에 있는 이름에만 적용된다.
-    fn resolve_fn(&self, name: &str) -> Option<(&'static str, String)> {
-        resolve_scoped(&self.scopes, name, false)
-    }
-
     /// `table!`/`diesel::table!` 매크로를 읽는다. 처리한 매크로면 true다.
     fn scan_table_macro(&mut self, m: &syn::Macro) -> bool {
         let segs: Vec<String> = m
@@ -1421,19 +1735,19 @@ impl<'ast> FileCtx<'ast> {
         // 비한정 `table!`도 받되 바인딩이 diesel을 가리킬 때만이다 —
         // `use diesel::table`·`use diesel::*`·`use diesel::table as t`
         // 모두 여기로 온다. 출처를 모르는 같은 이름의 매크로는 건드리지
-        // 않는다.
-        let owned = match segs.as_slice() {
-            [name] => {
-                matches!(self.resolve_macro(name), Some(("diesel", orig)) if orig == "table")
-            }
-            [krate, name] => {
-                self.crate_of(krate, m.path.leading_colon.is_some()) == Some("diesel")
-                    && name == "table"
-            }
-            _ => false,
+        // 않는다. 글롭은 그 크레이트가 실제로 가진 이름일 때만 근거가 된다 —
+        // `use diesel::*`가 sqlx 매크로 이름을 열어주지 않게 한다.
+        let sure = match self.sql_item(&segs, m.path.leading_colon.is_some(), true) {
+            Some(("diesel", name, sure)) if name == "table" => sure,
+            _ => return false,
         };
-        if !owned {
-            return false;
+        if !sure {
+            // 어느 빌드에서만 diesel의 `table!`이다 — 관계를 확정하지 않고 선언 원문을 동적 사실로 남긴다.
+            match self.scan_locate(m.path.segments.last().unwrap().ident.span()) {
+                Some(loc) => self.scan.push_dynamic_str(&m.tokens.to_string(), loc),
+                None => self.scan.unlocated += 1,
+            }
+            return true;
         }
         match parse_table_macro(&m.tokens) {
             Some(TableMacro {
@@ -1695,9 +2009,7 @@ impl<'ast> FileCtx<'ast> {
             .map(|s| s.ident.to_string())
             .collect();
         match segs.as_slice() {
-            [name] => {
-                name == "concat" && !self.scopes.iter().any(|s| s.local_macros.contains(name))
-            }
+            [name] => name == "concat" && !self.scopes.iter().any(|s| s.defines_macro(name)),
             [krate, name] => (krate == "std" || krate == "core") && name == "concat",
             _ => false,
         }
@@ -1798,16 +2110,8 @@ impl<'ast> FileCtx<'ast> {
         // 비한정·별칭 매크로는 바인딩의 크레이트가 sqlx일 때만 sqlx 규칙을
         // 적용한다 — `use diesel::x as q`의 q!는 sqlx가 아니다. 한정 경로의
         // 첫 세그먼트는 크레이트 별칭(`use sqlx as db`)을 풀어 판정한다.
-        let name = match segs.as_slice() {
-            [single] => match self.resolve_macro(single) {
-                Some(("sqlx", orig)) => orig,
-                _ => return false,
-            },
-            [krate, leaf]
-                if self.crate_of(krate, m.path.leading_colon.is_some()) == Some("sqlx") =>
-            {
-                leaf.clone()
-            }
+        let (name, sure) = match self.sql_item(&segs, m.path.leading_colon.is_some(), true) {
+            Some(("sqlx", name, sure)) => (name, sure),
             _ => return false,
         };
         let file_arg = sqlx_file_macro_arg(&name);
@@ -1825,6 +2129,17 @@ impl<'ast> FileCtx<'ast> {
         let expr = pick
             .and_then(|i| args.get(i))
             .and_then(|ts| syn::parse2::<Expr>(ts.clone()).ok());
+        if !sure {
+            // 어느 빌드에서만 sqlx의 매크로다 — 리터럴 인자도 SQL로 확정하지 않고 동적 사실로 남긴다. 그것만으로
+            // SQL 문장인 리터럴은 알려지지 않은 매크로의 것처럼 읽게 넘긴다.
+            match (expr, loc) {
+                (Some(e), _) if !is_file && self.reads_alone(&e) => return false,
+                (Some(e), loc) => self.scan.push_dynamic(&self.lines, &e, loc, self.file),
+                (None, Some(l)) => self.scan.push_dynamic_text(l),
+                (None, None) => self.scan.unlocated += 1,
+            }
+            return true;
+        }
         match (is_file, expr) {
             // 파일 매크로는 SQL이 파일에 있으므로 항상 dynamic이다 — 채널에는
             // 경로 리터럴의 원문을 실어 어느 호출인지 남긴다.
@@ -1873,20 +2188,20 @@ impl<'ast> FileCtx<'ast> {
         // 비한정 이름은 바인딩의 크레이트로 규칙을 고른다 — sqlx로 확인된
         // 이름은 sqlx 함수 표를, diesel로 확인된 이름은 diesel 표를 본다.
         // 한정 경로의 첫 세그먼트는 크레이트 별칭을 풀어 판정한다.
-        let owned = match segs.as_slice() {
-            [name] => match self.resolve_fn(name) {
-                Some(("sqlx", orig)) => SQLX_SQL_FNS.contains(&orig.as_str()),
-                Some(("diesel", orig)) => DIESEL_SQL_FNS.contains(&orig.as_str()),
-                _ => false,
-            },
-            [krate, name] => {
-                let krate = self.crate_of(krate, fp.path.leading_colon.is_some());
-                (krate == Some("sqlx") && SQLX_SQL_FNS.contains(&name.as_str()))
-                    || (krate == Some("diesel") && DIESEL_SQL_FNS.contains(&name.as_str()))
-            }
-            _ => false,
+        let sure = match self.sql_item(&segs, fp.path.leading_colon.is_some(), false) {
+            Some(("sqlx", name, sure)) if SQLX_SQL_FNS.contains(&name.as_str()) => sure,
+            Some(("diesel", name, sure)) if DIESEL_SQL_FNS.contains(&name.as_str()) => sure,
+            _ => return,
         };
-        if !owned {
+        if !sure {
+            // 어느 빌드에서만 SQL 함수다 — 리터럴 인자도 SQL로 확정하지 않고 동적 사실로 남긴다. 그것만으로
+            // SQL 문장인 리터럴은 리터럴 스캔이 읽으니 여기서 더하지 않는다.
+            if let Some(arg) = call.args.first().filter(|arg| !self.reads_alone(arg)) {
+                let loc = self
+                    .scan_locate(arg.span())
+                    .or_else(|| self.scan_locate(fp.path.span()));
+                self.scan.push_dynamic(&self.lines, arg, loc, self.file);
+            }
             return;
         }
         if let Some(arg) = call.args.first() {
