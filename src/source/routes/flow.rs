@@ -7,7 +7,7 @@
 //! 가지마다 따로 평가한 뒤 [`Flow::merge`]로 합친다 — 합칠 때 값이 갈리면 도메인이
 //! 한계를 남긴다. 도메인(프레임워크)은 제어 흐름이 아닌 식([`Flow::leaf`])만 안다.
 
-use super::common::{pat_ident, str_lit};
+use super::common::{pat_ident, str_lit, Presence};
 use super::scope::{Looked, Scopes, Slot};
 use crate::harvest::path_segments;
 use proc_macro2::Span;
@@ -60,6 +60,14 @@ pub(super) trait Flow: Sized {
     /// 갈라지는 영역에 들어가고 나온다 — 스코프 밖의 누적 상태를 가진 도메인용.
     fn region(&mut self, _enter: bool, _region: Region, _at: Span) {}
 
+    /// 갈라진 경로의 스코프를 이름마다 합치기 직전이다 — 그 뒤의 [`Flow::merge`]들은 [`Flow::join_end`]까지 한
+    /// 합류점의 것이다. 값이 스코프 밖의 상태를 가리키는 도메인은 같은 합류점의 다른 이름이 같은 상태를
+    /// 가리키는지 여기서 본다.
+    fn join_begin(&mut self, _pre: &Scopes<Self::V>, _states: &[Scopes<Self::V>]) {}
+
+    /// 합류점의 모든 이름을 합쳤다.
+    fn join_end(&mut self) {}
+
     /// 함수 매개변수·패턴이 아닌 `let x = <init>`에서 추적 값이 아닌 초기식의 분류를
     /// 도메인이 바꿀 수 있다(기본은 문자열·별칭·불명).
     fn classify(&mut self, _init: &syn::Expr) -> Option<Slot<Self::V>> {
@@ -108,9 +116,11 @@ impl<V: Clone> Fork<V> {
             *f.scopes() = self.pre;
             return;
         }
+        f.join_begin(&self.pre, &self.states);
         let merged = self.pre.merged(&self.states, |pre, branches| {
             f.merge(pre, branches, at, region)
         });
+        f.join_end();
         *f.scopes() = merged;
     }
 }
@@ -295,12 +305,15 @@ trait Walk: Flow + Sized {
                 syn::Stmt::Local(l) => f.walk_local(l),
                 syn::Stmt::Expr(e, semi) => {
                     if let Some(cfg) = crate::modtree::cfg_of(expr_attrs(e)) {
-                        // `#[cfg(..)] { app = app.route(..); }` — 성립하는 빌드에서만 실행된다.
-                        if !super::common::cfg_is_test_only(&cfg) {
+                        // `#[cfg(..)] { app = app.route(..); }` — 성립하는 빌드에서만 실행된다. 테스트 전용이거나
+                        // 감싸는 조건과 함께 성립하지 않으면 어느 빌드에서도 실행되지 않는다.
+                        if f.scopes().presence(expr_attrs(e)) != Presence::Never {
                             let mut fork = Fork::new(f);
                             f.region(true, Region::Branch, e.span());
                             fork.arm(f, diverges(e), |f| {
+                                f.scopes().enter_cfg(cfg);
                                 f.walk_eval(e);
+                                f.scopes().leave_cfg();
                             });
                             f.region(false, Region::Branch, e.span());
                             fork.join(f, e.span(), Region::Branch, true);
@@ -330,13 +343,17 @@ trait Walk: Flow + Sized {
     fn walk_local(&mut self, l: &syn::Local) {
         let f = self;
         if let Some(cfg) = crate::modtree::cfg_of(&l.attrs) {
-            if super::common::cfg_is_test_only(&cfg) {
+            if f.scopes().presence(&l.attrs) == Presence::Never {
                 return;
             }
             // 조건부 `let` — 성립하지 않는 빌드에서는 바깥의 같은 이름이 그대로다.
             let mut fork = Fork::new(f);
             f.region(true, Region::Branch, l.span());
-            fork.arm(f, false, |f| f.walk_bind_local(l));
+            fork.arm(f, false, |f| {
+                f.scopes().enter_cfg(cfg);
+                f.walk_bind_local(l);
+                f.scopes().leave_cfg();
+            });
             f.region(false, Region::Branch, l.span());
             fork.join(f, l.span(), Region::Branch, true);
             return;
@@ -427,14 +444,26 @@ trait Walk: Flow + Sized {
                 let mut values = Vec::new();
                 f.region(true, Region::Branch, at);
                 for arm in &m.arms {
+                    // 운영 빌드에 없는 팔(`#[cfg(test)] true => ..`)은 읽지 않는다 — 읽으면 테스트용 등록이
+                    // 운영 라우트로 나간다. 조건부 팔은 그 조건 아래에서 읽는다.
+                    if f.scopes().presence(&arm.attrs) == Presence::Never {
+                        continue;
+                    }
+                    let cfg = crate::modtree::cfg_of(&arm.attrs);
                     let gone = diverges(&arm.body);
                     let v = fork.arm(f, gone, |f| {
                         f.scopes().push();
+                        if let Some(cfg) = cfg.clone() {
+                            f.scopes().enter_cfg(cfg);
+                        }
                         f.scopes().bind_pat(&arm.pat);
                         if let Some((_, guard)) = &arm.guard {
                             f.walk_eval(guard);
                         }
                         let v = f.walk_eval(&arm.body);
+                        if cfg.is_some() {
+                            f.scopes().leave_cfg();
+                        }
                         f.scopes().pop();
                         v
                     });

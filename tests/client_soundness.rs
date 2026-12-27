@@ -1096,3 +1096,229 @@ impl ReadAlias {
     assert!(has(&r, "call", "GET", "/shared-alias/x", "root"), "{r:#?}");
     assert!(has(&r, "call", "GET", "/read-alias/x", "root"), "{r:#?}");
 }
+
+/// 패턴으로 꺼낸 이름을 다른 지역 이름으로 옮겨 받아 바꿔도 같은 필드가 바뀐다 — `let Api { base } = self;
+/// let alias = base; alias.pop();`. `alias`의 수정을 `base`로 되돌리지 않으면 `base`는 읽기만 한 이름이라
+/// 바뀌기 전 `/old-…`가 사실로 남았다. 별칭의 별칭, 나중 대입, `if let`·`match`로 받은 이름, 참조를 그대로
+/// 돌려주는 메서드도 같다. 새 값을 만드는 `clone()`의 결과를 바꾸는 것과 읽기만 하는 별칭은 필드를 지킨다.
+#[test]
+fn fields_changed_through_aliases_of_destructured_names_are_not_folded() {
+    let mut src = String::from("use reqwest::get;\n");
+    let changed = [
+        ("Moved", "let Moved { base } = self; let alias = base; alias.pop();"),
+        ("Twice", "let Twice { base } = self; let a = base; let b = a; b.clear();"),
+        ("Late", "let Late { base } = self; let alias; alias = base; alias.pop();"),
+        ("Matched", "let Matched { base } = self; match base { inner => inner.clear() }"),
+        ("Wrapped", "let Wrapped { base } = self; if let Some(inner) = Some(base) { inner.pop(); }"),
+        ("Reborrowed", "let Reborrowed { base } = self; let alias = &mut *base; alias.pop();"),
+        ("Method", "let Method { base } = self; let alias = base.as_mut_str(); alias.make_ascii_uppercase();"),
+        ("Assigned", "let Assigned { base } = self; let alias = base; *alias = String::new();"),
+        ("Typed", "let Typed { base } = self; let alias: &mut String = base; alias.pop();"),
+    ];
+    let kept = [
+        (
+            "Cloned",
+            "let Cloned { base } = self; let mut copy = base.clone(); copy.pop();",
+        ),
+        (
+            "Read",
+            "let Read { base } = self; let alias = base; let _ = alias.len();",
+        ),
+        (
+            "Other",
+            "let Other { base } = self; let _ = base.len(); let mut n = 1; n += 1; let _ = n;",
+        ),
+    ];
+    for (name, body) in changed.iter().chain(&kept) {
+        let lower = name.to_lowercase();
+        let tag = if changed.iter().any(|(n, _)| n == name) {
+            "old"
+        } else {
+            "kept"
+        };
+        src.push_str(&format!(
+            "pub struct {name} {{ base: String }}\nimpl {name} {{\n    pub fn new() -> {name} {{ {name} {{ base: \"https://h.test/{tag}-{lower}\".to_owned() }} }}\n    pub fn trim(&mut self) {{ {body} }}\n    pub fn call(&self) {{ let _ = get(&format!(\"{{}}/x\", self.base)); }}\n}}\n"
+        ));
+    }
+    let c = Crate::new("moved", &src);
+    let doc = c.doc(None);
+    let r = rows(&doc);
+    assert!(!r.iter().any(|x| x.2.contains("old")), "{r:#?}");
+    let calls = of(&r, "call");
+    assert_eq!(calls.len(), changed.len() + kept.len(), "{r:#?}");
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|x| x.2 == "/x" && x.3 == "base")
+            .count(),
+        changed.len(),
+        "every changed field keeps only the suffix: {r:#?}"
+    );
+    for (name, _) in kept {
+        let channel = format!("/kept-{}/x", name.to_lowercase());
+        assert!(
+            has(&r, "call", "GET", &channel, "root"),
+            "{channel}: {r:#?}"
+        );
+    }
+}
+
+/// 블록 `use`의 `#[cfg]`는 감싸는 함수·문장·모듈의 조건과 함께 본다. `#[cfg(not(windows))] fn` 안의
+/// `#[cfg(windows)] use crate::send;`는 어느 빌드에도 없는 선언이다 — 그것이 매개변수 `send`와 지역 `url`을
+/// 가리면 실제로는 콜백과 `/live`인 함수가 래퍼 호출 `/conditional`과 `win.test`를 사실로 냈다. 일부 빌드에만
+/// 있는 `use`는 바깥 바인딩도 임포트도 확정하지 않고 한계로 센다. 감싸는 조건이 이미 요구하는 조건의 `use`는 늘
+/// 있는 선언이다. `use`가 호출보다 뒤에 적혀도 같다.
+#[test]
+fn conditional_block_imports_are_intersected_with_the_enclosing_cfg() {
+    let uses = "        #[cfg(windows)] use crate::send;\n        #[cfg(windows)] use crate::win::URL as url;\n";
+    let body = |tag: &str, first: bool| {
+        let calls =
+            format!("        send(\"/{tag}\");\n        let _ = reqwest::get(url).await;\n");
+        if first {
+            format!("{uses}{calls}")
+        } else {
+            format!("{calls}{uses}")
+        }
+    };
+    for first in [true, false] {
+        let src = format!(
+            r#"
+pub fn send(_path: &str) {{}}
+pub mod win {{ pub const URL: &str = "https://win.test/win"; }}
+
+#[cfg(not(windows))]
+pub async fn fallback(send: fn(&str)) {{
+    let url = "https://prod.test/live";
+    {{
+{dead}    }}
+}}
+#[cfg(windows)]
+pub async fn implied(send: fn(&str)) {{
+    let url = "https://prod.test/never";
+    {{
+{implied}    }}
+}}
+pub async fn sometimes(send: fn(&str)) {{
+    let url = "https://prod.test/maybe";
+    {{
+{sometimes}    }}
+}}
+pub async fn in_statement(send: fn(&str)) {{
+    let url = "https://prod.test/statement";
+    #[cfg(not(windows))]
+    {{
+{statement}    }}
+}}
+#[cfg(not(windows))]
+pub mod unixonly {{
+    pub async fn in_module(send: fn(&str)) {{
+        let url = "https://prod.test/module";
+        {{
+{module}        }}
+    }}
+}}
+pub struct Api;
+#[cfg(not(windows))]
+impl Api {{
+    pub async fn in_impl(&self, send: fn(&str)) {{
+        let url = "https://prod.test/impl";
+        {{
+{imp}        }}
+    }}
+}}
+"#,
+            dead = body("conditional", first),
+            implied = body("implied", first),
+            sometimes = body("sometimes", first),
+            statement = body("statement-dead", first),
+            module = body("module-dead", first),
+            imp = body("impl-dead", first),
+        );
+        let wrappers = r#"{"format":"http-wrappers","version":1,"wrappers":[
+            {"language":"rust","kind":"function","owner":"app","name":"send","pathArg":{"index":0},"defaultMethod":"POST","pathAnchor":"root"}
+        ]}"#;
+        let c = Crate::new("cond-block-use", &src);
+        let doc = c.doc(Some(wrappers));
+        let r = rows(&doc);
+        // 없는 선언 — 바깥 매개변수와 지역 값이 그대로다.
+        for (name, path) in [
+            ("fallback", "/live"),
+            ("in_statement", "/statement"),
+            ("in_module", "/module"),
+            ("in_impl", "/impl"),
+        ] {
+            assert_eq!(of(&r, name).len(), 1, "{name} (use first: {first}): {r:#?}");
+            assert!(has(&r, name, "GET", path, "root"), "{name}: {r:#?}");
+        }
+        // 늘 있는 선언 — 임포트가 가린다.
+        assert!(has(&r, "implied", "POST", "/implied", "root"), "{r:#?}");
+        assert!(has(&r, "implied", "GET", "/win", "root"), "{r:#?}");
+        assert_eq!(of(&r, "implied").len(), 2, "{r:#?}");
+        // 일부 빌드에만 있는 선언 — 어느 쪽도 확정하지 않는다.
+        let sometimes = of(&r, "sometimes");
+        assert_eq!(sometimes.len(), 1, "{r:#?}");
+        assert!(
+            sometimes[0].1 == "GET" && sometimes[0].2.starts_with("DYN:"),
+            "neither the import nor the outer value is proven: {r:#?}"
+        );
+        let text = doc["facts"].to_string();
+        for absent in ["/conditional", "/sometimes", "/maybe", "-dead", "/never"] {
+            assert!(
+                !text.contains(absent),
+                "{absent} (use first: {first}): {r:#?}"
+            );
+        }
+        let l = limitations(&doc);
+        assert!(
+            l.iter().any(|x| x.starts_with("route-call-coverage: 2 name(s) are bound by a block `use` that only some builds compile (app::send, app::url)")),
+            "{l:#?}"
+        );
+    }
+}
+
+/// 테스트 전용 `match` 팔은 패턴도 본문도 읽지 않는다 — `#[cfg(test)] true => get("…/fixture")`의 요청이 운영
+/// 요청 `/live`와 함께 사실로 나갔다. 감싸는 조건과 함께 성립하지 않는 팔도 같다. 조건이 남는 팔은 읽는다.
+#[test]
+fn test_only_match_arms_are_not_read() {
+    let src = r#"
+pub async fn pick(flag: bool) {
+    let _ = match flag {
+        #[cfg(test)]
+        true => reqwest::get("https://mock.test/fixture").await,
+        _ => reqwest::get("https://prod.test/live").await,
+    };
+}
+pub async fn guard(flag: bool) {
+    match flag {
+        #[cfg(test)]
+        x if { let _ = reqwest::get("https://mock.test/guard").await; x } => {}
+        #[cfg(not(test))]
+        true => { let _ = reqwest::get("https://prod.test/kept").await; }
+        #[cfg(unix)]
+        false => { let _ = reqwest::get("https://u.test/unix-arm").await; }
+        _ => {}
+    }
+}
+#[cfg(not(windows))]
+pub async fn dead_arm(flag: bool) {
+    match flag {
+        #[cfg(windows)]
+        true => { let _ = reqwest::get("https://win.test/dead-arm").await; }
+        _ => { let _ = reqwest::get("https://prod.test/alive").await; }
+    }
+}
+"#;
+    let c = Crate::new("test-arm", src);
+    let doc = c.doc(None);
+    let r = rows(&doc);
+    let text = doc["facts"].to_string();
+    for absent in ["mock.test", "/fixture", "/guard", "/dead-arm"] {
+        assert!(!text.contains(absent), "{absent}: {r:#?}");
+    }
+    assert!(has(&r, "pick", "GET", "/live", "root"), "{r:#?}");
+    assert_eq!(of(&r, "pick").len(), 1, "{r:#?}");
+    assert!(has(&r, "guard", "GET", "/kept", "root"), "{r:#?}");
+    assert!(has(&r, "guard", "GET", "/unix-arm", "root"), "{r:#?}");
+    assert!(has(&r, "dead_arm", "GET", "/alive", "root"), "{r:#?}");
+    assert_eq!(r.len(), 4, "{r:#?}");
+}

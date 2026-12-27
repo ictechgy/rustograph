@@ -696,6 +696,11 @@ impl<'a> Eval<'a> {
         let saved_cur = std::mem::replace(&mut self.cur, Cur::of(site));
         let saved_scopes = std::mem::take(&mut self.scopes);
         let saved_returns = std::mem::take(&mut self.returns);
+        // 이 함수의 코드를 감싸는 조건 — 블록 안 선언의 `#[cfg]`를 여기에 견준다.
+        let own = crate::modtree::cfg_of(&site.item.attrs);
+        for cfg in self.ctx.module_cfgs(&site.module).into_iter().chain(own) {
+            self.scopes.enter_cfg(cfg);
+        }
         self.scopes.push();
         for (index, input) in site.item.sig.inputs.iter().enumerate() {
             let syn::FnArg::Typed(t) = input else {
@@ -1170,9 +1175,19 @@ impl<'a> Eval<'a> {
                 if depth >= 8 {
                     return None;
                 }
-                let (init, home) = self.ctx.const_expr(module, &target)?;
+                // 선언이 `#[cfg]`로 갈렸으면 모든 선언이 같은 동사 집합이어야 한다 — 하나라도 다르거나 읽지 못하면
+                // 동사를 지어내지 않는다.
+                let (inits, home) = self.ctx.const_exprs(module, &target)?;
                 let home = home.to_string();
-                self.filter_expr(&home, init, false, depth + 1)
+                let mut verbs: Option<Vec<String>> = None;
+                for init in inits {
+                    let found = self.filter_expr(&home, init, false, depth + 1)?;
+                    if verbs.as_ref().is_some_and(|seen| *seen != found) {
+                        return None;
+                    }
+                    verbs = Some(found);
+                }
+                verbs
             }
             _ => None,
         }

@@ -71,6 +71,7 @@ pub(super) fn extract(ctx: &Ctx, krate: &str, out: &mut Output) {
         accs: Vec::new(),
         regions: Vec::new(),
         next_region: 0,
+        join: None,
     };
     for site in fns.values().flatten() {
         let regs = ev.macro_regs(site);
@@ -398,6 +399,21 @@ struct Eval<'a> {
     accs: Vec<Acc>,
     regions: Vec<RegionAt>,
     next_region: u32,
+    /// 지금 이름마다 합치는 합류점 — 스코프 합류 밖(식의 값을 합칠 때)에서는 None이다.
+    join: Option<Join>,
+}
+
+/// 스코프 합류점 하나의 App 손잡이 상태.
+#[derive(Default)]
+struct Join {
+    /// 이 합류점에서 둘 이상의 이름이 가리키는 누적기. 가지 안에서 두 App을 맞바꾸면
+    /// (`let tmp = a; a = b; b = tmp;`) 두 이름의 후보가 같은 누적기 둘이다 — 이름 하나의 결과를 그런
+    /// 누적기에 그대로 이으면 다른 이름의 결과와 한 App이 된다.
+    shared: BTreeSet<usize>,
+    /// 합친 결과로 이어진 후보 — 모든 이름을 합친 뒤에 따로 내지 않는다고 표시한다.
+    consumed: Vec<usize>,
+    /// 어느 이름의 합친 결과가 된 누적기 — 따로 내지 않는다고 표시하면 그 이름의 등록이 사라진다.
+    results: BTreeSet<usize>,
 }
 
 impl Flow for Eval<'_> {
@@ -422,6 +438,37 @@ impl Flow for Eval<'_> {
             other => {
                 flow::children(self, other);
                 None
+            }
+        }
+    }
+
+    fn join_begin(&mut self, pre: &Scopes<Val>, states: &[Scopes<Val>]) {
+        // 누적기마다 그것을 가리키는 이름(프레임 깊이, 이름)을 센다 — 갈라지기 전과 모든 가지에 걸쳐서다.
+        let mut holders: BTreeMap<usize, BTreeSet<(usize, &str)>> = BTreeMap::new();
+        for scopes in std::iter::once(pre).chain(states) {
+            for (depth, name, value) in scopes.bound() {
+                if let Val::App(k) | Val::Config(k) = value {
+                    holders.entry(*k).or_default().insert((depth, name));
+                }
+            }
+        }
+        self.join = Some(Join {
+            shared: holders
+                .into_iter()
+                .filter(|(_, names)| names.len() > 1)
+                .map(|(k, _)| k)
+                .collect(),
+            ..Join::default()
+        });
+    }
+
+    fn join_end(&mut self) {
+        let Some(join) = self.join.take() else {
+            return;
+        };
+        for k in join.consumed {
+            if !join.results.contains(&k) {
+                self.accs[k].instantiated = true;
             }
         }
     }
@@ -641,9 +688,12 @@ impl<'a> Eval<'a> {
     /// `app.route("/always", ..)`가 사실도 한계도 없이 사라졌다. App이 아닌 손잡이가 섞이면 합치지 못한다 —
     /// 그 자리를 `route-coverage:`로 남긴다.
     ///
-    /// 후보에 이미 합친 누적기가 있으면 새로 만들지 않고 거기에 잇는다. 분기가 이어지는 함수
-    /// (`if a { app = App::new()… } if b { app = App::new()… } …`)에서 분기마다 지금까지의 목록을 통째로
-    /// 복사하면 등록 수의 제곱만큼 일한다 — 앞 목록은 그대로 두고 새 후보의 등록만 옮긴다.
+    /// 후보에 이미 합친 누적기가 있고 이 합류점에서 그것을 가리키는 이름이 하나뿐이면 새로 만들지 않고
+    /// 거기에 잇는다. 분기가 이어지는 함수(`if a { app = App::new()… } if b { app = App::new()… } …`)에서
+    /// 분기마다 지금까지의 목록을 통째로 복사하면 등록 수의 제곱만큼 일한다 — 앞 목록은 그대로 두고 새 후보의
+    /// 등록만 옮긴다. 다른 이름도 가리키는 누적기(가지 안에서 맞바꾼 두 App)에 이으면 두 이름이 서로의 결과를
+    /// 후보로 삼아 둘 다 "따로 내지 않는다"가 되고 등록이 모두 사라진다 — 그때와 식의 값을 합칠 때는 새
+    /// 누적기를 만든다. 후보를 따로 내지 않는다는 표시는 합류점의 모든 이름을 합친 뒤에 한다.
     fn merge_apps(&mut self, present: &[&Val], at: Span) -> Option<Val> {
         let mut candidates: Vec<usize> = Vec::new();
         let mut listed = BTreeSet::new();
@@ -664,15 +714,20 @@ impl<'a> Eval<'a> {
                 }
             }
         }
-        let reused = candidates
-            .iter()
-            .copied()
-            .find(|&k| self.accs[k].ids.is_some());
+        let reused = self.join.as_ref().and_then(|join| {
+            candidates
+                .iter()
+                .copied()
+                .find(|k| self.accs[*k].ids.is_some() && !join.shared.contains(k))
+        });
         let merged = reused.unwrap_or_else(|| self.new_acc(Some(at)));
         let mut normalize = reused.map(|k| self.accs[k].normalize);
         for &k in candidates.iter().filter(|&&k| k != merged) {
             // 후보는 합친 App으로 이어진다 — 따로 내면 같은 등록이 두 App의 것이 된다.
-            self.accs[k].instantiated = true;
+            match &mut self.join {
+                Some(join) => join.consumed.push(k),
+                None => self.accs[k].instantiated = true,
+            }
             // 후보의 목록은 잠깐 꺼냈다가 돌려놓는다 — 복사하지 않고 두 누적기를 함께 본다.
             let services = std::mem::take(&mut self.accs[k].services);
             let defaults = std::mem::take(&mut self.accs[k].defaults);
@@ -691,6 +746,9 @@ impl<'a> Eval<'a> {
             });
             self.accs[k].services = services;
             self.accs[k].defaults = defaults;
+        }
+        if let Some(join) = &mut self.join {
+            join.results.insert(merged);
         }
         let loc = self.loc(at);
         let acc = &mut self.accs[merged];
@@ -787,6 +845,11 @@ impl<'a> Eval<'a> {
         let saved_cur = std::mem::replace(&mut self.cur, Cur::of(site));
         let saved_scopes = std::mem::take(&mut self.scopes);
         let saved_returns = std::mem::take(&mut self.returns);
+        // 이 함수의 코드를 감싸는 조건 — 블록 안 선언의 `#[cfg]`를 여기에 견준다.
+        let own = crate::modtree::cfg_of(&site.item.attrs);
+        for cfg in self.ctx.module_cfgs(&site.module).into_iter().chain(own) {
+            self.scopes.enter_cfg(cfg);
+        }
         self.scopes.push();
         for (i, input) in site.item.sig.inputs.iter().enumerate() {
             let syn::FnArg::Typed(t) = input else {

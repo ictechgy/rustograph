@@ -5,7 +5,7 @@
 //! 모듈의 동명 항목으로 바뀌어, 실제로 등록되지 않은 경로와 핸들러가 `dynamic: false`로
 //! 나간다. 이 모듈은 블록마다 프레임을 쌓아 가장 안쪽 바인딩부터 찾는다.
 
-use super::common::{is_test_item, local_const_decls, str_lit, Imports};
+use super::common::{is_test_item, local_const_decls, presence, str_lit, Imports, Presence};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// 지역 이름 하나가 뜻하는 것.
@@ -58,11 +58,16 @@ pub(super) enum Looked<'s, V> {
 #[derive(Clone, Debug)]
 pub(super) struct Scopes<V> {
     frames: Vec<Frame<V>>,
+    /// 지금 자리를 감싸는 `#[cfg]` 조건들(모듈 선언, 함수, 문장) — 블록 안 선언의 조건을 여기에 견준다.
+    enclosing: Vec<String>,
 }
 
 impl<V> Default for Scopes<V> {
     fn default() -> Self {
-        Scopes { frames: Vec::new() }
+        Scopes {
+            frames: Vec::new(),
+            enclosing: Vec::new(),
+        }
     }
 }
 
@@ -70,6 +75,21 @@ impl<V: Clone> Scopes<V> {
     /// 빈 프레임을 쌓는다(매개변수·패턴 바인딩용).
     pub fn push(&mut self) {
         self.frames.push(Frame::default());
+    }
+
+    /// 감싸는 조건 하나를 더한다 — 함수에 들어서거나 `#[cfg]`가 붙은 문장을 걸을 때다.
+    pub fn enter_cfg(&mut self, cfg: String) {
+        self.enclosing.push(cfg);
+    }
+
+    /// 가장 안쪽의 감싸는 조건을 뺀다.
+    pub fn leave_cfg(&mut self) {
+        self.enclosing.pop();
+    }
+
+    /// `#[cfg]`가 붙은 선언·문장이 지금 자리에서 어떤 빌드에 있는가.
+    pub fn presence(&self, attrs: &[syn::Attribute]) -> Presence {
+        presence(attrs, &self.enclosing)
     }
 
     /// 블록의 프레임을 쌓고 그 블록의 항목을 미리 올린다 — 블록 안의 항목은 선언
@@ -85,7 +105,13 @@ impl<V: Clone> Scopes<V> {
                 continue;
             };
             match item {
-                syn::Item::Use(u) => frame.uses.add(u),
+                // 감싸는 조건과 함께 성립하지 않는 `use`(`#[cfg(not(windows))] fn` 안의 `#[cfg(windows)] use`)는
+                // 없는 선언이라 바깥 바인딩이 그대로 보이고, 일부 빌드에만 있는 `use`는 갈린 이름이다.
+                syn::Item::Use(u) => match presence(&u.attrs, &self.enclosing) {
+                    Presence::Always => frame.uses.add(u),
+                    Presence::Sometimes => frame.uses.add_conditional(u),
+                    Presence::Never => {}
+                },
                 syn::Item::Const(c) if !is_test_item(&c.attrs) => {
                     let name = c.ident.to_string();
                     let slot = match str_lit(&c.expr) {
@@ -203,6 +229,19 @@ impl<V: Clone> Scopes<V> {
             }
         }
         None
+    }
+
+    /// 추적 값을 든 바인딩들 — (프레임 깊이, 이름, 값).
+    pub fn bound(&self) -> impl Iterator<Item = (usize, &str, &V)> {
+        self.frames.iter().enumerate().flat_map(|(depth, frame)| {
+            frame
+                .vars
+                .iter()
+                .filter_map(move |(name, slot)| match slot {
+                    Slot::Val(v) => Some((depth, name.as_str(), v)),
+                    _ => None,
+                })
+        })
     }
 
     /// 어느 프레임이든 블록 안의 `use krate::..::*;` 글롭이 있는가.

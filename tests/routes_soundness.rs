@@ -511,6 +511,74 @@ pub async fn proven() {{
     }
 }
 
+/// 블록 `use`의 `#[cfg]`는 감싸는 함수·문장의 조건과 함께 본다 — `#[cfg(not(windows))] fn` 안의
+/// `#[cfg(windows)] use crate::win::PATH as path;`는 어느 빌드에도 없는 선언이라 지역 `path`를 가리지 않는다.
+/// 일부 빌드에만 있는 `use`는 어느 경로도 확정하지 않는다. `use`를 등록 뒤에 적어도 같다.
+#[test]
+fn conditional_block_imports_are_intersected_with_the_enclosing_cfg() {
+    let import = "        #[cfg(windows)] use crate::win::PATH as path;\n";
+    for first in [true, false] {
+        let block = |tail: &str| {
+            let route = format!("        let app = Router::new().route(path, get(h));\n{tail}");
+            if first {
+                format!("{import}{route}")
+            } else {
+                // 꼬리식 앞에 둔다 — 블록의 항목은 적힌 자리와 무관하게 블록 전체에서 보인다.
+                route.replacen(tail, &format!("{import}{tail}"), 1)
+            }
+        };
+        let d = axum(
+            "blockusecfg",
+            &format!(
+                r#"{AXUM_HEAD}
+mod win {{ pub const PATH: &str = "/win"; }}
+#[cfg(not(windows))]
+pub async fn dead() {{
+    let path = "/live";
+    {{
+{dead}    }}
+}}
+pub async fn in_statement() {{
+    let path = "/statement";
+    #[cfg(not(windows))]
+    {{
+{statement}    }}
+}}
+#[cfg(windows)]
+pub async fn implied() {{
+    let path = "/never";
+    {{
+{implied}    }}
+}}
+pub async fn sometimes() {{
+    let path = "/maybe";
+    {{
+{sometimes}    }}
+}}
+"#,
+                dead = block("        axum::serve(listener(), app).await;\n"),
+                statement = block("        axum::serve(listener(), app).await;\n"),
+                implied = block("        axum::serve(listener(), app).await;\n"),
+                sometimes = block("        axum::serve(listener(), app).await;\n"),
+            ),
+        );
+        has(&d, "GET /live root strict app::h");
+        has(&d, "GET /statement root strict app::h");
+        has(&d, "GET /win root strict app::h");
+        for channel in ["/never", "/maybe"] {
+            lacks_channel(&d, channel);
+        }
+        let r = rows(&d);
+        assert_eq!(r.len(), 4, "use first: {first}: {r:#?}");
+        assert_eq!(
+            r.iter().filter(|x| x.contains(" dynamic")).count(),
+            1,
+            "use first: {first}: {r:#?}"
+        );
+        limited(&d, "route-coverage: a route path at");
+    }
+}
+
 /// `#[cfg]`로 갈린 동명 함수는 둘 다 평가한다 — 마지막 정의만 남기지 않는다.
 #[test]
 fn cfg_split_functions_are_all_evaluated() {
@@ -631,6 +699,134 @@ pub fn run(runtime: MethodFilter) {
     // 읽지 못한 필터는 동사를 지어내지 않는다.
     has(&d, "ANY /runtime root strict app::h");
     limited(&d, "its methods are unknown");
+}
+
+/// 메서드 필터 상수도 경로 상수와 같은 증명 규칙이다 — `const`와 `static`을 한 이름의 선언으로 함께 본다.
+/// `#[cfg(windows)] const FILTER = GET` 옆 `#[cfg(not(windows))] static FILTER = POST`에서 `const`만 세면
+/// unix에서 POST로 등록되는 라우트가 GET으로 확정됐다. 갈린 값·하나뿐인 조건부 선언·임포트 대안·`static mut`는
+/// 동사를 모르는 등록이고, 같은 값으로 갈린 선언과 테스트 밖에서 늘 있는 선언은 확정한다. 선언 순서와 무관하다.
+#[test]
+fn axum_method_filter_constants_are_not_folded_without_proof() {
+    let konst = "#[cfg(windows)]\nconst FILTER: MethodFilter = MethodFilter::GET;\n#[cfg(windows)]\nconst ALT: MethodFilter = MethodFilter::GET;\n#[cfg(unix)]\nconst SAME: MethodFilter = MethodFilter::PUT;\n";
+    let other = "#[cfg(not(windows))]\nstatic FILTER: MethodFilter = MethodFilter::POST;\n#[cfg(not(windows))]\nuse defaults::ALT;\n#[cfg(windows)]\nstatic SAME: MethodFilter = MethodFilter::PUT;\n";
+    for (tag, first, second) in [("filtercfg", konst, other), ("filtercfgrev", other, konst)] {
+        let d = axum(
+            tag,
+            &format!(
+                r#"
+use axum::{{routing::{{on, MethodFilter}}, Router}};
+async fn h() {{}}
+{first}{second}
+mod defaults {{ pub const ALT: axum::routing::MethodFilter = axum::routing::MethodFilter::DELETE; }}
+#[cfg(unix)]
+const SINGLE: MethodFilter = MethodFilter::PATCH;
+#[cfg(not(test))]
+static PROVEN: MethodFilter = MethodFilter::DELETE;
+static mut MUTABLE: MethodFilter = MethodFilter::HEAD;
+static PLAIN: MethodFilter = MethodFilter::OPTIONS;
+pub fn run() {{
+    let app: Router = Router::new()
+        .route("/split", on(FILTER, h))
+        .route("/alt", on(ALT, h))
+        .route("/single", on(SINGLE, h))
+        .route("/mutable", on(unsafe {{ MUTABLE }}, h))
+        .route("/same", on(SAME, h))
+        .route("/proven", on(PROVEN, h))
+        .route("/plain", on(PLAIN, h));
+    let _svc = app.into_make_service();
+}}
+"#
+            ),
+        );
+        for channel in ["/split", "/alt", "/single", "/mutable"] {
+            has(&d, &format!("ANY {channel} root strict app::h"));
+        }
+        has(&d, "PUT /same root strict app::h");
+        has(&d, "DELETE /proven root strict app::h");
+        has(&d, "OPTIONS /plain root strict app::h");
+        let r = rows(&d);
+        assert_eq!(r.len(), 7, "{tag}: {r:#?}");
+        limited(&d, "its methods are unknown");
+    }
+}
+
+/// 인라인으로 갈린 모듈의 자식 파일도 제 선언의 디렉터리에서 읽는다 — `#[cfg(test)] #[path = "fake"] mod api {
+/// pub mod child; }` 옆 일반 빌드의 `#[path = "real"]` 선언이 있으면 서버가 올리는 것은 `real/child.rs`의
+/// `/live`다. 두 본문이 먼저 적힌 선언의 파일을 읽으면 선언 순서에 따라 테스트용 `/mock`이 사실로 나갔다.
+#[test]
+fn cfg_split_inline_modules_read_their_own_child_files() {
+    let fake = "#[cfg(test)]\n#[path = \"fake\"]\nmod api { pub mod child; }\n";
+    let real = "#[cfg(not(test))]\n#[path = \"real\"]\nmod api { pub mod child; }\n";
+    let child = |path: &str| {
+        format!(
+            "use axum::{{routing::get, Router}};\nasync fn h() {{}}\npub fn app() -> Router {{ Router::new().route(\"{path}\", get(h)) }}\n"
+        )
+    };
+    for (tag, first, second) in [("inlinesplit", fake, real), ("inlinesplitrev", real, fake)] {
+        let src = format!(
+            "{first}{second}pub fn run() {{ let _svc = api::child::app().into_make_service(); }}\n"
+        );
+        let dir = temp_crate(tag, &[("axum", "0.8.9")], &src);
+        for (file, path) in [("fake", "/mock"), ("real", "/live")] {
+            let at = dir.join("app/src").join(file);
+            std::fs::create_dir_all(&at).unwrap();
+            std::fs::write(at.join("child.rs"), child(path)).unwrap();
+        }
+        let d = routes::routes(&dir, "test", &RouteOptions { framework: None }).expect("routes");
+        let _ = std::fs::remove_dir_all(&dir);
+        let d = serde_json::to_value(&d).expect("serializes");
+        let r = rows(&d);
+        assert_eq!(r.len(), 1, "{tag}: {r:#?}");
+        assert!(r[0].starts_with("GET /live root"), "{tag}: {r:#?}");
+        lacks_channel(&d, "/mock");
+    }
+}
+
+/// `match` 팔의 `#[cfg(test)]`도 문장의 것과 같다 — 운영 빌드에 없는 팔의 등록은 읽지 않는다. 읽으면 테스트용
+/// `/mock`이 운영 라우트로 나갔다. 남은 팔의 등록은 그대로다.
+#[test]
+fn test_only_match_arms_are_not_evaluated() {
+    for (tag, src) in [
+        (
+            "armaxum",
+            r#"
+use axum::{routing::get, Router};
+async fn h() {}
+pub fn run(flag: bool) {
+    let app: Router = match flag {
+        #[cfg(test)]
+        true => Router::new().route("/mock", get(h)),
+        _ => Router::new().route("/live", get(h)),
+    };
+    let _svc = app.into_make_service();
+}
+"#,
+        ),
+        (
+            "armactix",
+            r#"
+use actix_web::{web, App, HttpResponse, HttpServer};
+async fn h() -> HttpResponse { HttpResponse::Ok().finish() }
+pub fn run(flag: bool) {
+    let _ = HttpServer::new(move || match flag {
+        #[cfg(test)]
+        true => App::new().route("/mock", web::get().to(h)),
+        _ => App::new().route("/live", web::get().to(h)),
+    });
+}
+"#,
+        ),
+    ] {
+        let d = if tag == "armaxum" {
+            axum(tag, src)
+        } else {
+            actix(tag, src)
+        };
+        let r = rows(&d);
+        assert_eq!(r.len(), 1, "{tag}: {r:#?}");
+        assert!(r[0].starts_with("GET /live root"), "{tag}: {r:#?}");
+        lacks_channel(&d, "/mock");
+    }
 }
 
 // ── 정규화 ─────────────────────────────────────────────
@@ -877,6 +1073,70 @@ fn actix_repeated_branch_reassignments_share_one_app() {
         assert_eq!(group_of(&d, channel), group, "{channel}");
     }
     limited(&d, "a conditional or repeated registration");
+}
+
+/// 가지 안에서 맞바꾼 두 App은 합친 뒤에도 App 둘이다 — 한 이름의 결과를 다른 이름도 가리키는 누적기에 그대로
+/// 이으면 두 이름이 서로를 후보로 삼아 둘 다 "따로 내지 않는다"가 되고, `/first`와 `/second`가 사실도 한계도 없이
+/// 사라졌다. 두 등록은 서로 다른 order group으로 남는다. 선언 순서와 무관하다.
+#[test]
+fn actix_swapped_apps_keep_both_registration_groups() {
+    let a = "    let mut a = App::new();\n    if x { a = App::new(); }\n";
+    let b = "    let mut b = App::new();\n    if y { b = App::new(); }\n";
+    for (tag, first, second) in [("actixswap", a, b), ("actixswaprev", b, a)] {
+        let d = actix(
+            tag,
+            &format!(
+                r#"{ACTIX_HEAD}
+pub fn build(x: bool, y: bool, z: bool) {{
+{first}{second}    if z {{ let tmp = a; a = b; b = tmp; }}
+    let _a = a.route("/first", web::get().to(h));
+    let _b = b.route("/second", web::get().to(h));
+}}
+pub fn three(z: bool) {{
+    let mut p = App::new().route("/p", web::get().to(h));
+    if z {{ p = App::new().route("/p2", web::get().to(h)); }}
+    let mut q = App::new().route("/q", web::get().to(h));
+    if z {{ q = App::new().route("/q2", web::get().to(h)); }}
+    let mut r = App::new().route("/r", web::get().to(h));
+    if z {{ r = App::new().route("/r2", web::get().to(h)); }}
+    if z {{ let tmp = p; p = q; q = r; r = tmp; }}
+    let _p = p.route("/p-after", web::get().to(h));
+    let _q = q.route("/q-after", web::get().to(h));
+    let _r = r.route("/r-after", web::get().to(h));
+}}
+pub fn asymmetric(x: bool, z: bool) {{
+    let mut c = App::new();
+    if x {{ c = App::new(); }}
+    let mut d = App::new();
+    if z {{ let tmp = c; c = d; d = tmp; }}
+    let _c = c.route("/c-after", web::get().to(h));
+    let _d = d.route("/d-after", web::get().to(h));
+}}
+"#
+            ),
+        );
+        has(&d, "GET /first root strict app::h");
+        has(&d, "GET /second root strict app::h");
+        assert_ne!(group_of(&d, "/first"), group_of(&d, "/second"), "{tag}");
+        // 세 App을 돌려 묶어도 뒤의 등록은 저마다의 App에 남고, 앞의 등록은 그 이름이 될 수 있는 App마다 남는다.
+        let after = ["/p-after", "/q-after", "/r-after"].map(|c| group_of(&d, c));
+        assert!(
+            after[0] != after[1] && after[1] != after[2] && after[0] != after[2],
+            "{tag}: {after:?}"
+        );
+        // 한쪽만 이미 합친 App이어도 두 이름이 그 누적기 하나로 모이지 않는다.
+        has(&d, "GET /c-after root strict app::h");
+        has(&d, "GET /d-after root strict app::h");
+        assert_ne!(group_of(&d, "/c-after"), group_of(&d, "/d-after"), "{tag}");
+        let r = rows(&d);
+        for channel in ["/p", "/p2", "/q", "/q2", "/r", "/r2"] {
+            assert!(
+                r.iter().any(|x| x.starts_with(&format!("GET {channel} "))),
+                "{tag}: {channel} is kept: {r:#?}"
+            );
+        }
+        limited(&d, "a conditional or repeated registration");
+    }
 }
 
 /// `ServiceConfig`는 넘긴 인자 위치의 매개변수로 따라가고, 설정 함수 본문의 `let`·

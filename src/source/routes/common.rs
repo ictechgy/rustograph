@@ -224,15 +224,28 @@ impl OwnerIndex {
     }
 }
 
-/// 모듈 수준 `const` 하나의 테스트가 아닌 선언들 — `#[cfg]`로 갈린 동명 선언이 모두 남는다.
+/// 모듈 수준 `const`·`static` 하나의 테스트가 아닌 선언들 — `#[cfg]`로 갈린 동명 선언이 모두 남는다.
 ///
 /// 마지막 선언만 남기면 `#[cfg(unix)]`·`#[cfg(windows)]`로 갈린 값 중 하나를 확정해
-/// 다른 타깃에서 틀린 사실이 된다. 선언이 여럿이면 값이 모두 같을 때만 확정한다.
+/// 다른 타깃에서 틀린 사실이 된다. 선언이 여럿이면 값이 모두 같을 때만 확정한다. `const`와 `static`은 같은
+/// 이름을 나눠 쓸 수 있어(`#[cfg(windows)] const F` 옆 `#[cfg(not(windows))] static F`) 한 표에 모은다 —
+/// `const`만 모으면 갈린 선언의 한쪽이 유일한 선언으로 보인다.
 struct ConstDef {
     module: String,
     exprs: Vec<&'static syn::Expr>,
     /// 테스트가 아닌 모든 빌드에 있는 선언이 하나라도 있는가 — 없으면 이 이름은 일부 빌드에만 있다.
     unconditional: bool,
+    /// `static mut` 선언이 있는가 — 초기식이 실행 시점의 값이 아니다.
+    mutable: bool,
+}
+
+impl ConstDef {
+    /// 선언들이 테스트가 아닌 모든 빌드를 덮는다고 볼 수 있는가 — 늘 있는 선언이 있거나, 선언이 둘 이상이고
+    /// 꺼진 빌드에서 그 이름을 대신하는 임포트가 없다(`alternative`). 하나뿐인 `#[cfg(unix)]` 선언은 나머지
+    /// 빌드에서 다른 것이다. 값이 서로 같은지는 호출자가 본다.
+    fn covers_builds(&self, alternative: bool) -> bool {
+        !self.mutable && (self.unconditional || (self.exprs.len() >= 2 && !alternative))
+    }
 }
 
 /// 크레이트의 모듈 수준 함수 — ID마다 `#[cfg]`로 갈린 동명 정의를 전부 담는다.
@@ -277,6 +290,17 @@ impl<'a> Ctx<'a> {
             .filter(|m| (*m == krate || m.starts_with(&prefix)) && !self.module_is_test(m))
             .cloned()
             .collect()
+    }
+
+    /// 모듈과 그 조상 모듈의 `mod` 선언에 단 `#[cfg]` 조건들 — 그 모듈의 코드를 감싸는 조건이다.
+    pub fn module_cfgs(&self, module: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur = Some(module.to_string());
+        while let Some(m) = cur {
+            out.extend(self.parts.tree.modules.get(&m).and_then(|x| x.cfg.clone()));
+            cur = crate::modtree::parent_of(&m);
+        }
+        out
     }
 
     /// `#[cfg(test)]` 모듈(또는 그 자손)인가 — 테스트 소스는 선언에서 뺀다.
@@ -495,8 +519,9 @@ impl<'a> Ctx<'a> {
             return None;
         }
         let declared: usize = defs.iter().map(|(_, def)| def.exprs.len()).sum();
-        let proven = defs.iter().any(|(_, def)| def.unconditional)
-            || (declared >= 2 && !defs.iter().any(|(id, _)| self.has_import_alternative(id)));
+        let proven = !defs.iter().any(|(_, def)| def.mutable)
+            && (defs.iter().any(|(_, def)| def.unconditional)
+                || (declared >= 2 && !defs.iter().any(|(id, _)| self.has_import_alternative(id))));
         proven.then_some(first)
     }
 
@@ -522,15 +547,22 @@ impl<'a> Ctx<'a> {
             > 1
     }
 
-    /// 경로가 가리키는 상수의 초기식과 그 상수가 선언된 모듈 — 선언이 정확히 하나일 때만.
-    /// 메서드 필터 상수(`const READ: MethodFilter = MethodFilter::GET;`)를 따라갈 때 쓴다.
-    pub fn const_expr(&self, module: &str, segs: &[String]) -> Option<(&'static syn::Expr, &str)> {
-        let id = self.resolve_unique(module, segs, |t| self.consts.contains_key(t))?;
+    /// 경로가 가리키는 상수·static의 모든 선언의 초기식과 선언된 모듈 — 선언들이 테스트가 아닌 모든 빌드를
+    /// 덮을 때만이다([`ConstDef::covers_builds`]). 값 자리의 후보가 그 항목 하나여야 한다(임포트 대안이 있으면
+    /// 다른 빌드에서는 다른 항목이다). 메서드 필터 상수(`const READ: MethodFilter = MethodFilter::GET;`)를
+    /// 따라갈 때 쓴다 — 초기식이 여럿이면 호출자가 모두 같은 값인지 본다.
+    ///
+    /// 선언이 하나인지만 보면 `#[cfg(windows)] const FILTER = GET` 옆 `#[cfg(not(windows))] static FILTER =
+    /// POST`의 `const`가 유일한 선언으로 읽혀, unix에서 POST로 등록되는 라우트가 GET으로 확정됐다.
+    pub fn const_exprs(
+        &self,
+        module: &str,
+        segs: &[String],
+    ) -> Option<(&[&'static syn::Expr], &str)> {
+        let id = self.resolve_unique(module, segs, |t| !self.parts.tree.modules.contains_key(t))?;
         let def = self.consts.get(&id)?;
-        match def.exprs.as_slice() {
-            [one] => Some((*one, def.module.as_str())),
-            _ => None,
-        }
+        def.covers_builds(self.has_import_alternative(&id))
+            .then_some((def.exprs.as_slice(), def.module.as_str()))
     }
 
     /// 바이트 오프셋을 감싸는 가장 안쪽 정점 — 클로저 핸들러의 usr 근사다. 그 범위를 여러 정점이 나눠 가지면
@@ -651,25 +683,36 @@ pub(super) fn is_test_item(attrs: &[syn::Attribute]) -> bool {
     crate::modtree::cfg_of(attrs).is_some_and(|c| cfg_is_test_only(&c))
 }
 
-/// 워크스페이스의 테스트가 아닌 모듈 수준 `const` 선언 — 라우트 경로·메서드 필터 상수 해석용.
+/// 워크스페이스의 테스트가 아닌 모듈 수준 `const`·`static` 선언 — 라우트 경로·메서드 필터 상수 해석용.
 fn collect_consts(parts: &Parts) -> BTreeMap<String, ConstDef> {
     let mut out: BTreeMap<String, ConstDef> = BTreeMap::new();
     for module in parts.tree.modules.keys() {
         for (_, items, in_all_builds) in parts.module_bundles(module) {
             for item in items {
-                let syn::Item::Const(c) = item else { continue };
-                if is_test_item(&c.attrs) {
+                let (ident, attrs, expr, mutable) = match item {
+                    syn::Item::Const(c) => (&c.ident, &c.attrs, &*c.expr, false),
+                    syn::Item::Static(s) => (
+                        &s.ident,
+                        &s.attrs,
+                        &*s.expr,
+                        !matches!(s.mutability, syn::StaticMutability::None),
+                    ),
+                    _ => continue,
+                };
+                if is_test_item(attrs) {
                     continue;
                 }
                 let def = out
-                    .entry(format!("{module}::{}", c.ident))
+                    .entry(format!("{module}::{ident}"))
                     .or_insert_with(|| ConstDef {
                         module: module.clone(),
                         exprs: Vec::new(),
                         unconditional: false,
+                        mutable: false,
                     });
-                def.exprs.push(&c.expr);
-                def.unconditional |= in_all_builds && is_unconditional(&c.attrs);
+                def.exprs.push(expr);
+                def.unconditional |= in_all_builds && is_unconditional(attrs);
+                def.mutable |= mutable;
             }
         }
     }
@@ -765,7 +808,51 @@ pub(super) struct Imports {
 
 /// 서로 다른 경로로 갈린 이름을 펼친 자리에 두는 세그먼트 — 식별자가 될 수 없어
 /// 어떤 API·정점과도 맞지 않는다.
-const AMBIGUOUS_IMPORT: &str = "<ambiguous import>";
+pub(super) const AMBIGUOUS_IMPORT: &str = "<ambiguous import>";
+
+/// 감싸는 조건(`enclosing`) 아래에서 `#[cfg]`가 붙은 선언이 어떤 빌드에 있는가.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Presence {
+    /// 감싸는 코드가 있는 모든 (테스트가 아닌) 빌드에 있다.
+    Always,
+    /// 감싸는 코드가 있는 어느 빌드에도 없다 — 테스트 전용이거나 감싸는 조건과 함께 성립하지 않는다.
+    Never,
+    /// 일부 빌드에만 있다.
+    Sometimes,
+}
+
+/// 선언의 `#[cfg]`를 감싸는 조건들과 견준다.
+///
+/// 선언의 조건만 보면 `#[cfg(not(windows))] fn f() { #[cfg(windows)] use crate::send; .. }`의 `use`가 "어떤
+/// 빌드에는 있는" 선언으로 읽힌다 — 함수와 함께 있는 빌드는 없다. 모순은 글자로 보이는 것만 본다
+/// ([`crate::modtree::cfg_contradicts`]): 놓친 모순은 [`Presence::Sometimes`]로 남아 값을 확정하지 않는 쪽이다.
+pub(super) fn presence(attrs: &[syn::Attribute], enclosing: &[String]) -> Presence {
+    if is_test_item(attrs) {
+        return Presence::Never;
+    }
+    let Some(own) = crate::modtree::cfg_of(attrs) else {
+        return Presence::Always;
+    };
+    if crate::cfgeval::eval(&own, &crate::cfgeval::Facts::test_off()) == Some(true) {
+        return Presence::Always;
+    }
+    let with = |extra: &str| {
+        crate::modtree::cfg_contradicts(
+            enclosing
+                .iter()
+                .map(String::as_str)
+                .chain(std::iter::once(extra)),
+        )
+    };
+    if with(&own) {
+        Presence::Never
+    } else if with(&format!("not ({own})")) {
+        // 감싸는 조건이 이 조건을 이미 요구한다.
+        Presence::Always
+    } else {
+        Presence::Sometimes
+    }
+}
 
 impl Imports {
     /// 모듈 아이템(여러 파일일 수 있다)의 `use` 선언을 모은다.
@@ -785,6 +872,16 @@ impl Imports {
     pub fn add(&mut self, u: &syn::ItemUse) {
         if !is_test_item(&u.attrs) {
             self.collect(&u.tree, &mut Vec::new());
+        }
+    }
+
+    /// 일부 빌드에만 있는 `use` 선언 — 묶는 이름을 갈린 이름으로 둔다. 그 빌드에서는 임포트한 항목이고 나머지
+    /// 빌드에서는 바깥의 같은 이름이라, 어느 경로로도 펼치지 않는다.
+    pub fn add_conditional(&mut self, u: &syn::ItemUse) {
+        let mut bound = Imports::default();
+        bound.collect(&u.tree, &mut Vec::new());
+        for name in bound.names.into_keys() {
+            self.names.insert(name, None);
         }
     }
 

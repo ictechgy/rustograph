@@ -341,6 +341,18 @@ fn coverage(members: &[Member], c: &Collected) -> Vec<String> {
             c.unparsed_macros
         ));
     }
+    if !c.conditional_imports.is_empty() {
+        out.push(format!(
+            "route-call-coverage: {} name(s) are bound by a block `use` that only some builds compile ({}); calls and URL values through them are cfg-dependent and are not resolved",
+            c.conditional_imports.len(),
+            c.conditional_imports
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
     if c.ambiguous_wrapper_calls > 0 {
         out.push(format!(
             "route-call-coverage: {} method call(s) match a declared wrapper name on a type with several trait implementations of that method; the callee is ambiguous and they are not reported",
