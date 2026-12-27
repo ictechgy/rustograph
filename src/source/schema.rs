@@ -1121,7 +1121,15 @@ fn crate_name<'a>(seg: &'a str, binds: &UseBindings) -> &'a str {
 /// 별칭 표만 보면 `use sqlx as sql;` 아래 `{ use crate::other as sql; sql::query("from ghost"); }`의 `sql`이
 /// 안쪽 임포트를 지나쳐 바깥 별칭으로 풀려, 평범한 함수에 넘긴 문자열이 확인된 SQL 인자로 읽혔다. 비한정 이름의
 /// [`resolve_scoped`]와 같은 규칙이다 — 같은 스코프에서는 크레이트 별칭이 먼저다.
-fn crate_name_scoped<'a>(seg: &'a str, scopes: &[Scope]) -> Option<&'a str> {
+///
+/// 앞 `::`가 붙은 경로(`absolute`)의 첫 이름은 스코프의 이름이 아니라 외부 크레이트다 — `use crate::other as
+/// sqlx;` 아래의 `::sqlx::query("from real")`은 진짜 sqlx를 부른다. 앞 `::`를 버리고 스코프의 `sqlx`로 읽으면
+/// 그 호출의 SQL이 평범한 함수의 인자로 남아 테이블이 빠졌다. 별칭도 풀지 않는다(`use sqlx as db;` 아래의
+/// `::db`는 크레이트 `db`다).
+fn crate_name_scoped<'a>(seg: &'a str, scopes: &[Scope], absolute: bool) -> Option<&'a str> {
+    if absolute {
+        return Some(seg);
+    }
     for scope in scopes.iter().rev() {
         if let Some(k) = scope.binds.crate_aliases.get(seg) {
             return Some(k);
@@ -1192,7 +1200,9 @@ impl<'ast> FileCtx<'ast> {
                 matches!(self.resolve_macro(name), Some(("diesel", orig)) if orig == "table")
             }
             [krate, name] => {
-                crate_name_scoped(krate, &self.scopes) == Some("diesel") && name == "table"
+                let absolute = m.path.leading_colon.is_some();
+                crate_name_scoped(krate, &self.scopes, absolute) == Some("diesel")
+                    && name == "table"
             }
             _ => false,
         };
@@ -1271,9 +1281,13 @@ impl<'ast> FileCtx<'ast> {
     /// 형식 문자열에 들어가는 인자는 제 보간 자리의 앞뒤를 물려받는다([`Self::interpolated_opens`]) —
     /// `format!("{}{}", concat!("… JOIN whole", "_arg"), t)`의 첫 인자는 둘째 보간 자리와 맞닿아 끝이 열려
     /// 있다. 인자를 저마다 닫힌 문자열로 읽으면 실제 이름 `whole_arg2026`의 앞부분이 완성된 이름이 된다.
+    ///
+    /// 형식 문자열의 처음·끝이 보간 자리면 바깥 결합은 그 자리의 인자에 닿는다 — `format!("{}", "… JOIN part")
+    /// + t`의 결과는 인자 그대로라 `part`가 `t`와 한 이름을 이룬다. `head`를 형식 문자열에만 주면 그 인자가 닫힌
+    /// 문자열로 읽혀 `part`가 완성된 테이블 이름이 됐다.
     fn scan_macro_literals(&mut self, m: &syn::Macro, head: Open) {
         let args = split_top_level_commas(&m.tokens);
-        let opens = self.interpolated_opens(m, &args);
+        let opens = self.interpolated_opens(m, &args, head);
         for (at, arg) in args.into_iter().enumerate() {
             match opens.get(at).copied().flatten() {
                 // 보간되는 인자 — 그 식 안의 리터럴은 모두 같은 자리로 들어간다.
@@ -1377,7 +1391,15 @@ impl<'ast> FileCtx<'ast> {
     /// 형식 문자열은 통째로 문자열인 첫 인자다(`write!(f, "{}{}", a, b)`는 둘째) — `format!`만이 아니라 같은
     /// 문법을 받는 매크로 모두에 같다. 보간 자리가 글자나 다른 보간 자리와 맞닿으면 그쪽 경계가 열린다. 인자 수가
     /// 보간 자리와 맞지 않거나 형식 문자열을 읽지 못한 `format!`이면 어느 인자가 어디에 닿는지 모르니 모두 연다.
-    fn interpolated_opens(&self, m: &syn::Macro, args: &[TokenStream]) -> Vec<Option<Open>> {
+    ///
+    /// `outer`는 매크로의 결과가 바깥 값과 맞닿은 경계다 — 형식 문자열의 맨 처음·맨 끝에 놓인 보간 자리가
+    /// 물려받는다.
+    fn interpolated_opens(
+        &self,
+        m: &syn::Macro,
+        args: &[TokenStream],
+        outer: Open,
+    ) -> Vec<Option<Open>> {
         let mut opens = vec![None; args.len()];
         let both = Open {
             start: true,
@@ -1432,8 +1454,8 @@ impl<'ast> FileCtx<'ast> {
             };
             let Some(index) = index else { continue };
             let open = opens[index].get_or_insert(Open::default());
-            open.start |= slot.open.start;
-            open.end |= slot.open.end;
+            open.start |= slot.open.start || (slot.leads && outer.start);
+            open.end |= slot.open.end || (slot.trails && outer.end);
         }
         opens
     }
@@ -1555,7 +1577,12 @@ impl<'ast> FileCtx<'ast> {
                 Some(("sqlx", orig)) => orig,
                 _ => return false,
             },
-            [krate, leaf] if crate_name_scoped(krate, &self.scopes) == Some("sqlx") => leaf.clone(),
+            [krate, leaf]
+                if crate_name_scoped(krate, &self.scopes, m.path.leading_colon.is_some())
+                    == Some("sqlx") =>
+            {
+                leaf.clone()
+            }
             _ => return false,
         };
         let file_arg = sqlx_file_macro_arg(&name);
@@ -1628,7 +1655,8 @@ impl<'ast> FileCtx<'ast> {
                 _ => false,
             },
             [krate, name] => {
-                let krate = crate_name_scoped(krate, &self.scopes);
+                let absolute = fp.path.leading_colon.is_some();
+                let krate = crate_name_scoped(krate, &self.scopes, absolute);
                 (krate == Some("sqlx") && SQLX_SQL_FNS.contains(&name.as_str()))
                     || (krate == Some("diesel") && DIESEL_SQL_FNS.contains(&name.as_str()))
             }
@@ -2225,6 +2253,10 @@ fn take_ident(it: &mut std::iter::Peekable<std::vec::IntoIter<TokenTree>>) -> Op
 struct Slot {
     arg: SlotArg,
     open: Open,
+    /// 형식 문자열의 맨 처음에 놓였다 — 결과의 처음이 이 자리의 값이다.
+    leads: bool,
+    /// 형식 문자열의 맨 끝에 놓였다.
+    trails: bool,
 }
 
 /// 보간 자리가 가리키는 인자.
@@ -2299,12 +2331,19 @@ fn template_slots(template: &str) -> Option<Vec<Slot>> {
             end: touches(pieces.get(at + 1)),
         })
         .collect();
+    let last = pieces.len().saturating_sub(1);
     Some(
         pieces
             .into_iter()
             .zip(opens)
-            .filter_map(|(piece, open)| match piece {
-                Piece::Slot(arg) => Some(Slot { arg, open }),
+            .enumerate()
+            .filter_map(|(at, (piece, open))| match piece {
+                Piece::Slot(arg) => Some(Slot {
+                    arg,
+                    open,
+                    leads: at == 0,
+                    trails: at == last,
+                }),
                 Piece::Char(_) => None,
             })
             .collect(),

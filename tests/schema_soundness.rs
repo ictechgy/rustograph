@@ -406,6 +406,52 @@ pub fn whole() -> String {
     assert_eq!(dynamics(&doc), 2, "{doc:#}");
 }
 
+/// 형식 문자열의 맨 처음·맨 끝이 보간 자리면 바깥 `+`는 그 자리의 인자에 닿는다 — `format!("{}", "… JOIN
+/// part") + t`의 결과는 인자 그대로라 `part`가 `t`와 한 이름을 이룬다. 바깥 경계를 형식 문자열에만 주면 인자가
+/// 닫힌 문자열로 읽혀 `part`가 완성된 테이블 이름이 됐다. 이름 붙은 인자·자리 번호도 같다. 끝 보간 자리가 글자로
+/// 떨어져 있거나(`"{} "`) 바깥 결합이 앞쪽뿐이면 인자의 마지막 이름은 그대로 정적이고, 같은 인자의 앞선 이름
+/// (`keep`)은 늘 정적이다.
+#[test]
+fn outer_concatenation_reaches_the_first_and_last_interpolation() {
+    let lib = r#"
+pub fn after(t: &str) -> String {
+    format!("{}", "SELECT * FROM keep_a JOIN part_a") + t
+}
+pub fn after_named(t: &str) -> String {
+    format!("{sql}", sql = "SELECT * FROM keep_b JOIN part_b") + t
+}
+pub fn after_last_of_two(t: &str) -> String {
+    format!("{1} {0}", "SELECT * FROM keep_c JOIN part_c", "SELECT * FROM whole_c WHERE") + t
+}
+pub fn after_owned(t: &str) -> String {
+    format!("{}", "SELECT * FROM keep_d JOIN part_d").to_owned() + t
+}
+pub fn spaced(t: &str) -> String {
+    format!("{} ", "SELECT * FROM keep_e JOIN whole_e") + t
+}
+pub fn before(t: String) -> String {
+    t + &format!("{}", "SELECT * FROM keep_f JOIN whole_f")
+}
+pub fn between(t: String, u: &str) -> String {
+    t + &format!("{}", "SELECT * FROM keep_g JOIN part_g") + u
+}
+pub fn alone() -> String {
+    format!("{}", "SELECT * FROM keep_h JOIN whole_h")
+}
+"#;
+    let doc = doc_of("outer-slots", lib);
+    assert_eq!(
+        statics(&doc),
+        set(&[
+            "keep_a", "keep_b", "keep_c", "whole_c", "keep_d", "keep_e", "whole_e", "keep_f",
+            "whole_f", "keep_g", "keep_h", "whole_h",
+        ]),
+        "{doc:#}"
+    );
+    // part_a·b·c·d·g.
+    assert_eq!(dynamics(&doc), 5, "{doc:#}");
+}
+
 /// SQL API 이름은 가장 가까운 유효 바인딩으로 푼다. 매개변수·클로저 인자·패턴 바인딩은 바깥 `use`를
 /// 가리고, `let`은 초기식을 지난 뒤부터 가린다 — 앞의 호출과 초기식 안의 호출은 여전히 SQL API다.
 /// 블록 안의 `use`는 바깥 매개변수를 가리고, 중첩 fn은 바깥 함수의 지역 값을 보지 못한다.
@@ -679,6 +725,10 @@ mod over_glob {
 /// 이름을 들이면 그 블록의 `sql::query(..)`는 평범한 함수다. 크레이트 별칭 표만 보면 안쪽 임포트를 지나쳐 바깥
 /// 별칭으로 풀려 `from ghost_alias`가 확인된 SQL 인자로 읽혔다. 지역 `mod`·크레이트 이름 그대로를 가린 임포트·
 /// 매크로 경로도 같고, 가려지기 전후와 다른 함수의 호출은 그대로 SQL이다.
+///
+/// 앞 `::`가 붙은 경로는 스코프의 이름이 아니라 외부 크레이트다 — `use crate::other as sqlx;` 아래의
+/// `::sqlx::query("from absolute_real")`은 진짜 sqlx를 부른다. 앞 `::`를 버리고 지역 `sqlx`로 읽으면 그 테이블이
+/// 빠졌다. 별칭 이름에 붙인 `::`(`::sql`)는 그 이름의 크레이트라 sqlx가 아니다.
 #[test]
 fn inner_scope_names_shadow_sql_crate_aliases_in_qualified_paths() {
     let lib = r#"
@@ -740,6 +790,21 @@ pub fn plain_sql_survives() {
     use crate::other as sql;
     sql::query("SELECT * FROM real_plain_statement");
 }
+pub fn absolute_path() {
+    use crate::other as sqlx;
+    ::sqlx::query("from absolute_real");
+    ::sqlx::query!("from absolute_macro_real");
+    sqlx::query("from ghost_absolute_local");
+}
+pub fn absolute_diesel() {
+    use crate::other as diesel;
+    ::diesel::sql_query("from absolute_orm_real");
+    diesel::sql_query("from ghost_absolute_orm");
+}
+pub fn absolute_alias_names_a_crate() {
+    ::sql::query("from ghost_absolute_alias");
+    ::orm::sql_query("from ghost_absolute_orm_alias");
+}
 "#;
     let doc = doc_of("alias-shadow", lib);
     assert_eq!(
@@ -750,6 +815,9 @@ pub fn plain_sql_survives() {
             "real_orm",
             "real_inner_alias",
             "real_plain_statement",
+            "absolute_real",
+            "absolute_macro_real",
+            "absolute_orm_real",
         ]),
         "{doc:#}"
     );
