@@ -1490,3 +1490,45 @@ pub async fn dead_arm(flag: bool) {
     assert!(has(&r, "dead_arm", "GET", "/alive", "root"), "{r:#?}");
     assert_eq!(r.len(), 4, "{r:#?}");
 }
+
+/// 알려지지 않은 매크로에 넘긴 `mut` 지역과 필드는 펼친 본문이 바꿀 수 있다 — 읽기만 하는 매크로, 공유 참조, 바뀔 수
+/// 없는 지역은 확정된 경로 그대로다.
+#[test]
+fn macros_that_may_change_a_url_make_it_dynamic() {
+    let c = Crate::new(
+        "macro-mutation",
+        r#"
+use reqwest::Client;
+macro_rules! add { ($s:expr) => { $s.push_str("/x") }; }
+macro_rules! show { ($s:expr) => { let _ = $s; }; }
+
+pub fn changed(c: &Client) {
+    let mut u = String::from("https://h.test/changed");
+    add!(u);
+    c.get(&u).send();
+}
+pub fn printed(c: &Client) {
+    let mut u = String::from("https://h.test/printed");
+    println!("{}", u);
+    c.get(&u).send();
+    u.clear();
+}
+pub fn logged(c: &Client) {
+    let u = String::from("https://h.test/logged");
+    println!("{}", u);
+    show!(u.len());
+    c.get(&u).send();
+}
+pub fn shared(c: &Client) {
+    let u = String::from("https://h.test/shared");
+    show!(&u);
+    c.get(&u).send();
+}
+"#,
+    );
+    let r = rows(&c.doc(None));
+    assert!(no_root(&r, "changed"), "{r:#?}");
+    for name in ["logged", "shared"] {
+        assert!(has(&r, name, "GET", &format!("/{name}"), "root"), "{r:#?}");
+    }
+}

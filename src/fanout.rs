@@ -11,6 +11,8 @@
 //!   의존하는 크레이트의 impl) 워크스페이스 전체에서 고른다.
 //! - 좁힌 뒤에도 후보가 [`MAX_CANDIDATES`]를 넘는 호출은 간선을 달지 않고 센다. 호출 수와 같은 이름
 //!   정의 수가 둘 다 코드 크기에 비례해, 상한이 없으면 추정 간선이 코드 크기의 제곱으로 는다.
+//! - 호출마다의 상한만으로는 후보가 상한 아래인 호출이 많은 입력을 막지 못한다. 수확 하나가 다는 팬아웃 간선의
+//!   총수가 [`MAX_EDGES`]를 넘게 하는 호출도 간선을 달지 않고 센다([`fits`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,6 +25,18 @@ use std::collections::{BTreeMap, BTreeSet};
 /// 최대값의 7배를 넘는 2의 거듭제곱이다. 넘는 호출은 그 이름의 메서드를 살려 두지 못하므로 dead가
 /// unreachable로 보고할 수 있다 — 수확이 limitation으로 알린다.
 pub(crate) const MAX_CANDIDATES: usize = 4096;
+
+/// 수확 하나가 다는 이름 팬아웃 간선 총수의 상한이다.
+///
+/// 간선 하나가 약 0.3 KB라 이 상한의 메모리는 1 GB 남짓이다(실측 2026-12: 같은 이름 메서드 2,000개와 호출
+/// 2,000개 — 간선 400만, 최대 1,072 MB). 그 팬아웃 말고도 다 합쳐 간선이 63만인 rust-analyzer 크레이트 27개의
+/// 6배를 넘어 정상 저장소에서는 걸리지 않는다.
+pub(crate) const MAX_EDGES: usize = 1 << 22;
+
+/// 팬아웃 간선을 `spent`개 단 수확이 `more`개를 더 달 수 있는가 — 정확히 [`MAX_EDGES`]까지 단다.
+pub(crate) fn fits(spent: usize, more: usize) -> bool {
+    more <= MAX_EDGES.saturating_sub(spent)
+}
 
 /// 크레이트(타깃 루트 모듈 이름) → 그 크레이트 본문의 팬아웃이 고유·트레이트 선언 메서드를 고를 수
 /// 있는 크레이트(자기 포함). 맵에 없는 크레이트(의존 그래프를 모를 때 등)는 좁히지 않는다.
@@ -113,6 +127,16 @@ mod tests {
         // 이름이 접두사인 다른 크레이트(`a`와 `ab`)는 같은 크레이트가 아니다.
         let prefix = owned_ids(&["ab::S::get"]);
         assert_eq!(select(&prefix, Some(&visible)), Fanned::OutOfReach);
+    }
+
+    /// 총량 예산은 정확히 상한까지 쓰고, 하나라도 넘기는 호출은 통째로 거절한다.
+    #[test]
+    fn fits_spends_exactly_the_edge_budget() {
+        assert!(fits(0, MAX_EDGES));
+        assert!(fits(MAX_EDGES - 3, 3));
+        assert!(!fits(MAX_EDGES - 3, 4));
+        assert!(fits(MAX_EDGES, 0));
+        assert!(!fits(MAX_EDGES + 1, 1));
     }
 
     /// 상한은 좁힌 뒤의 후보 수에 적용한다 — 정확히 상한이면 펼치고, 하나라도 넘으면 센다.

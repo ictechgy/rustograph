@@ -4,6 +4,42 @@
 
 ## [Unreleased]
 
+같은 소스에서 dead·rules·cycles·deps·schema·routes 결과가 바뀐다. 선언 간선이 늘어 `rules --strict`와 `cycles --strict`가
+전에 놓친 의존·순환으로 실패할 수 있다. CLI 플래그와 문서 v1 형식은 그대로다. 라이브러리에서는 공개 구조체
+`harvest::Harvest`(`fan_out_edges`·`over_budget_method_calls`·`over_budget_method_names`·`unlinked_macro_names`),
+`harvest::ImplBlock`(`types`), `modtree::ModTree`(`extern_names`)에 필드를 더했다 — 구조체 리터럴로 만드는 호출자는 필드를
+채워야 한다.
+
+### Added
+
+- supertrait, trait·fn·메서드·impl의 제네릭 bound와 `where` 절, impl의 연관 타입, enum 판별값을 선언 간선으로 수확한다.
+  이 자리에서만 쓴 의존을 `deps`가 unused로, 상수·함수를 `dead`가 unreachable로 보고했고 `rules`가 계층 위반을 놓쳤다.
+- `macro_rules!` 본문의 호출·구조체 리터럴·매크로 호출(`helper()`, `Lit { .. }`, `other!()`), 타입 상대 경로
+  (`Made::build`)의 메서드, 메서드 호출(`.kick()`)에 추정 간선을 단다. 워크스페이스 아이템과 이름이 같은데 매크로를 정의한
+  모듈에서 풀리지 않는 이름은 limitation으로 센다.
+- 이름 팬아웃 간선의 총량을 수확마다 4,194,304개로 제한한다. 넘는 호출은 간선 없이 limitation으로 센다. 이전에는 호출마다의
+  상한만 있어 277 KB 소스가 메모리 3.7 GB를 썼다(지금 약 1.1 GB).
+
+### Changed
+
+- rustc가 모르는 `--target`은 오류(종료 2)다. 이전에는 오타도 이름으로 추정해 조건부 코드를 지우고 종료 0으로 끝났다.
+  rustc를 실행할 수 없을 때만 추정하고 limitation을 남기며, OS를 알아내지 못한 추정은 `unix`·`windows`를 판정하지 않는다.
+
+### Fixed
+
+- `extern crate x as y`의 별칭을 경로 해석에 쓰고, `#[macro_use]`를 포함한 `extern crate` 선언을 그 의존의 사용으로 본다.
+- 알려진 읽기 전용 매크로가 아닌 매크로에 넘긴 URL 지역·필드는 바뀔 수 있어 `dynamic: false`로 확정하지 않는다.
+- axum 라우터나 actix-web App·ServiceConfig를 받는 매크로를 `route-coverage:` 한계로 알린다. 이전에는 인자가 식으로 읽히면
+  그 안의 등록이 조용히 빠졌다.
+- SQL `COPY t FROM STDIN`·`COPY t TO STDOUT`의 관계를 `t`로 읽는다(이전에는 `STDIN`). PostgreSQL 달러 인용은 문자열로
+  건너뛰고 `DO` 블록·함수 본문만 안의 문장을 읽는다.
+
+### 남은 범위
+
+- `COPY`·달러 인용 사례는 이 저장소의 테스트로만 고정했다. 공유 벡터 `conformance/sql-relations.json`에 넣으려면 계열
+  저장소가 함께 바꿔야 해 미룬다.
+- `#[macro_use] extern crate`가 들인 맨 매크로 이름은 워크스페이스 멤버의 매크로로 잇지 않는다.
+
 ## [0.8.0] - 2026-12-27
 
 아래 변경은 같은 소스에서 dead·rules·cycles·schema·deps 결과를 바꾼다. 대부분은 정점·간선·보존 루트를 더

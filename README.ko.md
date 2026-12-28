@@ -189,7 +189,7 @@ JSON 타입이 틀린 인자(`"retainPublic": "true"`, 문자열 배열이 아�
 스키마 객체와 컬럼 드리프트를 보고합니다. 읽어내는 참조:
 
 - 어디에든 있는 SQL 형태의 문자열 리터럴(`format!` 계열 매크로 안
-  포함) — `FROM`/`JOIN`/`INTO`/`UPDATE`/`TABLE`/`TRUNCATE` 뒤의 관계,
+  포함) — `FROM`/`JOIN`/`INTO`/`UPDATE`/`TABLE`/`TRUNCATE`/`COPY` 뒤의 관계,
   `schema.table` 한정과 인용 식별자 보존
 - `sqlx::query*` 매크로·함수(`query!`, `query_as!`, `query_scalar!` …)
   — 리터럴은 스캔하고 비리터럴 인자는 `dynamic` 사실로 보존해
@@ -209,7 +209,9 @@ created_at)`·`TRIM(BOTH ' ' FROM name)`·`SUBSTRING(name FROM 2)`. 그 안의
 하위 질의는 그대로 셉니다), `;`로 나뉜 같은 문장의 CTE 이름인 한정자 없는
 이름(비인용 이름은 대소문자 없이, 인용 이름은 쓴 그대로 비교합니다. 규칙이
 문장 단위라 `WITH users AS (SELECT * FROM users …)`는 본문이 읽는 실제
-`users`도 내지 않습니다), `IS [NOT] DISTINCT FROM`의 피연산자.
+`users`도 내지 않습니다), `IS [NOT] DISTINCT FROM`의 피연산자. `COPY t FROM STDIN`의 관계는
+`FROM`/`TO` 뒤의 데이터 자리가 아니라 `t`입니다. PostgreSQL 달러 인용(`$tag$ … $tag$`)은 문자열이고,
+`DO` 블록과 함수 본문만 안의 문장을 읽습니다.
 
 사실마다 `symbol: {qualifiedName, usr}`을 싣고 `usr`는 감싸는 그래프
 정점 ID입니다 — `impact`/`reach`와 같은 ID라 isthmus `trace`가 핸들러
@@ -401,7 +403,8 @@ resolve 그래프를 주지 않으면 좁히지 않습니다.
 `dead --format json`과 MCP `rustograph_dead` 보고서의 `limitations`에도 같은 문장이
 실립니다), 그 호출자는 `query`·`impact`·`reach`에 나오지 않습니다. 상한은 실제 워크스페이스보다 훨씬
 큽니다(rust-analyzer 크레이트 27개에서 가장 넓은 호출의 후보가 544개) — 같은
-이름 정의가 워크스페이스 크기에 비례해 느는 입력만 묶습니다.
+이름 정의가 워크스페이스 크기에 비례해 느는 입력만 묶습니다. 수확 하나가 다는 팬아웃 간선은 모두 합쳐
+4,194,304개(메모리 약 1 GB)까지이고, 그 총량을 넘기는 호출도 같은 방식으로 셉니다.
 
 구문 수확은 64 MiB를 넘는 모듈 파일(`mod` 파일·크레이트 루트)을 읽지 않습니다.
 그 모듈·크레이트 정점은 남지만 그 파일이 선언한 아이템과 하위 모듈은 빠지고,
@@ -445,9 +448,10 @@ rustc처럼 자리대로 풉니다 — 타입 자리는 타입 이름공간이 �
 캐스트 `[u8; E::B as usize]`, const 연관 함수 `[u8; S::len()]`, `<S as Tr>::K`) 본문의 타입 상대 경로처럼 그 타입을
 가리킵니다. 연관 아이템 자신은 간선을 받지 않고(`S::len`은 잇지 않습니다), 다른 이름공간으로 넘어간 해석으로만
 풀리는 앞부분(`use std::f64;` 옆 `fn f64`의 `f64::DIGITS`)과 모듈 앞부분(매크로가 `m` 안에 만든 상수의 `m::G` —
-본문의 호출이 아닌 경로라면 잇습니다)도 잇지 않습니다. 제네릭 bound·기본값·`where` 절은 타입 별칭·struct·enum·union의
-것만 수확합니다 — trait(제네릭·supertrait·연관 타입)·fn·impl의 것은 읽지 않아, 다른 곳에서 이름 붙지 않으면
-`fn f<T>() where T: OnlyWhere`의 `OnlyWhere`는 여전히 dead에 나옵니다. 타입 제네릭 매개변수와 `Self`는 뺍니다. 제네릭
+본문의 호출이 아닌 경로라면 잇습니다)도 잇지 않습니다. trait(supertrait·연관 타입 bound 포함)·fn·메서드·impl의 제네릭
+bound·기본값·`where` 절, impl이 연관 타입에 준 타입, enum 판별값(`A = wire::PING`)도 같은 방식으로 수확합니다. impl
+머리의 제네릭 인자(`impl Tr<Local> for S`의 `Local`), 기본값 없는 트레이트 상수의 타입, 본문 없는 트레이트 메서드의
+시그니처는 읽지 않아, 거기서만 이름 붙은 아이템은 여전히 dead에 나옵니다. 타입 제네릭 매개변수와 `Self`는 뺍니다. 제네릭
 매개변수 자신의 `#[cfg]`는 필드의 것처럼 그 bound·기본값 간선의 조건에 더합니다. bound·기본값·`where` 절에서 선언 모듈에
 묶이지 않은 이름은 크레이트 루트의 같은 이름 아이템으로 넘어가지 않습니다 — 하위 모듈의 `I: Iterator`·`F: FnMut() ->
 Result<u8, io::Error>`는 prelude의 `Iterator`·`Result`이지 크레이트 루트의 `trait Iterator`·`type Result<T>`가 아닙니다
@@ -493,7 +497,12 @@ impl 본문·시그니처의 `Self`는 impl self 타입이고, `<T as Tr>::m()`�
 워크스페이스 메서드가 없으면(배리언트 `E::V(1)`, derive가 만든 `T::default()`) 세지 않습니다. 타입 자리(`-> u8`, `x: u8`,
 `<u64>::max`)는 타입 이름공간에 묶인 것이 없으면 여전히 같은 이름의 로컬 `fn`으로 넘어갑니다 — const 제네릭 인자와 배열
 길이(`[u8; N]`, `Buf<N>`)가 타입 경로로 파싱되면서 상수를 가리키므로, 트리가 값 아이템 가운데 어느 것이 함수인지 적기
-전에는 그 폴백을 남깁니다. `macro_rules!` 정의 본문의 두 세그먼트 이상 경로(`$crate::m::f`)와, 표현식
+전에는 그 폴백을 남깁니다. `extern crate x as y;`는 `y`를 묶고(크레이트 루트에 적으면 크레이트 전체에서), 선언 자체가
+`x`의 사용이라 `deps`는 `#[macro_use] extern crate x;`를 쓰인 의존으로 봅니다. `#[macro_use]`가 들인 맨 매크로 이름은
+워크스페이스 멤버의 매크로로 잇지 않습니다. `macro_rules!` 정의 본문의 두 세그먼트 이상 경로(`$crate::m::f`.
+`Made::build`는 그 타입과 같은 이름의 메서드), 매크로를 정의한 모듈에서 풀리는 호출·구조체 리터럴·매크로 호출의 한
+세그먼트 이름(`helper()`·`Lit { .. }`·`other!()`), 이름 팬아웃으로 고른 메서드 호출(`.kick()`)의 대상과(워크스페이스
+아이템과 이름이 같지만 거기서 풀리지 않는 이름은 `limitations`에 셉니다), 표현식
 목록이 아닌 매크로 인자(`json!({..})`) 안에서 지역 묶음이 아닌 아이템으로 해석되는 이름은 추정
 (tentative) 간선이 되어 도달성에만 쓰입니다. 속성·derive 인자·매크로 호출의 경로는 rustc처럼 매크로 이름공간에서
 해석합니다 — `mylib`이 trait `Hello`도 내보내도 `#[derive(mylib::Hello)]`는 `#[proc_macro_derive(Hello)]` 함수를
@@ -524,7 +533,8 @@ static, `#[proc_macro*]` 진입점, 이름 없는 상수(`const _` — 컴파일
 
 rustograph는 소스를 syn으로 파싱하지만 Rust 툴체인도 실행합니다. 워크스페이스
 수확(`--graph`로 저장 그래프를 읽지 않는 모든 분석)은 `cargo metadata`를
-실행합니다. `--graph`를 써도 `--target`이면 `rustc --print cfg`를 실행하고,
+실행합니다. `--graph`를 써도 `--target`이면 `rustc --print cfg`를 실행하고(rustc가
+모르는 타깃은 오류라 종료 2로 끝나고, rustc를 못 쓰면 이름으로 추정하고 `limitations`에 적습니다),
 MCP `rustograph_deps` 도구는 첫 호출 때 `--dir` 워크스페이스를 대상으로
 `cargo metadata`를 실행합니다. `--semantic` 캐시 키를 만들 때는 `rustc -vV`를
 실행합니다. 이 명령들은 현재 디렉터리에서 돌고, Cargo는 그 디렉터리와 부모의

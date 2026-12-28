@@ -170,20 +170,44 @@ pub fn normalize_name(name: &str) -> String {
 /// 추정으로 폴백한다. 반환값은 해석하지 않은 줄 목록이다 — 파싱은
 /// 순수 도메인(cfgeval)의 일이라 여기선 그대로 넘긴다.
 pub fn rustc_cfg_lines(triple: &str) -> Option<Vec<String>> {
-    // 툴체인을 안전하게 정하지 못했으면 rustc를 띄우지 않는다 — rustc가 없을 때와 같은 None이라
-    // 호출자가 트리플 추정으로 폴백한다(추정이 모르는 조건은 미지로 남아 limitation으로 센다).
-    let mut command = toolchain_command(Tool::Rustc).ok()?;
-    command.args(["--print", "cfg", "--target", triple]);
-    let out = subprocess::run(&mut command, &Limits::toolchain()).ok()?;
-    if !out.status.success() {
-        return None;
+    match rustc_target_cfg(triple) {
+        TargetCfg::Lines(lines) => Some(lines),
+        TargetCfg::Rejected(_) | TargetCfg::Unavailable => None,
     }
-    Some(
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .map(str::to_string)
-            .collect(),
-    )
+}
+
+/// `rustc --print cfg --target`에 rustc가 준 답.
+pub(crate) enum TargetCfg {
+    /// 타깃의 cfg 줄 — 해석하지 않은 그대로다.
+    Lines(Vec<String>),
+    /// rustc는 도는데 이 타깃을 거절했다 — rustc의 첫 오류 줄이다.
+    Rejected(String),
+    /// rustc를 띄우지 못했거나 타깃 없이도 실패한다.
+    Unavailable,
+}
+
+/// 타깃의 cfg를 rustc에 묻는다. 실패하면 타깃 없이 한 번 더 물어, 타깃 이름이 틀린 것과 rustc를 못 쓰는 것
+/// (rustup 프록시에 툴체인이 없음 등)을 가른다.
+pub(crate) fn rustc_target_cfg(triple: &str) -> TargetCfg {
+    let ask = |args: &[&str]| {
+        // 툴체인을 안전하게 정하지 못했으면 rustc를 띄우지 않는다 — rustc가 없을 때와 같다.
+        let mut command = toolchain_command(Tool::Rustc).ok()?;
+        command.args(["--print", "cfg"]).args(args);
+        subprocess::run(&mut command, &Limits::toolchain()).ok()
+    };
+    let Some(out) = ask(&["--target", triple]) else {
+        return TargetCfg::Unavailable;
+    };
+    if out.status.success() {
+        let text = String::from_utf8_lossy(&out.stdout);
+        return TargetCfg::Lines(text.lines().map(str::to_string).collect());
+    }
+    if !ask(&[]).is_some_and(|host| host.status.success()) {
+        return TargetCfg::Unavailable;
+    }
+    let text = String::from_utf8_lossy(&out.stderr);
+    let first = text.lines().find(|line| !line.trim().is_empty());
+    TargetCfg::Rejected(first.unwrap_or("no message").trim().to_string())
 }
 
 /// `rustc -vV`의 원시 출력 — 툴체인 버전은 수확 결과를 바꾸는

@@ -10,7 +10,7 @@ use super::super::common::{
     AMBIGUOUS_IMPORT,
 };
 use super::super::compose::{Origin, Outcome, PathAnchor, Piece, UrlVal};
-use super::super::flow::{is_select, SelectArms};
+use super::super::flow::{is_reading_macro, is_select, SelectArms};
 use super::super::wrappers::{self, ArgValue, CallArg, Wrapper, WrapperKind};
 use super::index::{module_groups, workspace_resolve, Index};
 use std::cell::RefCell;
@@ -2080,6 +2080,11 @@ impl<'ast> Visit<'ast> for Scanner<'_, '_> {
                     if let Some(target) = exprs.first() {
                         self.poison_targets(target);
                     }
+                } else if !is_reading_macro(mac) {
+                    // `add!(self.url)`은 펼친 본문이 필드를 바꿀 수 있다.
+                    for e in exprs.iter().filter(|e| !is_shared_ref(e)) {
+                        self.poison_targets(e);
+                    }
                 }
                 for e in &exprs {
                     self.visit_expr(e);
@@ -2797,6 +2802,11 @@ fn mutations(
                         if let Some(target) = exprs.first() {
                             self.hard(target);
                         }
+                    } else if !is_reading_macro(mac) {
+                        // `add!(u)`는 펼친 본문이 `u.push_str(..)`일 수 있다 — `mut`로 받은 이름이면 수정이다.
+                        for e in exprs.iter().filter(|e| !is_shared_ref(e)) {
+                            self.soft(e);
+                        }
                     }
                     for e in &exprs {
                         self.visit_expr(e);
@@ -2839,6 +2849,11 @@ fn mutations(
     let touched: BTreeSet<String> = hard.union(&soft).cloned().collect();
     hard.extend(soft.into_iter().filter(|n| mutable.contains(n)));
     (hard, touched)
+}
+
+/// `&x`인가 — 매크로에 공유 참조로 넘긴 값은 펼친 본문도 바꾸지 못한다.
+fn is_shared_ref(e: &syn::Expr) -> bool {
+    matches!(strip(e), syn::Expr::Reference(r) if r.mutability.is_none())
 }
 
 /// 받은 가변 참조(또는 그 안의 참조)를 그대로 돌려주는 메서드 — 결과를 받은 이름은 같은 값을 가리킨다.

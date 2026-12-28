@@ -556,8 +556,31 @@ fn nested_include(tokens: proc_macro2::TokenStream) -> bool {
     })
 }
 
+/// `--target`의 cfg 팩트와, 추정했다면 문서에 남길 한계. rustc가 모르는 타깃은 오류다 — 추정으로 넘어가면 오타
+/// 하나가 조건부 코드를 지우고도 유효한 타깃의 결과처럼 보인다. rustc를 쓸 수 없을 때만 트리플로 추정한다.
+pub(crate) fn checked_target_facts(
+    triple: &str,
+) -> Result<(crate::cfgeval::Facts, Option<String>), String> {
+    match cargo_meta::rustc_target_cfg(triple) {
+        cargo_meta::TargetCfg::Lines(lines) => Ok((
+            crate::cfgeval::Facts::from_cfg_lines(lines.iter().map(String::as_str)),
+            None,
+        )),
+        cargo_meta::TargetCfg::Rejected(why) => {
+            Err(format!("rustc does not accept --target {triple:?}: {why}"))
+        }
+        cargo_meta::TargetCfg::Unavailable => Ok((
+            crate::cfgeval::Facts::from_triple(triple),
+            Some(format!(
+                "cfg facts for target {triple} are estimated from its name because rustc could not \
+                 be run; a misspelled target is not detected"
+            )),
+        )),
+    }
+}
+
 /// `--target`의 cfg 팩트 — `rustc --print cfg` 실측이 권위다.
-/// rustc를 못 쓰거나 트리플을 모르면 트리플 추정으로 폴백한다.
+/// rustc를 못 쓰거나 트리플을 모르면 트리플 추정으로 폴백한다(CLI는 모르는 트리플을 오류로 끝낸다).
 /// 어느 쪽이든 프로필·feature·커스텀 --cfg 조건은 미지로 남는다.
 pub fn target_facts(triple: &str) -> crate::cfgeval::Facts {
     if let Some(lines) = cargo_meta::rustc_cfg_lines(triple) {
@@ -1375,6 +1398,7 @@ fn harvest(
         foreign_bodies.extend(parts.foreign_bodies);
         foreign_trait_methods.extend(parts.foreign_trait_methods);
         assoc_bodies.extend(parts.assoc_bodies);
+        decl_refs.extend(parts.decl_refs);
     }
     let identities = identity_registry.identify(&mut vertices, &meta.workspace_root);
     drop(identity_registry);
@@ -1414,7 +1438,9 @@ fn harvest(
     }
     // 연관 상수 초기식은 소유 타입·트레이트가 정점으로 남았을 때만 그 소유다. 같은 경로의 선언이 여럿이라
     // 소스 인스턴스 ID로 갈렸으면 어느 인스턴스의 상수인지 구문으로 모른다 — 선언 모듈이 소유한다(유령 정점 금지).
+    // enum 판별값은 선언 위치로 제 인스턴스를 안다.
     for body in &mut assoc_bodies {
+        body.id = identities.owner(&body.id, &body.module, &body.file, body.range.start);
         if !vertex_ids.contains(body.id.as_str()) {
             body.id = body.module.clone();
         }
@@ -1430,6 +1456,10 @@ fn harvest(
     identities.attributes(&mut attr_refs);
     for r in &mut decl_refs {
         r.owner = identities.owner(&r.owner, &r.module, &r.file, r.start);
+        // impl의 self 타입이 소스 인스턴스 ID로 갈렸으면 연관 상수처럼 선언 모듈이 소유한다(유령 정점 금지).
+        if !vertex_ids.contains(r.owner.as_str()) {
+            r.owner = r.module.clone();
+        }
     }
     identities.roots(&mut entry_roots);
     identities.annotated_roots(&mut annotated_roots, false);
@@ -1534,7 +1564,11 @@ fn harvest(
                     module: &b.module,
                 };
                 let visible = fan_out_scope.get(site.krate);
-                match eng.body_edges_within(&site, &ids, &method_index, visible, &mut st) {
+                // 팬아웃 간선 예산은 syn 폴백과 함께 쓴다.
+                st.fan_out_edges = harvest.fan_out_edges;
+                let resolved = eng.body_edges_within(&site, &ids, &method_index, visible, &mut st);
+                harvest.fan_out_edges = st.fan_out_edges;
+                match resolved {
                     Some(es) => {
                         // 시그니처 간선은 엔진과 무관하게 syn이 권위다.
                         edges.extend(
@@ -1589,7 +1623,11 @@ fn harvest(
         // 밖 타입 impl 본문을 선언 메서드 소유로 다시 푼 간선 — 그 메서드를 부르는 곳에서 본문의
         // 호출이 닿게 하되 추정 간선이라 규칙·순환의 증거가 되지 않는다. 확정 간선과 미해석 셈은
         // impl 모듈 소유 사본이 이미 냈으니 이쪽 셈은 버린다(같은 본문을 두 번 세지 않는다).
-        let mut proxy_harvest = Harvest::default();
+        // 팬아웃 간선 예산은 수확 전체의 것이라 이어 세고, 예산 때문에 잇지 못한 호출은 이쪽 것도 센다.
+        let mut proxy_harvest = Harvest {
+            fan_out_edges: harvest.fan_out_edges,
+            ..Harvest::default()
+        };
         let mut proxied = harvest::bodies_within(
             &proxy_bodies,
             &tree,
@@ -1601,6 +1639,11 @@ fn harvest(
         for e in &mut proxied {
             e.tentative = true;
         }
+        harvest.fan_out_edges = proxy_harvest.fan_out_edges;
+        harvest.over_budget_method_calls += proxy_harvest.over_budget_method_calls;
+        harvest
+            .over_budget_method_names
+            .append(&mut proxy_harvest.over_budget_method_names);
         edges.extend(identities.edges(proxied, false));
 
         // 연관 상수 초기식 — 상수 정점이 없어 의미 엔진에 맞출 선언 자리가 없으니 모드와 무관하게 syn이
@@ -1624,7 +1667,10 @@ fn harvest(
             false,
         ));
         // 필드 타입·`macro_rules!` 본문 경로 — 속성처럼 모드와 무관하게 syn이 권위다.
-        edges.extend(identities.edges(harvest::decl_edges(&decl_refs, &tree, &dep_crates), false));
+        edges.extend(identities.edges(
+            harvest::decl_edges_within(&decl_refs, &tree, &dep_crates, &method_index, &mut harvest),
+            false,
+        ));
     }
 
     let impossible = drop_impossible_edges(&mut edges, &vertices, &tree);
@@ -2706,6 +2752,26 @@ fn push_limitations(h: &Harvest, limitations: &mut Vec<String>) {
             graph::CAPPED_FAN_OUT_MARK
         ));
     }
+    if h.over_budget_method_calls > 0 {
+        // 같은 표지를 쓴다 — dead 보고서가 폭 상한 문장과 함께 싣는다.
+        limitations.push(format!(
+            "{} method calls ({} names) would push name fan-out past {} edges in total; they match{}\
+             methods reached only through them are reported unreachable by dead, and their callers \
+             are missing from query, impact, and reach",
+            h.over_budget_method_calls,
+            h.over_budget_method_names.len(),
+            fanout::MAX_EDGES,
+            graph::CAPPED_FAN_OUT_MARK
+        ));
+    }
+    if h.unlinked_macro_names > 0 {
+        limitations.push(format!(
+            "{} names in macro_rules! bodies match workspace items but do not resolve in the module \
+             that defines the macro, so they have no edges; items used only where such a macro \
+             expands may be reported unreachable by dead",
+            h.unlinked_macro_names
+        ));
+    }
     if h.external_macros > 0 {
         limitations.push(format!(
             "{} macro invocations resolve to std/external macros and were omitted; \
@@ -2747,6 +2813,9 @@ fn push_sem_stats(
     out.capped_method_calls += st.capped;
     out.capped_method_names
         .extend(st.capped_names.iter().cloned());
+    out.over_budget_method_calls += st.over_budget;
+    out.over_budget_method_names
+        .extend(st.over_budget_names.iter().cloned());
     out.unresolved_paths += st.unresolved;
     limitations.push(format!(
         "semantic analysis: {} call/reference edges resolved via types; \

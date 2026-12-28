@@ -488,6 +488,10 @@ pub struct ModTree {
     /// 푼다(2018 판 규칙) — 그 경로로만 쓰는 아이템을 `dead`가 낼 수 있고 간선이 다른 아이템으로 갈 수 있다. limitation으로
     /// 올린다.
     pub edition_2015_crate_relative: BTreeSet<String>,
+    /// 크레이트 루트 → 루트의 `extern crate x as y;`가 외부 크레이트 이름 목록(extern prelude)에 더한 이름 `y`와 그
+    /// 대상. rustc는 루트의 `extern crate`가 묶은 이름을 하위 모듈에서도 외부 크레이트 이름으로 본다 — 루트의
+    /// 임포트 표에만 두면 하위 모듈의 `y::f()`가 풀리지 않는다. [`fill_imports`]가 채운다.
+    pub extern_names: BTreeMap<String, BTreeMap<String, Vec<Import>>>,
 }
 
 /// 모듈 경로 깊이(세그먼트 수) 상한이다. 순환은 조상 파일 검사가 끊지만, 그 검사를
@@ -810,7 +814,33 @@ impl ModTree {
         {
             let start = Resolved::plain(format!("{root}::{first}"));
             self.walk(start, rest, dep_crates, want, &mut out);
-        } else if let Some(t) = dep_crates.lookup(from, first) {
+        } else if let Some(imports) = self.extern_names.get(&root).and_then(|n| n.get(first)) {
+            // 루트의 `extern crate x as first;` — 같은 이름의 선언된 의존보다 먼저다.
+            for import in imports {
+                self.walk(Resolved::via(import), rest, dep_crates, want, &mut out);
+            }
+            // 선언이 모두 `#[cfg]` 뒤면 꺼진 빌드의 그 이름은 같은 이름의 의존이다.
+            if imports.iter().all(|import| import.cfg.is_some()) {
+                self.walk_extern(from, first, rest, dep_crates, want, &mut out);
+            }
+        } else {
+            self.walk_extern(from, first, rest, dep_crates, want, &mut out);
+        }
+        merge_routes(out)
+    }
+
+    /// 외부 크레이트 이름 `first`에서 시작하는 경로 — 선언된 의존 별칭, 같은 워크스페이스의 다른 크레이트 루트
+    /// 순으로 찾는다. `extern crate`가 더한 이름은 보지 않는다(`extern crate x as y;`의 `x`는 늘 실제 크레이트다).
+    fn walk_extern(
+        &self,
+        from: &str,
+        first: &str,
+        rest: &[String],
+        dep_crates: &DepCrates,
+        want: Want,
+        out: &mut Vec<Resolved>,
+    ) {
+        if let Some(t) = dep_crates.lookup(from, first) {
             // 선언된 의존 별칭이 워크스페이스 루트보다 우선한다 —
             // 같은 이름의 멤버가 있어도 `app`의 `foo`는 선언된
             // 패키지다. 외부는 크레이트 정점으로 붕괴하고 멤버
@@ -822,7 +852,7 @@ impl ModTree {
                     rest,
                     dep_crates,
                     want,
-                    &mut out,
+                    out,
                 );
             }
             // 루트 모듈이 트리에 없는 멤버(proc-macro 크레이트 등)는 내부를 모른다 — 외부처럼 크레이트 정점으로
@@ -839,10 +869,9 @@ impl ModTree {
                 rest,
                 dep_crates,
                 want,
-                &mut out,
+                out,
             );
         }
-        merge_routes(out)
     }
 
     /// 경로 `route`에서 나머지 세그먼트 `rest`를 따라 걸어 닿은 대상을 `out`에 우선 순위 순으로 더한다.
@@ -1033,6 +1062,17 @@ impl ModTree {
             // 로컬 아이템은 호출자가 정규 ID로 바꾼다 — 여기 오는 것은 임포트 칸뿐이다.
             Found::Local | Found::LocalOr(_) | Found::Unbound => Vec::new(),
         }
+    }
+
+    /// `extern crate name;`의 대상 — `self`는 이 크레이트의 루트고, 그 밖은 외부 크레이트 이름이다
+    /// ([`ModTree::walk_extern`]). 정점이 없으면(std, `--deps` 없는 외부 크레이트) 비어 있다.
+    fn extern_crate_targets(&self, from: &str, name: &str, dep_crates: &DepCrates) -> Vec<String> {
+        if name == "self" {
+            return vec![crate_of(from)];
+        }
+        let mut found = Vec::new();
+        self.walk_extern(from, name, &[], dep_crates, Want::Any, &mut found);
+        found.into_iter().map(|r| r.target).collect()
     }
 
     /// 정점 `path`(모듈, 또는 모듈의 선언 아이템)가 모듈 `from`에서 보이는가 — 그 아이템이 선언한 가시성만 본다
@@ -1861,10 +1901,14 @@ fn fill_imports_from(
     items: &[&syn::Item],
     dep_crates: &DepCrates,
 ) -> Tables {
+    let bundles = bundle_cfgs(tree, path, items.len());
+    if path == crate_of(path) {
+        let names = extern_prelude_names(tree, path, items, &bundles, dep_crates);
+        tree.extern_names.insert(path.to_string(), names);
+    }
     let resolver: &ModTree = frozen.unwrap_or(tree);
     let derive_names = derive_macro_names(path, items);
     let mut uses: Vec<(Vec<String>, Option<String>, Scope)> = Vec::new();
-    let bundles = bundle_cfgs(resolver, path, items.len());
     for (index, item) in items.iter().enumerate() {
         if let syn::Item::Use(u) = item {
             // 갈린 선언의 묶음에 놓인 `use`는 그 선언의 조건 아래에만 있다.
@@ -1873,6 +1917,18 @@ fn fill_imports_from(
             flatten_use(&u.tree, &mut Vec::new(), &mut |segs| {
                 uses.push((segs, cfg.clone(), scope.clone()));
             });
+        }
+    }
+    // `uses`에서 이 자리부터는 `extern crate`다 — 경로가 모듈이 아니라 외부 크레이트 이름에서 시작한다.
+    let extern_from = uses.len();
+    for (index, item) in items.iter().enumerate() {
+        if let syn::Item::ExternCrate(x) = item {
+            // `extern crate x as y;`는 타입 이름공간에 `y`를 묶고, `#[macro_use] extern crate x;`처럼 이름을 다시
+            // 쓰지 않아도 선언 자체가 `x`를 쓴 증거다(`uses`) — 읽지 않으면 deps가 그 의존을 unused로 냈다.
+            let cfg = with_import_cfg(&cfg_of(&x.attrs), &bundles.get(index).cloned().flatten());
+            let mut segs = vec![x.ident.to_string()];
+            segs.extend(x.rename.as_ref().map(|(_, name)| format!("as {name}")));
+            uses.push((segs, cfg, scope_of(&x.vis, path)));
         }
     }
     // 해석은 불변 참조가 필요하니 먼저 모으고 그 다음 심는다.
@@ -1886,7 +1942,7 @@ fn fill_imports_from(
     // ([`shadow_globs`]).
     let mut conditions: BTreeMap<String, PerNs<Vec<Option<String>>>> = BTreeMap::new();
     let mut glob_targets: BTreeMap<String, Option<String>> = BTreeMap::new();
-    for (segs, cfg, scope) in &uses {
+    for (index, (segs, cfg, scope)) in uses.iter().enumerate() {
         let glob = segs.last().is_some_and(|s| s == "*");
         let clean: Vec<String> = segs
             .iter()
@@ -1929,7 +1985,41 @@ fn fill_imports_from(
             .find(|s| s.starts_with("as "))
             .map(|s| s[3..].to_string())
             .unwrap_or_else(|| segs.last().unwrap().clone());
-        let targets = resolver.resolve_use(path, &clean, dep_crates);
+        let targets = if index < extern_from {
+            resolver.resolve_use(path, &clean, dep_crates)
+        } else {
+            let found = resolver.extern_crate_targets(path, &clean[0], dep_crates);
+            // 별칭 없는 선언의 이름은 의존 이름 그대로라 선언이 없는 빌드에서도 풀린다. 그 `#[cfg]`를 이름에 묶으면
+            // `#[cfg(test)] extern crate dep;` 옆 `dep::f()`가 테스트에만 있는 간선이 된다 — 의존 증거만 남긴다.
+            if segs.len() == 1 && (cfg.is_some() || found.is_empty()) {
+                for target in found {
+                    let seen = match glob_targets.remove(&target) {
+                        Some(seen) => weaker_cfg(&seen, cfg),
+                        None => cfg.clone(),
+                    };
+                    glob_targets.insert(target, seen);
+                }
+                continue;
+            }
+            let mut types: Vec<UseTarget> = found
+                .into_iter()
+                .map(|target| UseTarget {
+                    target: Some(target),
+                    cfg: None,
+                })
+                .collect();
+            // 그래프 밖 크레이트(`extern crate std as mystd;`)의 별칭도 이름을 묶는다.
+            if types.is_empty() {
+                types.push(UseTarget {
+                    target: None,
+                    cfg: None,
+                });
+            }
+            PerNs {
+                types: Some(types),
+                ..PerNs::default()
+            }
+        };
         // `use facade::ping;`의 대상은 정의 위치(`corelib::ping`)다 — 재노출을 제공한 크레이트 `facade`를 쓴
         // 증거를 글롭 대상처럼 의존 증거로만 따로 둔다(이름은 묶지 않는다).
         let named = targets
@@ -2005,6 +2095,36 @@ fn fill_imports_from(
         std::mem::replace(&mut module.imports, imports),
         std::mem::replace(&mut module.glob_targets, glob_targets),
     )
+}
+
+/// 크레이트 루트 `path`의 `extern crate x as y;`가 외부 크레이트 이름 목록에 더하는 이름 `y`와 그 대상
+/// ([`ModTree::extern_names`]). 별칭 없는 선언은 의존 이름 그대로라 더할 것이 없고, 정점으로 풀리지 않는 대상은
+/// 뺀다.
+fn extern_prelude_names(
+    tree: &ModTree,
+    path: &str,
+    items: &[&syn::Item],
+    bundles: &[Option<String>],
+    dep_crates: &DepCrates,
+) -> BTreeMap<String, Vec<Import>> {
+    let mut names: BTreeMap<String, Vec<Import>> = BTreeMap::new();
+    for (index, item) in items.iter().enumerate() {
+        let syn::Item::ExternCrate(x) = item else {
+            continue;
+        };
+        let Some((_, name)) = x.rename.as_ref().filter(|(_, name)| name != "_") else {
+            continue;
+        };
+        let cfg = with_import_cfg(&cfg_of(&x.attrs), &bundles.get(index).cloned().flatten());
+        for target in tree.extern_crate_targets(path, &x.ident.to_string(), dep_crates) {
+            names.entry(name.to_string()).or_default().push(Import {
+                target,
+                cfg: cfg.clone(),
+                scope: Scope::Public,
+            });
+        }
+    }
+    names
 }
 
 /// 명시 `use` 하나(조건 `cfg`, 가시성 `scope`)가 한 이름공간에서 찾은 대상들의 칸 값 — 정점으로 해석된 대상이

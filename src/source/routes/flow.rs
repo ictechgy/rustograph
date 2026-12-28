@@ -51,7 +51,8 @@ pub(super) trait Flow: Sized {
         region: Region,
     ) -> Option<Self::V>;
 
-    /// 인자를 식으로 읽지 못한 매크로 — 추적 값이 안에서 쓰였을 수 있다.
+    /// 펼치지 않는 매크로(인자를 식으로 읽지 못했거나 [`is_reading_macro`]가 아니다) — 추적 값이 안에서
+    /// 쓰였을 수 있다.
     fn opaque_macro(&mut self, _m: &syn::Macro) {}
 
     /// 클로저 본문의 값(`HttpServer::new(|| App::new()…)`의 앱 등).
@@ -780,6 +781,10 @@ trait Walk: Flow + Sized {
         let parser = syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated;
         match m.parse_body_with(parser) {
             Ok(args) => {
+                // `add!(router)`는 인자가 식이어도 본문이 등록을 더할 수 있다.
+                if !is_reading_macro(m) {
+                    f.opaque_macro(m);
+                }
                 for a in &args {
                     f.walk_eval(a);
                 }
@@ -935,4 +940,66 @@ impl syn::parse::Parse for SelectArms {
 /// 매크로 이름이 `select`로 끝나는가(`tokio::select!`·`futures::select!`).
 pub(super) fn is_select(m: &syn::Macro) -> bool {
     m.path.segments.last().is_some_and(|s| s.ident == "select")
+}
+
+/// 인자를 읽거나 옮기기만 한다고 알려진 매크로인가 — 이름만 본다(std, tokio·futures의 합류, log·tracing, anyhow).
+/// 그 밖의 매크로는 `$s.push_str(..)`처럼 넘겨받은 지역을 바꿀 수 있다. `write!`·`writeln!`은 첫 인자를 바꾸므로
+/// 호출자가 따로 다룬다.
+pub(super) fn is_reading_macro(m: &syn::Macro) -> bool {
+    m.path.segments.last().is_some_and(|s| {
+        matches!(
+            s.ident.to_string().as_str(),
+            "format"
+                | "format_args"
+                | "print"
+                | "println"
+                | "eprint"
+                | "eprintln"
+                | "write"
+                | "writeln"
+                | "panic"
+                | "todo"
+                | "unimplemented"
+                | "unreachable"
+                | "assert"
+                | "assert_eq"
+                | "assert_ne"
+                | "debug_assert"
+                | "debug_assert_eq"
+                | "debug_assert_ne"
+                | "dbg"
+                | "vec"
+                | "matches"
+                | "concat"
+                | "stringify"
+                | "env"
+                | "option_env"
+                | "include_str"
+                | "include_bytes"
+                | "cfg"
+                | "line"
+                | "file"
+                | "module_path"
+                | "join"
+                | "try_join"
+                | "select"
+                | "log"
+                | "trace"
+                | "debug"
+                | "info"
+                | "warn"
+                | "error"
+                | "event"
+                | "span"
+                | "trace_span"
+                | "debug_span"
+                | "info_span"
+                | "warn_span"
+                | "error_span"
+                | "anyhow"
+                | "bail"
+                | "ensure"
+                | "json"
+        )
+    })
 }
