@@ -550,7 +550,7 @@ impl Flow for Eval<'_> {
     }
 
     fn opaque_macro(&mut self, m: &syn::Macro) {
-        // 읽지 못한 매크로 안에서 추적 중인 라우터나 서빙 호출이 쓰였으면 놓쳤을 수 있다.
+        // 펼치지 않는 매크로 안에서 추적 중인 라우터나 서빙 호출이 쓰였으면 놓쳤을 수 있다.
         let touches = m.tokens.clone().into_iter().any(|t| {
             token_mentions(&t, &mut |name| {
                 name == "serve"
@@ -562,7 +562,7 @@ impl Flow for Eval<'_> {
         if touches {
             let at = self.at(&self.loc(m.span()));
             self.gaps.push(format!(
-                "a macro at {at} is not parsed; a router used or served inside it is not followed"
+                "a macro at {at} is not expanded; a router used or served inside it is not followed"
             ));
         }
     }

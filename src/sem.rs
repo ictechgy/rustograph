@@ -70,6 +70,12 @@ pub struct Stats {
     pub capped: usize,
     /// 그 호출들의 메서드 이름(중복 없음).
     pub capped_names: BTreeSet<String>,
+    /// 수확이 지금까지 단 팬아웃 간선 수 — 총량 예산을 syn 폴백과 함께 쓴다(호출자가 본문마다 맞춘다).
+    pub fan_out_edges: usize,
+    /// 총량 예산을 넘겨 간선을 달지 않은 호출 수 — syn의 over_budget_method_calls와 같은 버킷.
+    pub over_budget: usize,
+    /// 그 호출들의 메서드 이름(중복 없음).
+    pub over_budget_names: BTreeSet<String>,
     /// 그래프 밖(의존 크레이트·std·derive 생성 정의)으로 해석된 타깃 수.
     pub external: usize,
     /// 해석된 외부·std 매크로 호출 수 — syn의 external_macros와 같은 버킷.
@@ -1633,6 +1639,12 @@ impl<'a, 'b> Walker<'a, 'b> {
         };
         match fanout::select(ids, self.visible) {
             Fanned::Candidates(picked) => {
+                if !fanout::fits(self.st.fan_out_edges, picked.len()) {
+                    self.st.over_budget += 1;
+                    self.st.over_budget_names.insert(name.to_string());
+                    return;
+                }
+                self.st.fan_out_edges += picked.len();
                 for mid in picked {
                     self.push(mid.to_string(), EdgeKind::Call, true, un);
                 }

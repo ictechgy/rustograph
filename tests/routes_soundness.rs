@@ -2016,3 +2016,56 @@ fn actix_macro_handlers_in_cfg_split_modules_name_a_real_vertex() {
         assert_eq!(reached["truncated"], false, "{tag}: {reached:#}");
     }
 }
+
+/// 라우터·설정을 받는 매크로는 인자가 식이어도 본문에서 등록할 수 있다 — 한계로 남긴다. 읽기만 하는 매크로와
+/// 라우터를 받지 않는 매크로는 한계를 만들지 않는다.
+#[test]
+fn routers_passed_to_macros_are_reported() {
+    let axum_src = |body: &str| {
+        format!(
+            r#"use axum::{{routing::get, Router}};
+async fn h() {{}}
+macro_rules! add {{ ($r:ident) => {{ $r = $r.route("/hid", get(h)); }}; }}
+pub async fn run(l: L) {{
+    let mut r: Router = Router::new().route("/a", get(h));
+    {body}
+    axum::serve(l, r).await;
+}}
+"#
+        )
+    };
+    let hidden = axum("macrorouter", &axum_src("add!(r);"));
+    has(&hidden, "GET /a root strict app::h");
+    limited(&hidden, "route-coverage: a macro at");
+    let plain = axum(
+        "macroplain",
+        &axum_src("println!(\"{:?}\", r); let n = 1; add!(n);"),
+    );
+    has(&plain, "GET /a root strict app::h");
+    assert_eq!(plain["limitations"], serde_json::json!([]));
+
+    let actix_src = |body: &str| {
+        format!(
+            r#"{ACTIX_HEAD}
+macro_rules! reg {{ ($c:ident) => {{ $c.route("/hid", web::get().to(h)); }}; }}
+fn conf(c: &mut web::ServiceConfig) {{
+    c.route("/a", web::get().to(h));
+    {body}
+}}
+pub fn serve() {{ actix_web::HttpServer::new(|| App::new().configure(conf)); }}
+"#
+        )
+    };
+    let hidden = actix("macroconf", &actix_src("reg!(c);"));
+    has(&hidden, "GET /a root strict app::h");
+    assert!(
+        hidden["limitations"]
+            .to_string()
+            .contains("a macro the analyzer does not expand"),
+        "{:#?}",
+        hidden["limitations"]
+    );
+    let plain = actix("macroconfplain", &actix_src("println!(\"{}\", 1);"));
+    has(&plain, "GET /a root strict app::h");
+    assert_eq!(plain["limitations"], serde_json::json!([]));
+}

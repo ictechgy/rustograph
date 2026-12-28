@@ -1204,3 +1204,22 @@ pub mod plain { use sqlx; pub fn f() { sqlx::query("from ghost_single"); } }
     assert_eq!(statics(&doc), set(&[]), "{doc:#}");
     assert_eq!(dynamics(&doc), 0, "{doc:#}");
 }
+
+/// `COPY`는 이름을 바로 뒤에서 읽고 데이터의 자리(`STDIN`)를 관계로 내지 않는다. 달러 인용 안의 낱말도 관계가 아니다.
+#[test]
+fn copy_and_dollar_quotes_do_not_invent_relations() {
+    let doc = doc_of(
+        "copy",
+        r##"
+pub async fn run(c: &C) {
+    sqlx::query("COPY w1 FROM STDIN");
+    sqlx::query("COPY orders TO STDOUT");
+    sqlx::query("SELECT $q$hello FROM nope$q$ FROM t1");
+    c.copy_in_raw("COPY users (id, name) FROM STDIN WITH (FORMAT csv)").await;
+    c.note("Copy the file from disk");
+}
+"##,
+    );
+    let expected: BTreeSet<String> = ["orders", "t1", "users", "w1"].map(String::from).into();
+    assert_eq!(statics(&doc), expected);
+}

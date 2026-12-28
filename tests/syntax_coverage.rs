@@ -2749,3 +2749,268 @@ fn qualified_self_value_paths_point_at_the_type() {
     );
     assert_reported(&report, &["qselfvalue::make", "qselfvalue::m"]);
 }
+
+/// `unused`로 보고된 의존 이름.
+fn unused_deps(ws: &Workspace, dir: &str) -> Vec<String> {
+    let report = deps::report(&ws.path().join(dir)).unwrap();
+    let mut names: Vec<String> = report.unused.iter().map(|d| d.dep.clone()).collect();
+    names.sort();
+    names
+}
+
+/// 워크스페이스 밖 path 의존 `names`를 쓰는 `app` 패키지 — `main`이 `app/src/main.rs`다.
+fn with_deps(tag: &str, names: &[(&str, &str)], main: &str) -> Workspace {
+    let mut app = manifest("app");
+    app.push_str("[dependencies]\n");
+    let mut files = Vec::new();
+    for (name, lib) in names {
+        app.push_str(&format!("{name} = {{ path = '../{name}' }}\n"));
+        files.push((format!("{name}/Cargo.toml"), manifest(name)));
+        files.push((format!("{name}/src/lib.rs"), lib.to_string()));
+    }
+    files.push(("app/Cargo.toml".to_string(), app));
+    files.push(("app/src/main.rs".to_string(), main.to_string()));
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (&**p, &**t)).collect();
+    Workspace::new(tag, &files)
+}
+
+/// supertrait, fn·impl·메서드 bound, `where` 절, enum 판별값, impl 연관 타입에만 쓰인 의존은 쓰인 의존이다.
+/// 어디에도 없는 의존은 그대로 unused다.
+#[test]
+fn dependencies_used_only_in_bounds_discriminants_and_assoc_types_are_used() {
+    let t = "pub trait T {}\n";
+    let ws = with_deps(
+        "decl-deps",
+        &[
+            ("supert", t),
+            ("fnb", t),
+            ("wherb", t),
+            ("methb", t),
+            ("implg", t),
+            ("disc", "pub const D: isize = 3;\n"),
+            ("assoc", "pub struct X;\n"),
+            ("idle", t),
+        ],
+        r#"
+trait Sp: supert::T {}
+fn fb<T: fnb::T>(_t: T) {}
+fn wb<T>(_t: T) where T: wherb::T {}
+enum E { A = disc::D }
+trait As { type X; fn m<T: methb::T>(&self, _t: T) {} }
+struct S;
+impl As for S { type X = assoc::X; }
+impl<T: implg::T> As for Vec<T> { type X = u8; }
+fn main() {}
+"#,
+    );
+    assert_eq!(unused_deps(&ws, "app"), ["idle"]);
+}
+
+/// 계층 규칙과 `dead`가 읽는 선언 간선 — 완전 한정 경로로만 쓴 supertrait·판별값·연관 타입·bound가 모두 간선이다.
+#[test]
+fn declaration_positions_have_reference_edges() {
+    let ws = Workspace::new(
+        "decl-edges",
+        &[
+            ("Cargo.toml", &manifest("layers")),
+            (
+                "src/main.rs",
+                r#"
+mod infra {
+    pub trait Store {}
+    pub struct Row;
+    pub const MAX: isize = 7;
+    pub const fn code() -> isize { 8 }
+    pub const IDLE: isize = 9;
+}
+mod domain {
+    pub trait Repo: crate::infra::Store {}
+    pub enum Limit { A = crate::infra::MAX, B = crate::infra::code() }
+    pub trait Has { type T; }
+    pub struct Own;
+    impl Has for Own { type T = crate::infra::Row; }
+    pub fn keep<T: crate::infra::Store>(_t: T) {}
+}
+fn main() {
+    let _ = (domain::Limit::A as isize, domain::Limit::B as isize);
+}
+"#,
+            ),
+        ],
+    );
+    let doc = symbols(ws.path());
+    for (from, to) in [
+        ("layers::domain::Repo", "layers::infra::Store"),
+        ("layers::domain::Limit", "layers::infra::MAX"),
+        ("layers::domain::keep", "layers::infra::Store"),
+    ] {
+        assert!(
+            has_edge(&doc, from, to, EdgeKind::References),
+            "{from} -> {to}"
+        );
+    }
+    assert!(has_edge(
+        &doc,
+        "layers::domain::Limit",
+        "layers::infra::code",
+        EdgeKind::Call
+    ));
+    assert!(
+        doc.edges
+            .iter()
+            .any(|e| e.from.starts_with("layers::domain") && e.to == "layers::infra::Row"),
+        "the associated type of the impl has no edge"
+    );
+    let dead = analysis::dead(&doc).unwrap();
+    assert_not_reported(&dead, &["layers::infra::MAX", "layers::infra::code"]);
+    assert_reported(&dead, &["layers::infra::IDLE"]);
+}
+
+/// `extern crate x as y`의 별칭 경로, 함수 안의 선언, `#[macro_use]` 선언은 그 의존을 쓴 것이다.
+#[test]
+fn extern_crate_declarations_use_their_dependency() {
+    let ws = with_deps(
+        "extern-crate",
+        &[
+            ("extcr", "pub fn f() {}\n"),
+            ("local", "pub fn f() {}\n"),
+            ("macdep", "#[macro_export]\nmacro_rules! mm { () => {}; }\n"),
+            ("idle", ""),
+        ],
+        r#"
+extern crate extcr as ec;
+#[macro_use]
+extern crate macdep;
+mod sub { pub fn go() { ec::f(); } }
+fn main() {
+    extern crate local as inner;
+    inner::f();
+    sub::go();
+    mm!();
+}
+"#,
+    );
+    assert_eq!(unused_deps(&ws, "app"), ["idle"]);
+}
+
+/// 워크스페이스 멤버를 별칭으로 들여와도 호출은 그 멤버의 함수로 간다 — 부르지 않은 함수는 그대로 보고된다.
+#[test]
+fn extern_crate_alias_reaches_a_workspace_member() {
+    let ws = Workspace::new(
+        "extern-member",
+        &[
+            ("Cargo.toml", "[workspace]\nmembers=['a','l']\nresolver='2'\n"),
+            (
+                "a/Cargo.toml",
+                "[package]\nname='a'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nl={path='../l'}\n",
+            ),
+            (
+                "a/src/main.rs",
+                "extern crate l as ll;\nmod m { pub fn go() { ll::nested(); } }\nfn main() { ll::used(); m::go(); }\n",
+            ),
+            ("l/Cargo.toml", "[package]\nname='l'\nversion='0.1.0'\nedition='2021'\n"),
+            ("l/src/lib.rs", "pub fn used() {}\npub fn nested() {}\npub fn idle() {}\n"),
+        ],
+    );
+    let doc = symbols(ws.path());
+    assert!(has_edge(&doc, "a::main", "l::used", EdgeKind::Call));
+    assert!(has_edge(&doc, "a::m::go", "l::nested", EdgeKind::Call));
+    let dead = analysis::dead(&doc).unwrap();
+    assert_not_reported(&dead, &["l::used", "l::nested"]);
+    assert_reported(&dead, &["l::idle"]);
+    assert_eq!(unused_deps(&ws, "."), Vec::<String>::new());
+}
+
+/// `macro_rules!` 본문의 호출·구조체 리터럴·매크로 호출, 타입 상대 경로와 메서드 호출은 추정 간선이 된다. 매처의
+/// 낱말, 본문이 선언하는 이름, 본문에 없는 아이템은 간선이 없다.
+#[test]
+fn macro_bodies_link_calls_types_and_methods() {
+    let ws = Workspace::new(
+        "macro-uses",
+        &[
+            ("Cargo.toml", &manifest("macs")),
+            (
+                "src/main.rs",
+                r#"
+fn helper() {}
+fn word() {}
+fn plain() {}
+struct Lit { a: u8 }
+struct Made;
+impl Made {
+    fn build() -> Made { Made }
+    fn kick(self) {}
+    fn idle(self) {}
+}
+macro_rules! inner { () => {}; }
+macro_rules! run { (@ word ()) => {}; () => { helper(); inner!(); let plain = Lit { a: 1 }; let _ = plain.a; }; }
+macro_rules! mk { () => { Made::build().kick() }; }
+fn main() { run!(); mk!(); }
+"#,
+            ),
+        ],
+    );
+    let doc = symbols(ws.path());
+    for to in ["helper", "Lit", "inner"] {
+        let to = format!("macs::{to}");
+        let edges: Vec<_> = doc
+            .edges
+            .iter()
+            .filter(|e| e.from == "macs::run" && e.to == to)
+            .collect();
+        assert!(!edges.is_empty(), "macs::run -> {to}");
+        assert!(
+            edges.iter().all(|e| e.tentative),
+            "{to} must stay an estimate"
+        );
+    }
+    let dead = analysis::dead(&doc).unwrap();
+    assert_not_reported(
+        &dead,
+        &[
+            "macs::helper",
+            "macs::Made",
+            "macs::Made::build",
+            "macs::Made::kick",
+            "macs::Lit",
+        ],
+    );
+    assert_reported(&dead, &["macs::word", "macs::plain", "macs::Made::idle"]);
+    assert!(
+        !doc.limitations
+            .iter()
+            .any(|l| l.contains("macro_rules! bodies")),
+        "{:?}",
+        doc.limitations
+    );
+}
+
+/// 매크로를 정의한 모듈에서 풀리지 않는 이름은 워크스페이스에 같은 이름의 아이템이 있을 때만 센다.
+#[test]
+fn macro_body_names_that_resolve_only_at_the_call_site_are_counted() {
+    let ws = Workspace::new(
+        "macro-unlinked",
+        &[
+            ("Cargo.toml", &manifest("macu")),
+            (
+                "src/main.rs",
+                r#"
+#[macro_use]
+mod m { macro_rules! run { () => { late(); foreign(); println!("x"); Vec::<u8>::new(); }; } }
+mod n { pub fn late() {} pub fn go() { fn foreign() {} run!(); } }
+fn main() { n::go(); }
+"#,
+            ),
+        ],
+    );
+    let counted: Vec<String> = symbols(ws.path())
+        .limitations
+        .into_iter()
+        .filter(|l| l.contains("macro_rules! bodies"))
+        .collect();
+    assert_eq!(counted.len(), 1, "{counted:?}");
+    assert!(
+        counted[0].starts_with("1 names in macro_rules! bodies"),
+        "{counted:?}"
+    );
+}

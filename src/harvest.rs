@@ -34,6 +34,15 @@ pub struct Harvest {
     pub capped_method_calls: usize,
     /// 그 호출들의 메서드 이름(중복 없음).
     pub capped_method_names: BTreeSet<String>,
+    /// 지금까지 단 이름 팬아웃 간선 수 — 총량 예산(`fanout::MAX_EDGES`)을 본문 사이에 이어 센다.
+    pub fan_out_edges: usize,
+    /// 총량 예산을 넘겨 간선을 달지 않은 메서드 호출 수 — 폭 상한처럼 그 이름의 메서드를 살려 두지 못한다.
+    pub over_budget_method_calls: usize,
+    /// 그 호출들의 메서드 이름(중복 없음).
+    pub over_budget_method_names: BTreeSet<String>,
+    /// `macro_rules!` 본문의 이름 가운데 워크스페이스에 같은 이름의 아이템이 있지만 매크로를 정의한 모듈에서
+    /// 풀리지 않은 것의 수 — 펼친 자리에서만 풀리는 이름이라 간선이 없다.
+    pub unlinked_macro_names: usize,
     /// 외부/std 매크로 호출 수(유령 정점 없이 생략).
     pub external_macros: usize,
     /// cfg 조건부로 포함한 아이템 수.
@@ -150,6 +159,10 @@ pub enum DeclSlot {
     TypeOrConstParam,
     /// 자리를 모른다 — `macro_rules!` 정의 본문의 경로.
     Any,
+    /// 매크로 호출 자리(`macro_rules!` 정의 본문의 `other!(..)`) — 매크로 이름공간이 먼저다.
+    Macro,
+    /// 메서드 호출의 이름(`macro_rules!` 정의 본문의 `.m(..)`) — 경로가 아니라 이름 팬아웃으로 푼다.
+    Method,
 }
 
 /// 그래프 정점 하나가 소스에서 차지하는 범위다.
@@ -195,6 +208,8 @@ pub struct ImplBlock<'a> {
     pub methods: Vec<&'a syn::ImplItemFn>,
     /// impl 안의 연관 상수 — 정점은 없지만 초기식과 타입은 self 타입이 쓰는 것이다.
     pub consts: Vec<&'a syn::ImplItemConst>,
+    /// impl 안의 연관 타입(`type Out = infra::Row;`) — 정점은 없지만 우변은 self 타입이 쓰는 것이다.
+    pub types: Vec<&'a syn::ImplItemType>,
     pub items_module: String,
     /// `#[cfg]`가 붙은 impl — 메서드 정점과 그 본문 간선이 조건을 물려받는다.
     pub cfg: Option<String>,
@@ -344,6 +359,15 @@ pub(crate) fn decls_with_markers<'a>(
                             f.span().byte_range().start,
                         );
                     }
+                    DeclOwner::scoped(
+                        &id,
+                        module_path,
+                        Vec::new(),
+                        &[&f.sig.generics],
+                        file,
+                        f.span().byte_range().start,
+                    )
+                    .push_generics(&f.sig.generics, &cfg, &mut out.decl_refs);
                     out.bodies.push(BodyItem {
                         generic_scopes: generic_scopes([&f.sig.generics]),
                         id,
@@ -383,6 +407,23 @@ pub(crate) fn decls_with_markers<'a>(
                             fields_with_cfg(&variant.fields, &variant_cfg),
                             &mut out.decl_refs,
                         );
+                        // 판별값(`A = wire::PING`)은 그 enum이 쓰는 식이다 — 배리언트 정점이 없어 연관 상수
+                        // 초기식처럼 enum이 소유한다. 버리면 판별값으로만 쓰는 상수·const fn이 unreachable이고
+                        // 그 의존이 deps·rules에서 사라졌다. 범위는 enum의 것이다 — 소유자를 선언 위치로 찾는다.
+                        if let Some((_, value)) = &variant.discriminant {
+                            out.assoc_bodies.push(BodyItem {
+                                generic_scopes: generic_scopes([&e.generics]),
+                                id: id.clone(),
+                                module: module_path.to_string(),
+                                self_ty: Some(vec![e.ident.to_string()]),
+                                body: Body::Expr(value),
+                                params: Vec::new(),
+                                signature_surface: Vec::new(),
+                                cfg: variant_cfg,
+                                file: file.to_path_buf(),
+                                range: item.span().byte_range(),
+                            });
+                        }
                     }
                 }
                 syn::Item::Trait(t) => {
@@ -393,8 +434,32 @@ pub(crate) fn decls_with_markers<'a>(
                         is_pub(&t.vis),
                         t.unsafety.is_some(),
                     ));
+                    // supertrait·제네릭 bound·연관 타입의 bound와 기본값은 트레이트가 이름 붙이는 것이다 — struct의
+                    // bound와 같은 규칙이다. 모으지 않으면 `trait Repo: crate::infra::Store`의 의존이 규칙에서
+                    // 사라지고 supertrait로만 쓰는 크레이트가 unused였다.
+                    let trait_id = format!("{module_path}::{}", t.ident);
+                    let owner =
+                        DeclOwner::new(&trait_id, module_path, &t.ident, &t.generics, file, item);
+                    owner.push_generics(&t.generics, &cfg, &mut out.decl_refs);
+                    owner.push_bounds(&t.supertraits, &cfg, &mut out.decl_refs);
                     // 트레이트 기본 메서드는 트레이트 소유 메서드 정점이다.
                     for ti in &t.items {
+                        if let syn::TraitItem::Type(ty) = ti {
+                            let own = with_attr_cfg(&ty.attrs, &cfg);
+                            let owner = DeclOwner::scoped(
+                                &trait_id,
+                                module_path,
+                                vec![t.ident.to_string()],
+                                &[&t.generics, &ty.generics],
+                                file,
+                                item.span().byte_range().start,
+                            );
+                            owner.push_generics(&ty.generics, &own, &mut out.decl_refs);
+                            owner.push_bounds(&ty.bounds, &own, &mut out.decl_refs);
+                            if let Some((_, default)) = &ty.default {
+                                owner.push_type(default, &own, &mut out.decl_refs);
+                            }
+                        }
                         if let syn::TraitItem::Const(c) = ti {
                             let Some((_, init)) = &c.default else {
                                 continue;
@@ -441,6 +506,19 @@ pub(crate) fn decls_with_markers<'a>(
                                 t.unsafety.is_some(),
                             );
                             out.vertices.push(vertex);
+                            DeclOwner::scoped(
+                                &mid,
+                                module_path,
+                                vec![t.ident.to_string()],
+                                &[&t.generics, &m.sig.generics],
+                                file,
+                                m.span().byte_range().start,
+                            )
+                            .push_generics(
+                                &m.sig.generics,
+                                &mcfg,
+                                &mut out.decl_refs,
+                            );
                             if let Some(body) = body {
                                 out.bodies.push(BodyItem {
                                     generic_scopes: generic_scopes([&t.generics, &m.sig.generics]),
@@ -555,14 +633,18 @@ pub(crate) fn decls_with_markers<'a>(
                         if m.mac.path.is_ident("macro_rules") {
                             let mid = format!("{module_path}::{id}");
                             out.vertices.push(v(mid.clone(), Kind::Macro, true, false));
-                            for path in macro_body_paths(m.mac.tokens.clone()) {
+                            let paths = macro_body_paths(m.mac.tokens.clone())
+                                .into_iter()
+                                .map(|path| (path, DeclSlot::Any))
+                                .chain(macro_body_uses(m.mac.tokens.clone()));
+                            for (path, slot) in paths {
                                 out.decl_refs.push(DeclRef {
                                     owner: mid.clone(),
                                     module: module_path.to_string(),
                                     path,
                                     cfg: cfg.clone(),
                                     tentative: true,
-                                    slot: DeclSlot::Any,
+                                    slot,
                                     root_fallback: true,
                                     leading_colon: false,
                                     file: file.clone(),
@@ -590,6 +672,14 @@ pub(crate) fn decls_with_markers<'a>(
                             .iter()
                             .filter_map(|x| match x {
                                 syn::ImplItem::Const(c) => Some(c),
+                                _ => None,
+                            })
+                            .collect(),
+                        types: i
+                            .items
+                            .iter()
+                            .filter_map(|x| match x {
+                                syn::ImplItem::Type(t) => Some(t),
                                 _ => None,
                             })
                             .collect(),
@@ -714,6 +804,9 @@ pub(crate) struct ImplParts<'a> {
     /// 타입이(워크스페이스 밖 타입이면 impl이 선언된 모듈이) 소유한다. 호출자는 소유 정점이 남았는지 보고,
     /// 자기 자신으로 가는 간선(`const ZERO: Self = Self(0);`)은 재귀 타입 정의가 아니니 버린다.
     pub assoc_bodies: Vec<BodyItem<'a>>,
+    /// impl 헤더의 제네릭 bound·where 절과 연관 타입(소유자는 self 타입, 워크스페이스 밖 타입이면 impl이 선언된
+    /// 모듈), 메서드 제네릭의 bound(소유자는 그 메서드 정점, 없으면 그 모듈)가 담은 경로.
+    pub decl_refs: Vec<DeclRef>,
 }
 
 /// self 타입이 워크스페이스 정점이 아닌 impl(`impl Tr for String`)이 구현한 워크스페이스 트레이트의 선언 메서드
@@ -751,6 +844,7 @@ pub(crate) fn impls_with_identities<'a>(
         foreign_bodies: Vec::new(),
         foreign_trait_methods: Vec::new(),
         assoc_bodies: Vec::new(),
+        decl_refs: Vec::new(),
     };
     for b in blocks {
         // self 타입을 해석한다 — 모듈 로컬이면 정점이 있다. `#[cfg]`로 갈린 대안 임포트(`#[cfg(unix)] use
@@ -777,6 +871,7 @@ pub(crate) fn impls_with_identities<'a>(
             parts
                 .assoc_bodies
                 .extend(b.consts.iter().map(|c| assoc_const_body(b, c, None)));
+            impl_decl_refs(b, None, &mut parts.decl_refs);
             parts.foreign_bodies.extend(foreign_impl_bodies(
                 b,
                 tree,
@@ -866,6 +961,7 @@ fn impl_block_parts<'a>(
         }
         parts.assoc_bodies.push(assoc_const_body(b, c, Some(site)));
     }
+    impl_decl_refs(b, Some(site), &mut parts.decl_refs);
     for &m in &b.methods {
         let own_cfg = cfg_of(&m.attrs);
         if site.first {
@@ -875,14 +971,7 @@ fn impl_block_parts<'a>(
             Some(ref condition) => conjoin(&site.cfg, condition),
             None => site.cfg.clone(),
         };
-        // 트레이트 impl 메서드는 `Type::<Trait>::m` — 고유 선언과 충돌 안 함.
-        let mid = match &b.trait_path {
-            Some(tp) => {
-                let tname = tp.last().cloned().unwrap_or_default();
-                format!("{self_id}::<{tname}>::{}", m.sig.ident)
-            }
-            None => format!("{self_id}::{}", m.sig.ident),
-        };
+        let mid = method_id(b, self_id, m);
         let body = Body::Stmts(&m.block.stmts);
         // unsafe impl의 메서드, unsafe fn 메서드, unsafe 본문 모두 경계다.
         let unsafe_ = b.unsafe_ || m.sig.unsafety.is_some() || body_has_unsafe(body);
@@ -951,6 +1040,61 @@ fn impl_block_parts<'a>(
             file: b.file.clone(),
             range: m.span().byte_range(),
         });
+    }
+}
+
+/// impl 블록 `b`의 선언 자리 경로를 `out`에 모은다 — 헤더 제네릭의 bound·기본값·where 절과 연관 타입
+/// (`type X = infra::Row;`), 메서드 제네릭의 bound다. `site`가 있으면 그 self 타입과 메서드 정점이, 없으면(self
+/// 타입이 워크스페이스 정점이 아니면) impl이 선언된 모듈이 소유한다. 모으지 않으면 그 자리에서만 쓰는 의존을
+/// deps가 unused로 내고 rules가 그 의존을 놓쳤다. 헤더의 트레이트·self 타입의 제네릭 인자는 보지 않는다.
+fn impl_decl_refs(b: &ImplBlock<'_>, site: Option<&ImplSite>, out: &mut Vec<DeclRef>) {
+    /// impl 블록 안 선언 하나의 소유자.
+    fn owned<'o>(
+        b: &'o ImplBlock<'_>,
+        id: &'o str,
+        self_ty: &[String],
+        scopes: &[&syn::Generics],
+        start: usize,
+    ) -> DeclOwner<'o> {
+        let module = &b.items_module;
+        DeclOwner::scoped(id, module, self_ty.to_vec(), scopes, &b.file, start)
+    }
+    let owner_id = site.map_or(&b.items_module, |s| &s.self_id);
+    let self_ty = site.map(|s| s.self_ty.clone()).unwrap_or_default();
+    let cfg = site.map_or(&b.cfg, |s| &s.cfg);
+    owned(b, owner_id, &self_ty, &[b.generics], b.range.start).push_generics(b.generics, cfg, out);
+    for ty in &b.types {
+        let own = with_attr_cfg(&ty.attrs, cfg);
+        let owner = owned(
+            b,
+            owner_id,
+            &self_ty,
+            &[b.generics, &ty.generics],
+            b.range.start,
+        );
+        owner.push_generics(&ty.generics, &own, out);
+        owner.push_type(&ty.ty, &own, out);
+    }
+    for m in &b.methods {
+        let id = site.map_or_else(|| b.items_module.clone(), |s| method_id(b, &s.self_id, m));
+        let start = m.span().byte_range().start;
+        owned(b, &id, &self_ty, &[b.generics, &m.sig.generics], start).push_generics(
+            &m.sig.generics,
+            &with_attr_cfg(&m.attrs, cfg),
+            out,
+        );
+    }
+}
+
+/// self 타입 정점 `self_id` 아래 메서드 `m`의 정점 ID — 트레이트 impl 메서드는 `Type::<Trait>::m`이라 고유 선언과
+/// 겹치지 않는다.
+fn method_id(b: &ImplBlock<'_>, self_id: &str, m: &syn::ImplItemFn) -> String {
+    match &b.trait_path {
+        Some(tp) => {
+            let tname = tp.last().cloned().unwrap_or_default();
+            format!("{self_id}::<{tname}>::{}", m.sig.ident)
+        }
+        None => format!("{self_id}::{}", m.sig.ident),
     }
 }
 
@@ -1188,14 +1332,51 @@ fn macro_hedge(
 /// 매크로 본문의 경로는 메타변수·외부 경로가 섞여 있어, 세면 외부 참조 카운터가 의미 없이 부푼다.
 /// 같은 (소유자, 목적지, 조건, 추정 여부) 간선은 한 번만 낸다. 소유자 자신을 가리키는 참조
 /// (`Option<Box<Self>>`)는 버린다.
+///
+/// 메서드 색인이 없어 `macro_rules!` 본문의 타입 상대 경로(`Made::build`)는 타입에만 닿고 메서드 호출(`.kick()`)은
+/// 버린다 — 워크스페이스 수확은 색인을 주는 변형을 쓴다.
 pub fn decl_edges(refs: &[DeclRef], tree: &ModTree, dep_crates: &DepCrates) -> Vec<Edge> {
+    decl_edges_within(
+        refs,
+        tree,
+        dep_crates,
+        &BTreeMap::new(),
+        &mut Harvest::default(),
+    )
+}
+
+/// [`decl_edges`]와 같되 `macro_rules!` 본문의 `Made::build`를 `Made`의 같은 이름 메서드로, `.kick()`을 이름
+/// 팬아웃으로 잇는다(모두 추정). 펼친 곳의 크레이트를 모르니 팬아웃 후보를 의존 폐포로 좁히지 않는다.
+pub(crate) fn decl_edges_within(
+    refs: &[DeclRef],
+    tree: &ModTree,
+    dep_crates: &DepCrates,
+    method_index: &BTreeMap<String, Vec<String>>,
+    harvest: &mut Harvest,
+) -> Vec<Edge> {
     let mut seen = BTreeSet::new();
     let mut edges = Vec::new();
+    let mut names = MacroNames::default();
     for r in refs {
+        if r.slot == DeclSlot::Method {
+            macro_method_edges(r, method_index, harvest, &mut edges);
+            continue;
+        }
         // 이름공간은 경로의 자리가 정한다([`DeclSlot`]). `#[cfg]`로 갈린 대안 임포트를 지나면 대안마다 간선이고,
         // 간선은 거쳐 온 임포트의 조건을 함께 싣는다.
         let (resolve, module) = decl_resolver(tree, r);
         let mut found = resolve_decl_path(tree, resolve, &module, &r.path, dep_crates, r.slot);
+        if r.tentative {
+            if r.path.len() == 1 {
+                // 한 세그먼트 이름은 모듈 아이템일 때만 잇는다 — 같은 이름의 모듈·크레이트는 호출 대상이 아니다.
+                found.retain(|to| names_item(tree, &to.target));
+            } else if found.is_empty() {
+                found = macro_type_relative(tree, resolve, &module, &r.path, method_index);
+            }
+            if found.is_empty() && names.known(tree, method_index, &r.path) {
+                harvest.unlinked_macro_names += 1;
+            }
+        }
         // 재노출을 거친 필드 타입(`facade::Config`)은 그 크레이트를 쓴 것이다([`ModTree::entry_crate`]).
         let targets = found.iter().map(|to| to.target.as_str());
         if let Some(head) = tree.entry_crate(&module, &r.path, dep_crates, targets) {
@@ -1300,6 +1481,112 @@ fn resolve_decl_path(
             .filter(|to| names_type(tree, dep_crates, &to.target))
             .collect(),
         DeclSlot::Any => resolve(tree, module, path, dep_crates, None),
+        DeclSlot::Macro => resolve(tree, module, path, dep_crates, Some(Ns::Macro)),
+        DeclSlot::Method => Vec::new(),
+    }
+}
+
+/// `macro_rules!` 본문의 메서드 호출 `.m(..)` — 수신자를 모르니 같은 이름 메서드 전부로 추정 간선을 단다. 상한과
+/// 총량 예산은 본문의 이름 팬아웃과 같다.
+fn macro_method_edges(
+    r: &DeclRef,
+    method_index: &BTreeMap<String, Vec<String>>,
+    harvest: &mut Harvest,
+    edges: &mut Vec<Edge>,
+) {
+    let Some((name, ids)) = r.path.first().and_then(|n| method_index.get_key_value(n)) else {
+        return;
+    };
+    match fanout::select(ids, None) {
+        Fanned::Candidates(picked) if fanout::fits(harvest.fan_out_edges, picked.len()) => {
+            harvest.fan_out_edges += picked.len();
+            harvest.fanned_method_calls += 1;
+            for id in picked {
+                let mut e = Edge::maybe(r.owner.clone(), id.to_string(), EdgeKind::References);
+                e.cfg = r.cfg.clone();
+                edges.push(e);
+            }
+        }
+        Fanned::Candidates(_) => {
+            harvest.over_budget_method_calls += 1;
+            harvest.over_budget_method_names.insert(name.clone());
+        }
+        Fanned::OutOfReach => {}
+        Fanned::Capped => {
+            harvest.capped_method_calls += 1;
+            harvest.capped_method_names.insert(name.clone());
+        }
+    }
+}
+
+/// `macro_rules!` 본문의 풀리지 않은 경로 `Made::build` — 앞부분이 타입이면 그 타입과, 그 타입의 같은 이름 메서드
+/// (고유·트레이트 impl)다. 본문의 타입 상대 경로와 같은 앞부분 규칙이다([`is_prefix_type`]).
+fn macro_type_relative(
+    tree: &ModTree,
+    resolve: ResolveFn,
+    module: &str,
+    path: &[String],
+    method_index: &BTreeMap<String, Vec<String>>,
+) -> Vec<Resolved> {
+    let owners = decl_type_relative_prefix(tree, resolve, module, path, &DepCrates::new());
+    let ids = path.last().and_then(|name| method_index.get(name));
+    let mut out = Vec::new();
+    for owner in owners {
+        let prefix = owner_prefix(&owner.target);
+        let methods = ids
+            .into_iter()
+            .flatten()
+            .filter(|id| id.starts_with(&prefix));
+        out.extend(methods.map(|id| Resolved {
+            target: id.clone(),
+            cfg: owner.cfg.clone(),
+        }));
+        out.push(owner);
+    }
+    out
+}
+
+/// 정점 `id`가 모듈이 선언한 값·타입·매크로 아이템인가 — 모듈과 크레이트는 아니다.
+fn names_item(tree: &ModTree, id: &str) -> bool {
+    id.rsplit_once("::").is_some_and(|(parent, name)| {
+        tree.modules.get(parent).is_some_and(|m| {
+            m.value_items.contains(name) || m.macro_items.contains(name) || is_prefix_type(tree, id)
+        })
+    })
+}
+
+/// 워크스페이스 아이템 이름 — 매크로 본문에서 풀리지 않은 이름이 워크스페이스의 것일 수 있는지 본다. 처음 물을 때
+/// 한 번만 모은다.
+#[derive(Default)]
+struct MacroNames(Option<(BTreeSet<String>, BTreeSet<String>)>);
+
+impl MacroNames {
+    /// 풀리지 않은 `path`와 같은 이름의 아이템이 워크스페이스 어딘가에 있는가 — 한 세그먼트면 그 이름의 값·타입·
+    /// 매크로 아이템, 두 세그먼트 이상이면 앞부분과 같은 이름의 타입과 마지막 이름의 아이템·메서드가 함께 있을
+    /// 때다. `println!`·`Vec::new`처럼 워크스페이스에 없는 이름은 세지 않는다.
+    fn known(
+        &mut self,
+        tree: &ModTree,
+        method_index: &BTreeMap<String, Vec<String>>,
+        path: &[String],
+    ) -> bool {
+        let (items, types) = self.0.get_or_insert_with(|| {
+            let (mut items, mut types) = (BTreeSet::new(), BTreeSet::new());
+            for (path, module) in &tree.modules {
+                let own = |name: &&String| is_prefix_type(tree, &format!("{path}::{name}"));
+                types.extend(module.type_items.iter().filter(own).cloned());
+                items.extend(module.value_items.iter().cloned());
+                items.extend(module.macro_items.iter().cloned());
+            }
+            (items, types)
+        });
+        match path {
+            [name] => items.contains(name) || types.contains(name),
+            [.., owner, name] => {
+                types.contains(owner) && (items.contains(name) || method_index.contains_key(name))
+            }
+            [] => false,
+        }
     }
 }
 
@@ -1357,8 +1644,8 @@ fn names_type(tree: &ModTree, dep_crates: &DepCrates, id: &str) -> bool {
 struct DeclOwner<'a> {
     id: &'a str,
     module: &'a str,
-    /// 필드 타입의 `Self`가 가리키는 타입 이름.
-    name: String,
+    /// `Self`가 가리키는 타입 경로 — 타입 선언이면 그 이름, impl이면 self 타입, 자유 함수면 비어 있다.
+    self_ty: Vec<String>,
     /// 타입 이름공간을 가리는 제네릭 매개변수 — 필드의 `T`는 경로가 아니다.
     type_params: BTreeSet<String>,
     /// const 제네릭 매개변수 — 표현식 자리(배열 길이 `[u8; N]`, `{N}` 인자)의 `N`은 그 매개변수고, 맨 인자
@@ -1378,21 +1665,65 @@ impl<'a> DeclOwner<'a> {
         file: &'a PathBuf,
         item: &syn::Item,
     ) -> DeclOwner<'a> {
+        let start = item.span().byte_range().start;
+        DeclOwner::scoped(
+            id,
+            module,
+            vec![ident.to_string()],
+            &[generics],
+            file,
+            start,
+        )
+    }
+
+    /// 제네릭 스코프 `scopes`(impl과 그 메서드처럼 여럿일 수 있다) 안의 선언 하나의 소유자 — 그 매개변수들은
+    /// 경로가 아니다. `start`는 소유 정점을 등록한 선언의 시작 위치다.
+    fn scoped(
+        id: &'a str,
+        module: &'a str,
+        self_ty: Vec<String>,
+        scopes: &[&syn::Generics],
+        file: &'a PathBuf,
+        start: usize,
+    ) -> DeclOwner<'a> {
         DeclOwner {
             id,
             module,
-            name: ident.to_string(),
-            type_params: generics
-                .type_params()
+            self_ty,
+            type_params: scopes
+                .iter()
+                .flat_map(|generics| generics.type_params())
                 .map(|param| param.ident.to_string())
                 .collect(),
-            const_params: generics
-                .const_params()
+            const_params: scopes
+                .iter()
+                .flat_map(|generics| generics.const_params())
                 .map(|param| param.ident.to_string())
                 .collect(),
             file,
-            start: item.span().byte_range().start,
+            start,
         }
+    }
+
+    /// bound 목록(`trait Tr: A + B`, `type Item: C`)의 경로를 선언 참조로 넣는다.
+    fn push_bounds<'b>(
+        &self,
+        bounds: impl IntoIterator<Item = &'b syn::TypeParamBound>,
+        cfg: &Option<String>,
+        out: &mut Vec<DeclRef>,
+    ) {
+        let mut paths = DeclTypeVisitor::default();
+        for bound in bounds {
+            paths.visit_type_param_bound(bound);
+        }
+        self.push_paths(paths.paths, cfg, false, out);
+    }
+
+    /// 연관 타입의 우변·기본값 `ty`의 경로를 선언 참조로 넣는다.
+    fn push_type(&self, ty: &syn::Type, cfg: &Option<String>, out: &mut Vec<DeclRef>) {
+        let mut paths = DeclTypeVisitor::default();
+        paths.visit_type(ty);
+        self.push_paths(paths.paths, cfg, false, out);
     }
 
     /// 필드 (타입, 조건) 목록의 경로를 선언 참조로 넣는다.
@@ -1406,8 +1737,8 @@ impl<'a> DeclOwner<'a> {
 
     /// 제네릭 매개변수의 bound·기본값과 where 절의 경로를 선언 참조로 넣는다 — `type A<T: Tr> = ..`의 `Tr`,
     /// `type Result<T, E = Error> = ..`의 `Error`, `struct D<const N: usize = DEF>`의 `DEF`, `enum E<T> where T:
-    /// OnlyWhere`의 `OnlyWhere`. const 매개변수의 타입(`usize`)은 이름 붙이는 아이템이 아니라 보지 않는다. 별칭·
-    /// struct·enum·union만 부른다 — 트레이트·fn·impl 제네릭은 아직 수확하지 않는다.
+    /// OnlyWhere`의 `OnlyWhere`. const 매개변수의 타입(`usize`)은 이름 붙이는 아이템이 아니라 보지 않는다.
+    /// 별칭·struct·enum·union과 트레이트·fn·impl(메서드·연관 타입 포함)이 모두 같은 규칙이다.
     ///
     /// 매개변수마다 자기 `#[cfg]`를 아이템 조건에 더한다 — `struct P<#[cfg(unix)] X: UnixOnly, #[cfg(windows)] X:
     /// WinOnly>`의 `WinOnly`는 windows 빌드에서만 쓰인다(필드의 `#[cfg]`와 같다). 버리면 `--target` 리눅스가 쓰이지 않는
@@ -1461,7 +1792,7 @@ impl<'a> DeclOwner<'a> {
             let Some(slot) = decl_slot(&path, pos, &self.type_params, &self.const_params) else {
                 continue;
             };
-            let path = substitute_self(&path, std::slice::from_ref(&self.name)).unwrap_or(path);
+            let path = substitute_self(&path, &self.self_ty).unwrap_or(path);
             out.push(DeclRef {
                 owner: self.id.to_string(),
                 module: self.module.to_string(),
@@ -1529,6 +1860,86 @@ fn with_attr_cfg(attrs: &[syn::Attribute], cfg: &Option<String>) -> Option<Strin
 /// 펼친 곳의 토큰이라 건너뛴다. 한 세그먼트 이름은 지역 변수·키워드와 구별할 수 없어 모으지 않는다.
 fn macro_body_paths(tokens: proc_macro2::TokenStream) -> Vec<Vec<String>> {
     token_paths(tokens, 2)
+}
+
+/// `macro_rules!` 정의의 펼침 쪽 토큰에서 쓰임이 드러나는 한 세그먼트 이름과 그 자리 — 호출(`helper()`,
+/// `helper::<T>()`), 구조체 리터럴(`Made { .. }`), 매크로 호출(`other!(..)`), 메서드 호출(`.kick()`)이다. 그 밖의 한
+/// 세그먼트 이름은 지역 변수·키워드와 구별할 수 없어 모으지 않는다. 본문이 새로 선언하는 이름(`fn helper()`)과
+/// 메타변수, 두 세그먼트 이상의 경로([`macro_body_paths`])는 뺀다. 매처(`(foo ($x:expr)) =>`)의 토큰은 호출자가 적는
+/// 문법이라 보지 않는다.
+fn macro_body_uses(tokens: proc_macro2::TokenStream) -> Vec<(Vec<String>, DeclSlot)> {
+    use proc_macro2::TokenTree;
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    let mut out = Vec::new();
+    for rule in trees.windows(3) {
+        if let [TokenTree::Punct(eq), TokenTree::Punct(gt), TokenTree::Group(body)] = rule {
+            if eq.as_char() == '=' && gt.as_char() == '>' {
+                collect_macro_uses(body.stream(), &mut out);
+            }
+        }
+    }
+    out
+}
+
+/// [`macro_body_uses`]의 재귀 — 괄호 묶음 안까지 내려간다.
+fn collect_macro_uses(tokens: proc_macro2::TokenStream, out: &mut Vec<(Vec<String>, DeclSlot)>) {
+    use proc_macro2::{Delimiter, TokenTree};
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    let punct = |at: Option<usize>, want: char| {
+        at.and_then(|at| trees.get(at))
+            .is_some_and(|t| matches!(t, TokenTree::Punct(p) if p.as_char() == want))
+    };
+    let mut i = 0;
+    while i < trees.len() {
+        if let TokenTree::Group(g) = &trees[i] {
+            collect_macro_uses(g.stream(), out);
+            i += 1;
+            continue;
+        }
+        if is_metavariable(&trees, i) {
+            i = skip_path_tail(&trees, i + 2);
+            continue;
+        }
+        let (path, next) = token_path_at(&trees, i);
+        let at = i;
+        i = next.max(i + 1);
+        if path.len() != 1 {
+            continue;
+        }
+        let before = at.checked_sub(1);
+        // `'a`와 `<T>::name`은 이름이 아니라 수명과 타입 상대 경로의 꼬리다.
+        if punct(before, '\'') || punct(before, ':') && punct(at.checked_sub(2), ':') {
+            continue;
+        }
+        let declares = |at: Option<usize>| {
+            at.and_then(|at| trees.get(at)).is_some_and(|t| {
+                matches!(t, TokenTree::Ident(id) if [
+                    "fn", "struct", "enum", "union", "trait", "mod", "macro_rules",
+                ].iter().any(|word| id == word))
+            })
+        };
+        if declares(before) || punct(before, '!') && declares(at.checked_sub(2)) {
+            continue;
+        }
+        // 터보피시(`helper::<T>()`)면 경로 읽기가 `::`까지 지나 `<`에서 멈춘다.
+        let turbofish = next > at + 1 && punct(Some(next), '<');
+        let slot = match trees.get(next) {
+            Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis => DeclSlot::Value,
+            Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace => DeclSlot::Type,
+            Some(TokenTree::Punct(p)) if p.as_char() == '!' && !punct(Some(next + 1), '=') => {
+                DeclSlot::Macro
+            }
+            _ if turbofish => DeclSlot::Value,
+            _ => continue,
+        };
+        // `a.b()`의 `.`은 메서드 호출이고, `..helper()`의 `..`은 범위·구조체 갱신이다.
+        let method = punct(before, '.') && !punct(at.checked_sub(2), '.');
+        if !method {
+            out.push((path, slot));
+        } else if slot == DeclSlot::Value {
+            out.push((path, DeclSlot::Method));
+        }
+    }
 }
 
 /// 토큰에서 세그먼트가 `min_segments` 이상인 경로를 모은다 — 규칙은 [`macro_body_paths`]와 같다.
@@ -1725,6 +2136,10 @@ fn body_edges_within(
         out_of_reach: 0,
         capped: 0,
         capped_names: BTreeSet::new(),
+        fan_out_edges: harvest.fan_out_edges,
+        fanned_out: BTreeSet::new(),
+        over_budget: 0,
+        over_budget_names: BTreeSet::new(),
         ext_macros: 0,
     };
     vis.visit_body(b.body);
@@ -1733,6 +2148,11 @@ fn body_edges_within(
     harvest.out_of_reach_method_calls += vis.out_of_reach;
     harvest.capped_method_calls += vis.capped;
     harvest.capped_method_names.append(&mut vis.capped_names);
+    harvest.fan_out_edges = vis.fan_out_edges;
+    harvest.over_budget_method_calls += vis.over_budget;
+    harvest
+        .over_budget_method_names
+        .append(&mut vis.over_budget_names);
     harvest.external_macros += vis.ext_macros;
     vis.edges
 }
@@ -1826,6 +2246,12 @@ struct BodyVisitor<'a> {
     out_of_reach: usize,
     capped: usize,
     capped_names: BTreeSet<String>,
+    /// 수확이 지금까지 단 팬아웃 간선 수([`Harvest::fan_out_edges`]) — 총량 예산을 넘지 않게 본다.
+    fan_out_edges: usize,
+    /// 이 본문이 이미 펼친 (메서드 이름, 문장 조건, unsafe 안인가) — 같은 호출을 다시 펼치면 같은 간선이다.
+    fanned_out: BTreeSet<(String, Option<String>, bool)>,
+    over_budget: usize,
+    over_budget_names: BTreeSet<String>,
     ext_macros: usize,
 }
 
@@ -2850,6 +3276,18 @@ impl BodyVisitor<'_> {
         };
         match fanout::select(ids, self.visible) {
             Fanned::Candidates(picked) => {
+                let call = (name, self.stmt_cfg.clone(), self.in_unsafe > 0);
+                if self.fanned_out.contains(&call) {
+                    self.fanned += 1;
+                    return;
+                }
+                if !fanout::fits(self.fan_out_edges, picked.len()) {
+                    self.over_budget += 1;
+                    self.over_budget_names.insert(call.0);
+                    return;
+                }
+                self.fan_out_edges += picked.len();
+                self.fanned_out.insert(call);
                 for mid in picked {
                     self.push_maybe(mid.to_string(), &None, EdgeKind::Call);
                 }
@@ -3461,6 +3899,7 @@ impl BlockItems {
                 let absolute = u.leading_colon.is_some();
                 self.add_use(&u.tree, &mut Vec::new(), &(cfg, absolute));
             }
+            syn::Item::ExternCrate(x) => self.add_extern_crate(x),
             syn::Item::Fn(f) => value = Some(f.sig.ident.to_string()),
             syn::Item::Const(c) => value = Some(c.ident.to_string()),
             syn::Item::Static(s) => value = Some(s.ident.to_string()),
@@ -3492,6 +3931,27 @@ impl BlockItems {
                     unconditional.insert(name);
                 }
             }
+        }
+    }
+
+    /// 블록 안 `extern crate x as y;` — `use x as y;`처럼 `y`를 묶고 그 크레이트를 쓴 증거를 남긴다.
+    fn add_extern_crate(&mut self, x: &syn::ItemExternCrate) {
+        let name = x.ident.to_string();
+        let import = BlockUse {
+            path: vec![if name == "self" {
+                "crate".to_string()
+            } else {
+                name.clone()
+            }],
+            cfg: cfg_of(&x.attrs),
+            settled: true,
+            glob: false,
+            spaces: Spaces::only(Ns::Type),
+        };
+        let bound = x.rename.as_ref().map_or(name, |(_, name)| name.to_string());
+        self.leaves.push(import.clone());
+        if bound != "_" {
+            self.uses.entry(bound).or_default().push(import);
         }
     }
 
@@ -4468,6 +4928,91 @@ mod tests {
         let paths = macro_body_paths(tokens);
         let paths: Vec<String> = paths.iter().map(|p| p.join("::")).collect();
         assert_eq!(paths, ["crate::m::helper", "crate::a::b", "super::up::f"]);
+    }
+
+    /// 총량 예산이 찬 뒤의 팬아웃은 간선 없이 센다 — 예산 안에서는 그대로 펼치고, 한 본문의 같은 호출은 예산을 한
+    /// 번만 쓴다. 매크로 본문의 메서드 호출도 같은 예산을 쓴다.
+    #[test]
+    fn fan_out_stops_at_the_total_edge_budget() {
+        let item: syn::ItemFn = syn::parse_quote!(
+            fn call(x: Unknown) {
+                x.go();
+                x.go();
+                x.stop();
+            }
+        );
+        let body = BodyItem {
+            generic_scopes: Vec::new(),
+            id: "c::call".to_string(),
+            module: "c".to_string(),
+            self_ty: None,
+            body: Body::Stmts(&item.block.stmts),
+            params: vec!["x".to_string()],
+            signature_surface: Vec::new(),
+            cfg: None,
+            file: PathBuf::new(),
+            range: 0..0,
+        };
+        let index = BTreeMap::from([
+            (
+                "go".to_string(),
+                vec!["c::A::go".to_string(), "c::B::go".to_string()],
+            ),
+            ("stop".to_string(), vec!["c::A::stop".to_string()]),
+        ]);
+        let run = |spent: usize| {
+            let mut harvest = Harvest {
+                fan_out_edges: spent,
+                ..Harvest::default()
+            };
+            let edges = body_edges(
+                &body,
+                &ModTree::default(),
+                &DepCrates::new(),
+                &index,
+                &mut harvest,
+            );
+            (edges.len(), harvest)
+        };
+        let (edges, free) = run(fanout::MAX_EDGES - 3);
+        assert_eq!((edges, free.fan_out_edges), (3, fanout::MAX_EDGES));
+        assert_eq!(
+            (free.fanned_method_calls, free.over_budget_method_calls),
+            (3, 0)
+        );
+        let (edges, full) = run(fanout::MAX_EDGES - 1);
+        assert_eq!((edges, full.fan_out_edges), (1, fanout::MAX_EDGES));
+        assert_eq!(
+            (full.fanned_method_calls, full.over_budget_method_calls),
+            (1, 2)
+        );
+        assert_eq!(
+            full.over_budget_method_names,
+            BTreeSet::from(["go".to_string()])
+        );
+
+        let from_macro = DeclRef {
+            owner: "c::m".to_string(),
+            module: "c".to_string(),
+            path: vec!["go".to_string()],
+            cfg: None,
+            tentative: true,
+            slot: DeclSlot::Method,
+            root_fallback: true,
+            leading_colon: false,
+            file: PathBuf::new(),
+            start: 0,
+        };
+        let mut harvest = full;
+        let edges = decl_edges_within(
+            &[from_macro],
+            &ModTree::default(),
+            &DepCrates::new(),
+            &index,
+            &mut harvest,
+        );
+        assert!(edges.is_empty());
+        assert_eq!(harvest.over_budget_method_calls, 3);
     }
 
     /// cfg_attr 술어의 문자열 리터럴은 이스케이프 원문 그대로 보존된다 —

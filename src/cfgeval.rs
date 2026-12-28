@@ -169,6 +169,11 @@ impl Facts {
             // 모르는 토큰(abi64·eabihf 단독·freestanding 등)은 넘긴다 —
             // 추측으로 채운 팩트는 없는 것보다 나쁘다.
         }
+        // `wasm32-unknown-unknown`의 마지막 unknown은 벤더가 아니라 OS다 — OS를 모르는 것과 다르다.
+        if matches!(parts[..], ["wasm32" | "wasm64", "unknown", "unknown"]) {
+            f.set("target_os", "unknown");
+            f.add_family("wasm");
+        }
         // rustc는 env를 항상 출력한다(없으면 "") — OS를 알고 env 토큰이
         // 없었으면 빈 env로 둔다. `none` 위치에 env를 직역하면 틀린다.
         if f.pairs.contains_key("target_os") && !f.pairs.contains_key("target_env") {
@@ -584,6 +589,7 @@ fn fact_eq(name: &str, val: &str, f: &Facts) -> Option<bool> {
 /// 정하는 것은 미지) → 명시 플래그 팩트(test_off의 test=false 포함) →
 /// unix/windows의 target_family 멤버십(트리플 추정이 여기 답한다) →
 /// platform 팩트에서 잘 알려진 빌트인의 부재=거짓 → 그 외는 미지.
+/// 트리플 추정이 OS를 알아내지 못했으면 unix/windows도 미지다 — OS를 알고 family가 없는 타깃(`none`)만 거짓이다.
 fn bare_name(name: &str, f: &Facts) -> Option<bool> {
     match name {
         "true" => return Some(true),
@@ -599,6 +605,9 @@ fn bare_name(name: &str, f: &Facts) -> Option<bool> {
     if matches!(name, "unix" | "windows") {
         if let Some(fams) = f.pairs.get("target_family") {
             return Some(fams.contains(name));
+        }
+        if !f.rustc && !f.pairs.contains_key("target_os") {
+            return None;
         }
     }
     if f.platform && KNOWN_FLAGS.contains(&name) {
@@ -794,6 +803,24 @@ mod tests {
         assert!(f.pairs["target_family"].contains("wasm"));
         // windows 타깃의 unix는 확정 거짓.
         assert_eq!(eval("unix", &windows()), Some(false));
+    }
+
+    /// 추정이 OS를 알아내지 못한 트리플에서 unix·windows는 거짓이 아니라 미지다. OS가 `none`이면 거짓이다.
+    #[test]
+    fn unknown_os_leaves_the_family_flags_undecided() {
+        for triple in ["bogus", "x86_64-pc-windws-msvc"] {
+            let f = Facts::from_triple(triple);
+            assert_eq!(eval("unix", &f), None, "{triple}");
+            assert_eq!(eval("not(windows)", &f), None, "{triple}");
+            assert_eq!(eval("test", &f), Some(false), "{triple}");
+        }
+        let bare = Facts::from_triple("thumbv7em-none-eabihf");
+        assert_eq!(eval("unix", &bare), Some(false));
+        assert_eq!(eval("windows", &bare), Some(false));
+        // wasm32-unknown-unknown의 OS는 이름이 `unknown`인 것이지 모르는 것이 아니다.
+        let wasm = Facts::from_triple("wasm32-unknown-unknown");
+        assert_eq!(eval("unix", &wasm), Some(false));
+        assert_eq!(eval("target_family = \"wasm\"", &wasm), Some(true));
     }
 
     /// rustc --print cfg 실측과 대조해 검증한 트리플 매핑들.

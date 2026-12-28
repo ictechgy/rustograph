@@ -208,11 +208,13 @@ Vertices: `crate`, `module`, `struct`, `enum`, `trait`, `union`, `typealias`,
   namespace (`fn f64` beside `use std::f64;` in `f64::DIGITS`) or a module
   prefix (`m::G` for a const a macro generates in `m`), which a non-call path
   in a body would link. Generic bounds,
-  defaults and `where` clauses are harvested for type aliases, structs, enums
-  and unions only: on a trait (its generics, supertraits and associated
-  types), a fn or an impl they are not read, so `OnlyWhere` in
-  `fn f<T>() where T: OnlyWhere` is still reported when nothing else names
-  it. Generic type parameters and `Self` are excluded. A generic parameter's
+  defaults and `where` clauses are harvested the same way for traits (with
+  their supertraits and associated-type bounds), fns, methods and impls, and
+  so are the types an impl gives its associated types and an enum's
+  discriminants (`A = wire::PING`). The generic arguments in an impl header
+  (`Local` in `impl Tr<Local> for S`) are not read, nor are the types of a
+  trait's own consts without a default and of its methods without a body, so
+  an item named only there is still reported. Generic type parameters and `Self` are excluded. A generic parameter's
   own `#[cfg]` is added to its bound and default edges, as a field's is. A
   name in a bound, default or `where` clause that is not bound in the
   declaring module does not fall back to a same-name crate-root item: in a
@@ -290,8 +292,17 @@ Vertices: `crate`, `module`, `struct`, `enum`, `trait`, `union`, `typealias`,
   type namespace: const generic arguments and array lengths (`[u8; N]`,
   `Buf<N>`) parse as type paths but name consts, so that fallback stays
   until the tree records which value items are functions.
+- `extern crate x as y;` binds `y` (in the whole crate when it is declared at
+  the crate root), and the declaration itself is a use of `x`, so `deps` sees
+  `#[macro_use] extern crate x;`. The bare macro names `#[macro_use]` brings
+  in are not linked to a workspace member's macros.
 - A `macro_rules!` definition gets tentative `references` edges to the
-  multi-segment paths in its body (`$crate::m::f`); a macro call whose
+  multi-segment paths in its body (`$crate::m::f`; for `Made::build` the type
+  and its methods of that name), to the single names it calls, constructs or
+  invokes (`helper()`, `Lit { .. }`, `other!()`) when they resolve in the
+  module that defines the macro, and, by name fan-out, to the methods it calls
+  (`.kick()`). Names that match a workspace item but do not resolve there are
+  counted in `limitations`. A macro call whose
   arguments are not a comma-separated expression list (`json!({..})`) gets
   tentative edges to the names in its tokens that resolve to workspace items
   and are not local bindings. Like name fan-out, they feed reachability only.
@@ -348,7 +359,9 @@ Vertices: `crate`, `module`, `struct`, `enum`, `trait`, `union`, `typealias`,
   `rustograph_dead` answer carry the same limitation — and their callers are
   missing from `query`, `impact`, and `reach`. The cap sits far above real workspaces (the
   widest call across 27 rust-analyzer crates has 544 candidates); it bounds
-  inputs where same-name definitions grow with the workspace. Without a
+  inputs where same-name definitions grow with the workspace. One harvest also
+  adds at most 4,194,304 fan-out edges (about 1 GB of memory); calls that
+  would pass that total are counted the same way. Without a
   resolve graph from `cargo metadata`, fan-out is not narrowed.
 - Levels are projections: the symbol graph is the source of truth; shallower
   levels fold edges onto owning modules/crates.
@@ -506,7 +519,7 @@ output to report missing/unused schema objects and column drift.
 Extracted references:
 
 - SQL-looking string literals anywhere (also inside `format!`-style
-  macros), scanned for `FROM`/`JOIN`/`INTO`/`UPDATE`/`TABLE`/`TRUNCATE`
+  macros), scanned for `FROM`/`JOIN`/`INTO`/`UPDATE`/`TABLE`/`TRUNCATE`/`COPY`
   relations — `schema.table` qualifiers and quoted identifiers preserved
 - `sqlx::query*` macros and functions (`query!`, `query_as!`,
   `query_scalar!`, …) — literal SQL scanned, non-literal arguments kept
@@ -528,7 +541,9 @@ unqualified name that is a CTE of the same `;`-separated statement
 (unquoted names compare case-insensitively, quoted names as written; the
 rule is statement-wide, so `WITH users AS (SELECT * FROM users …)` also
 drops the real `users` its body reads), and the operand of
-`IS [NOT] DISTINCT FROM`.
+`IS [NOT] DISTINCT FROM`. In `COPY t FROM STDIN` the relation is `t`, not the
+data source after `FROM`/`TO`. PostgreSQL dollar quotes (`$tag$ … $tag$`) are
+strings, except a `DO` block or function body, whose statements are read.
 
 Each fact carries `symbol: {qualifiedName, usr}` where `usr` is the id of
 the enclosing graph vertex — the same id `impact`/`reach` use, so isthmus
@@ -834,7 +849,9 @@ that name vertices the snapshot does not contain are dropped and counted in
 rustograph parses source with syn, but it also runs the Rust toolchain.
 Harvesting a workspace — every analysis that does not load a saved graph with
 `--graph` — runs `cargo metadata`. Even with `--graph`, `--target` runs
-`rustc --print cfg`, and the MCP `rustograph_deps` tool runs `cargo metadata`
+`rustc --print cfg` (a target rustc does not accept is an error, exit 2; if
+rustc cannot run, the target's cfg facts are estimated from its name and
+`limitations` says so), and the MCP `rustograph_deps` tool runs `cargo metadata`
 for the `--dir` workspace on its first call; the `--semantic` cache key runs
 `rustc -vV`. These commands run in the current directory, where Cargo reads
 `.cargo/config.toml` (from that directory and its parents) and rustup proxies

@@ -3410,6 +3410,7 @@ fn statement_shaped(tokens: &[SqlToken], words: &[String]) -> bool {
         "delete" => within(2, "from"),
         "update" => w[1..].iter().any(|x| x == "set"),
         "truncate" => truncate_shaped(tokens),
+        "copy" => copy_shaped(tokens),
         "create" | "alter" | "drop" => second.is_some_and(is_ddl_object_word),
         "lock" => matches!(second, Some("table" | "tables")),
         "unlock" => second == Some("tables"),
@@ -3451,6 +3452,41 @@ fn truncate_shaped(tokens: &[SqlToken]) -> bool {
                 "restart" | "continue" | "identity" | "cascade" | "restrict" | ";"
             )
     })
+}
+
+/// `COPY name [(cols)] FROM STDIN`·`COPY name [(cols)] TO STDOUT`·`COPY (질의) TO …` 모양인가 — "Copy the file from
+/// disk" 같은 산문을 거른다. 파일·프로그램과 주고받는 형태는 산문과 가를 근거가 없어 받지 않는다(확인된 DB 인자
+/// 자리는 이 게이트를 거치지 않는다).
+fn copy_shaped(tokens: &[SqlToken]) -> bool {
+    let Some(head) = tokens.iter().position(is_name_token) else {
+        return false;
+    };
+    let mut k = head + 1;
+    if token_is(tokens, k, "(") {
+        return ["select", "with", "values", "table"]
+            .iter()
+            .any(|w| token_is(tokens, k + 1, w))
+            && skip_parens(tokens, k).is_some_and(|after| token_is(tokens, after, "to"));
+    }
+    match read_qualified_name(tokens, k) {
+        Some((_, next)) => k = next,
+        // 이름 자리의 플레이스홀더(`COPY {} FROM STDIN`)는 SQL 조립이다.
+        None if token_is(tokens, k, "{") => {
+            while tokens.get(k).is_some_and(|t| t.quoted || t.text != "}") {
+                k += 1;
+            }
+            k += 1;
+        }
+        None => return false,
+    }
+    if token_is(tokens, k, "(") {
+        let Some(after) = skip_parens(tokens, k) else {
+            return false;
+        };
+        k = after;
+    }
+    token_is(tokens, k, "from") && token_is(tokens, k + 1, "stdin")
+        || token_is(tokens, k, "to") && token_is(tokens, k + 1, "stdout")
 }
 
 /// CREATE·ALTER·DROP 바로 뒤에 오는 객체 종류어·수식어다 — "Create a new session"의
@@ -3552,11 +3588,11 @@ struct Open {
 }
 
 /// 뒤따르는 식별자가 관계 이름인 키워드다. `on`은 GRANT/REVOKE 문
-/// 안에서만 관계 키워드로 발화한다 — JOIN .. ON의 on은 제외다.
+/// 안에서만 관계 키워드로 발화한다 — JOIN .. ON의 on은 제외다. `copy`는 문장 머리에서만 발화한다.
 fn is_relation_keyword(word: &str) -> bool {
     matches!(
         word.to_ascii_lowercase().as_str(),
-        "from" | "join" | "into" | "update" | "table" | "truncate" | "on"
+        "from" | "join" | "into" | "update" | "table" | "truncate" | "on" | "copy"
     )
 }
 
@@ -3625,6 +3661,8 @@ fn sql_relations_open(text: &str, open: Open) -> (Vec<String>, bool) {
         }
         let word = tok.text.to_ascii_lowercase();
         let grant_stmt = matches!(stmt_verb[i].as_deref(), Some("grant" | "revoke"));
+        // `COPY t FROM STDIN`의 FROM은 데이터의 출처다 — `COPY (SELECT … FROM t) TO …`의 괄호 안만 관계를 연다.
+        let copy_source = stmt_verb[i].as_deref() == Some("copy") && shape.enclosing[i].is_none();
         // 같은 문장(`;`로 갈리는 세그먼트) 안만 본다 — 뒤 세그먼트의
         // 단어를 앞 문장의 근거로 쓰지 않는다.
         let segment_before = |end: usize| tokens[..end].iter().rev().take_while(|t| t.text != ";");
@@ -3640,6 +3678,8 @@ fn sql_relations_open(text: &str, open: Open) -> (Vec<String>, bool) {
             "update" => stmt_head[i] && segment_after_has(i + 1, "set"),
             // truncate는 항상 문장 머리 동사다 — 산문 중간의 "truncate"는 무시.
             "truncate" => stmt_head[i],
+            // `COPY (질의) TO …`의 관계는 괄호 안의 키워드가 읽는다.
+            "copy" => stmt_head[i] && !token_is(&tokens, i + 1, "("),
             // into는 같은 문장에 INSERT·SELECT·MERGE·REPLACE가 앞선 문맥에서만
             // 연다 — "merged the branch into main" 같은 산문을 막는다.
             // 단, 문장이 "merge"로 시작하는 산문은 SQL `MERGE INTO`와 어휘가
@@ -3679,6 +3719,7 @@ fn sql_relations_open(text: &str, open: Open) -> (Vec<String>, bool) {
             // `IS [NOT] DISTINCT FROM` 비교 연산자의 일부(R3)일 때도 열지 않는다.
             "from" => {
                 !grant_stmt
+                    && !copy_source
                     && !shape.in_function_arguments(&tokens, i)
                     && !is_distinct_from(&tokens, i)
             }
@@ -3693,6 +3734,9 @@ fn sql_relations_open(text: &str, open: Open) -> (Vec<String>, bool) {
         // 관계 이름일 수 있고, 억지로 건너뛰면 SET 같은 다음 단어가
         // 관계명으로 읽힌다.
         let head_is_truncate = word == "truncate";
+        if word == "copy" && token_is(&tokens, j, "into") {
+            j += 1; // `COPY INTO t FROM @stage`(Snowflake).
+        }
         while j < tokens.len()
             && !tokens[j].quoted
             && is_name_modifier(&tokens[j].text, head_is_truncate)
@@ -4206,10 +4250,51 @@ fn is_clause_word(word: &str) -> bool {
 ///
 /// 문자 단위로 읽는다. 바이트 단위로 0x80 이상을 모두 식별자 문자로 보면 NBSP·전각
 /// 공백이 낀 `FROM\u{a0}users`가 한 식별자가 되어 관계를 조용히 놓친다.
+///
+/// PostgreSQL의 달러 인용(`$$ … $$`·`$tag$ … $tag$`)은 문자열이라 건너뛴다. `DO`·`AS`·`LANGUAGE x` 뒤의 것은 함수·
+/// 블록 본문이라 안의 문장을 읽고, 앞뒤에 문장 경계(`;`)를 둔다.
 fn lex_sql(text: &str) -> Vec<SqlToken> {
     let mut tokens = Vec::new();
     let mut it = text.char_indices().peekable();
+    let closers = dollar_delimiters(text);
+    let mut bodies: Vec<usize> = Vec::new(); // 열린 본문들의 닫는 구분자 위치
     while let Some((i, c)) = it.next() {
+        let quote = (c == '$').then(|| dollar_delimiter(&text[i..])).flatten();
+        if let Some(delimiter) = quote {
+            let after = i + delimiter.len();
+            while bodies.last().is_some_and(|&close| close < i) {
+                bodies.pop(); // 본문 안의 문자열·주석이 닫는 구분자를 삼켰다.
+            }
+            let closes = bodies.last() == Some(&i);
+            // 닫는 구분자가 뒤에 있을 때만 찾는다 — 닫히지 않은 인용이 이어지는 입력에서 원문을 거듭 훑지 않는다.
+            let close = (!closes && closers.get(delimiter).is_some_and(|&last| last >= after))
+                .then(|| text[after..].find(delimiter).map(|at| after + at))
+                .flatten();
+            let boundary = SqlToken {
+                text: ";".to_string(),
+                quoted: false,
+                start: i,
+                end: after,
+            };
+            let resume = match close {
+                _ if closes => {
+                    bodies.pop();
+                    tokens.push(boundary);
+                    Some(after)
+                }
+                Some(close) if bodies.len() < MAX_SQL_BODIES && opens_sql_body(&tokens) => {
+                    bodies.push(close);
+                    tokens.push(boundary);
+                    Some(after)
+                }
+                Some(close) => Some(close + delimiter.len()),
+                None => None,
+            };
+            if let Some(resume) = resume {
+                while it.next_if(|&(j, _)| j < resume).is_some() {}
+                continue;
+            }
+        }
         match c {
             '"' | '`' | '[' => {
                 let close = if c == '[' { ']' } else { c };
@@ -4292,6 +4377,33 @@ fn lex_sql(text: &str) -> Vec<SqlToken> {
         }
     }
     tokens
+}
+
+/// 달러 인용 본문을 겹쳐 읽는 깊이 — 함수 본문 안의 `DO` 블록까지 읽고, 더 깊은 것은 문자열로 건너뛴다.
+const MAX_SQL_BODIES: usize = 4;
+
+/// `text`가 달러 인용 구분자(`$$`, `$tag$`)로 시작하면 그 구분자다. 태그는 식별자라 숫자로 시작하지 않는다 —
+/// `$1`은 바인드 자리다.
+fn dollar_delimiter(text: &str) -> Option<&str> {
+    let tag = &text[1..];
+    let end = tag.find(|c: char| c == '$' || !is_ident_part(c))?;
+    let starts = !tag.starts_with(char::is_numeric);
+    (tag[end..].starts_with('$') && starts).then(|| &text[..end + 2])
+}
+
+/// 원문의 달러 인용 구분자 → 마지막으로 나오는 위치.
+fn dollar_delimiters(text: &str) -> BTreeMap<&str, usize> {
+    text.match_indices('$')
+        .filter_map(|(at, _)| Some((dollar_delimiter(&text[at..])?, at)))
+        .collect()
+}
+
+/// 지금까지의 어휘 뒤에 오는 달러 인용이 코드인가 — `DO $$`, `… AS $$`, `DO LANGUAGE plpgsql $$`.
+fn opens_sql_body(tokens: &[SqlToken]) -> bool {
+    let last = tokens.len().wrapping_sub(1);
+    token_is(tokens, last, "do")
+        || token_is(tokens, last, "as")
+        || token_is(tokens, last.wrapping_sub(1), "language")
 }
 
 /// 이름 `tokens[start..end]`가 보간 자리나 열린 리터럴 경계와 맞닿았는가.
@@ -4459,6 +4571,83 @@ mod tests {
             sql_relations("SELECT * FROM pragma_table_info('t') AS p, users"),
             (vec!["users".into()], true)
         );
+    }
+
+    /// `COPY`의 관계는 동사 바로 뒤 이름이고 `FROM`·`TO` 뒤는 데이터의 자리다. 질의를 내보내는 형태는 질의의
+    /// 관계를 읽고, `COPY`가 아닌 문장의 `FROM`은 그대로다.
+    #[test]
+    fn sql_copy_reads_its_target_not_its_data_source() {
+        let cases: &[(&str, &[&str], bool)] = &[
+            ("COPY w1 FROM STDIN", &["w1"], false),
+            (
+                "copy app.users (id, name) from stdin with (format csv)",
+                &["app.users"],
+                false,
+            ),
+            ("COPY orders TO STDOUT", &["orders"], false),
+            ("COPY \"Order\" FROM '/tmp/x.csv'", &["Order"], false),
+            ("COPY INTO t FROM @stage", &["t"], false),
+            (
+                "COPY (SELECT id FROM t1 JOIN t2 ON true) TO STDOUT",
+                &["t1", "t2"],
+                false,
+            ),
+            ("COPY {} FROM STDIN", &[], true),
+            ("COPY a FROM STDIN; SELECT * FROM b", &["a", "b"], false),
+            ("SELECT copy FROM t", &["t"], false),
+        ];
+        for (sql, names, unresolved) in cases {
+            let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            assert_eq!(sql_relations(sql), (names, *unresolved), "{sql}");
+        }
+    }
+
+    /// 맥락 없는 리터럴에서도 `COPY`의 클라이언트 형태는 SQL이고, 같은 낱말의 산문은 아니다.
+    #[test]
+    fn copy_statements_are_told_from_prose() {
+        for sql in [
+            "COPY users (id, name) FROM STDIN WITH (FORMAT csv)",
+            "copy users to stdout",
+            "COPY {} FROM STDIN BINARY",
+            "COPY (SELECT id FROM users) TO STDOUT",
+        ] {
+            assert!(looks_like_sql(sql, false), "{sql}");
+        }
+        for prose in [
+            "Copy the file from disk",
+            "copy files from {} to {}",
+            "Copy (optional) to clipboard",
+            "copy {",
+            "copy",
+        ] {
+            assert!(!looks_like_sql(prose, false), "{prose}");
+        }
+    }
+
+    /// 달러 인용은 문자열이다 — 함수·`DO` 본문만 안의 문장을 읽는다. 바인드 자리와 이름 안의 `$`는 인용이 아니다.
+    #[test]
+    fn sql_dollar_quotes_are_strings_except_code_bodies() {
+        let cases: &[(&str, &[&str])] = &[
+            ("SELECT $q$hello FROM nope$q$ FROM t1", &["t1"]),
+            ("SELECT $$it's FROM nope$$ FROM t1", &["t1"]),
+            ("SELECT $a$ $b$ FROM nope $b$ $a$ FROM t1", &["t1"]),
+            ("DO $$ BEGIN DELETE FROM t1; END $$", &["t1"]),
+            ("DO LANGUAGE plpgsql $x$ BEGIN DELETE FROM t1; END $x$", &["t1"]),
+            (
+                "CREATE FUNCTION f() RETURNS int AS $$ SELECT a FROM t1 $$ LANGUAGE sql; SELECT 1 FROM t2",
+                &["t1", "t2"],
+            ),
+            ("SELECT * FROM t1 WHERE a = $1 AND b = $2", &["t1"]),
+            ("SELECT * FROM a$b$c JOIN t1 ON true", &["a$b$c", "t1"]),
+            ("SELECT $open$ x FROM t1", &["t1"]),
+        ];
+        for (sql, names) in cases {
+            let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            assert_eq!(sql_relations(sql).0, names, "{sql}");
+        }
+        // 겹친 본문과 닫히지 않은 인용이 많아도 끝난다.
+        let nested: String = (0..20_000).map(|i| format!("DO $t{i}$ ")).collect();
+        assert!(lex_sql(&nested).len() >= 20_000);
     }
 
     #[test]

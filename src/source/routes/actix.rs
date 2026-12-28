@@ -609,7 +609,7 @@ impl Flow for Eval<'_> {
     }
 
     fn opaque_macro(&mut self, m: &syn::Macro) {
-        // 읽지 못한 매크로가 추적 중인 App·ServiceConfig를 쓰면 그 안의 등록을 놓친다.
+        // 펼치지 않는 매크로가 추적 중인 App·ServiceConfig를 쓰면 그 안의 등록을 놓친다.
         let mut touched: Vec<usize> = Vec::new();
         collect_idents(m.tokens.clone(), &mut |name| {
             if let Some(Val::App(k) | Val::Config(k)) = self.scopes.value(name) {
@@ -622,7 +622,7 @@ impl Flow for Eval<'_> {
         for k in touched {
             self.accs[k].push(Rc::new(Svc::Unknown {
                 loc: loc.clone(),
-                what: "a macro the analyzer could not parse".to_string(),
+                what: "a macro the analyzer does not expand".to_string(),
             }));
         }
     }

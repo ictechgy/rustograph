@@ -230,6 +230,11 @@ fn document_impl(
             }
         }
     }
+    // 모르는 타깃은 수확하기 전에 끝낸다.
+    let target = match a.get("target") {
+        Some(t) => Some((t, source::checked_target_facts(t)?)),
+        None => None,
+    };
     let (mut doc, inputs) = if let Some(f) = a.get("graph") {
         (export::load_file(Path::new(f))?, None)
     } else {
@@ -256,10 +261,9 @@ fn document_impl(
     if a.has("exclude-tests") {
         doc = doc.without_tests();
     }
-    if let Some(t) = a.get("target") {
-        // 권위 있는 팩트를 먼저 시도하고 rustc가 없거나 트리플을 모르면
-        // 트리플 추정으로 폴백한다 — 모르는 것은 거짓이 아니라 미지다.
-        doc = doc.for_target(t, &source::target_facts(t));
+    if let Some((t, (facts, estimated))) = target {
+        doc = doc.for_target(t, &facts);
+        doc.limitations.extend(estimated);
     }
     let focus: Vec<String> = a.get_all("focus").iter().map(|s| s.to_string()).collect();
     if !focus.is_empty() {

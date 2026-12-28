@@ -353,4 +353,42 @@ mod checkout_configuration {
             );
         }
     }
+
+    /// rustc가 거절한 타깃은 오류(종료 2)이고, rustc를 못 쓰면 추정했다는 한계가 남는다. 아는 타깃에는 그 한계가 없다.
+    #[test]
+    fn an_unknown_target_is_an_error_and_an_estimate_is_reported() {
+        let checkout = Checkout::new("target");
+        let run = |target: &str, env: &[(&str, &OsStr)]| {
+            checkout.run_outside(&["graph", "--target", target], env)
+        };
+        let typo = run("x86_64-pc-windws-msvc", &[]);
+        assert_eq!(typo.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&typo.stderr);
+        assert!(stderr.contains("x86_64-pc-windws-msvc"), "{stderr}");
+
+        let estimated = |output: &Output| {
+            json(output)["limitations"]
+                .to_string()
+                .contains("are estimated from its name")
+        };
+        let known = run("x86_64-pc-windows-msvc", &[]);
+        assert_success(&known, &["known target"]);
+        assert!(!estimated(&known));
+
+        // 늘 실패하는 rustc — 타깃 이름의 잘못이 아니다. cargo metadata도 rustc를 쓰므로 저장 그래프로 본다.
+        let saved = checkout.kit.join("graph.json");
+        std::fs::write(&saved, &known.stdout).unwrap();
+        let broken = checkout.script_in(&checkout.kit, "broken-rustc", "broken-rustc", "exit 1");
+        let target = "x86_64-pc-windows-msvc";
+        let args = [
+            "graph",
+            "--graph",
+            saved.to_str().unwrap(),
+            "--target",
+            target,
+        ];
+        let fallback = checkout.run_outside(&args, &[("RUSTC", broken.as_os_str())]);
+        assert_success(&fallback, &["unusable rustc"]);
+        assert!(estimated(&fallback));
+    }
 }
