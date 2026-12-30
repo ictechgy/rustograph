@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-30
+
 같은 소스에서 dead·rules·cycles·deps·schema·routes 결과가 바뀐다. 선언 간선이 늘어 `rules --strict`와 `cycles --strict`가
 전에 놓친 의존·순환으로 실패할 수 있다. CLI 플래그와 문서 v1 형식은 그대로다. 라이브러리에서는 공개 구조체
 `harvest::Harvest`(`fan_out_edges`·`over_budget_method_calls`·`over_budget_method_names`·`unlinked_macro_names`),
