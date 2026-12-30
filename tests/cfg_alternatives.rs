@@ -1969,3 +1969,110 @@ fn main() { let _ = (plat::Sys {}, Imp {}); }
         ["cfgalias::plat::U", "cfgalias::u::Impl"]
     );
 }
+
+/// `dep`(함수 `f`)에 의존하는 `app`의 두 멤버 워크스페이스.
+fn with_dep<'a>(main: &'a str, dep: &'a str) -> [(&'a str, &'a str); 5] {
+    [
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers=['app','dep']\nresolver='2'\n",
+        ),
+        (
+            "app/Cargo.toml",
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ndep={path='../dep'}\n",
+        ),
+        ("app/src/main.rs", main),
+        (
+            "dep/Cargo.toml",
+            "[package]\nname='dep'\nversion='0.1.0'\nedition='2021'\n",
+        ),
+        ("dep/src/lib.rs", dep),
+    ]
+}
+
+/// `#[cfg]` 뒤의 `extern crate self as dep;`가 꺼진 빌드에서 `dep`은 원래 의존이다 — 별칭이 늘 꺼져 있으면 그 호출만
+/// 남고, 의존은 쓰인 것이다.
+#[test]
+fn a_disabled_extern_crate_alias_leaves_the_original_dependency() {
+    let files = with_dep(
+        "#[cfg(any())] extern crate self as dep;\nfn main() { dep::f(); }\n",
+        "pub fn f() {}\n",
+    );
+    let doc = harvest_files("extern-off", &files);
+    assert_eq!(
+        edge_cfg(&doc, "app::main", "dep::f", EdgeKind::Call),
+        Some(Some("not (any ())".to_string()))
+    );
+    let report = load_files("extern-off-deps", &files, |root| {
+        deps::report(root).unwrap()
+    });
+    let unused: Vec<&str> = report.unused.iter().map(|d| d.dep.as_str()).collect();
+    assert_eq!(unused, Vec::<&str>::new());
+}
+
+/// 조건부 별칭과 원래 의존은 서로 어긋나는 조건의 두 대안이다 — 루트에서도 하위 모듈에서도, `use`로 들인 이름도 같다.
+/// 대상 타깃을 고르면 호출은 하나만 남는다.
+#[test]
+fn a_conditional_extern_crate_alias_and_the_dependency_are_alternatives() {
+    let files = with_dep(
+        r#"
+#[cfg(windows)] extern crate self as dep;
+pub fn f() {}
+mod child { pub fn go() { dep::f(); } }
+mod used { use dep::f; pub fn go() { f(); } }
+fn main() { dep::f(); child::go(); used::go(); }
+"#,
+        "pub fn f() {}\n",
+    );
+    let doc = harvest_files("extern-alt", &files);
+    for from in ["app::main", "app::child::go", "app::used::go"] {
+        for (to, cfg) in [("app::f", "windows"), ("dep::f", "not (windows)")] {
+            assert_eq!(
+                edge_cfg(&doc, from, to, EdgeKind::Call),
+                Some(Some(cfg.to_string())),
+                "{from} -> {to}"
+            );
+        }
+    }
+}
+
+/// 별칭이 꺼진 빌드가 없으면 원래 의존은 후보가 아니다 — 조건 없는 별칭, 모든 빌드를 덮는 별칭들, 꺼진 빌드를 다른
+/// `use`가 채우는 이름. std 별칭이 꺼진 빌드의 이름도 원래 의존이다.
+#[test]
+fn extern_crate_aliases_that_never_vanish_hide_the_dependency() {
+    let calls = |tag: &str, head: &str| {
+        let main = format!(
+            "{head}\npub fn f() {{}}\nmod other {{ pub fn f() {{}} }}\n\
+             mod child {{ pub fn go() {{ dep::f(); }} }}\nfn main() {{ dep::f(); child::go(); }}\n"
+        );
+        let doc = harvest_files(tag, &with_dep(&main, "pub fn f() {}\n"));
+        ["app::main", "app::child::go"].map(|from| {
+            edge_cfg(&doc, from, "dep::f", EdgeKind::Call).map(|cfg| cfg.unwrap_or_default())
+        })
+    };
+    assert_eq!(
+        calls("extern-always", "extern crate self as dep;"),
+        [None, None]
+    );
+    assert_eq!(
+        calls(
+            "extern-covered",
+            "#[cfg(windows)] extern crate self as dep;\n\
+             #[cfg(not(windows))] extern crate self as dep;"
+        ),
+        [None, None]
+    );
+    assert_eq!(
+        calls(
+            "extern-use",
+            "#[cfg(windows)] extern crate self as dep;\n\
+             #[cfg(not(windows))] use crate::other as dep;"
+        )[0],
+        None
+    );
+    let off = Some("not (windows)".to_string());
+    assert_eq!(
+        calls("extern-std", "#[cfg(windows)] extern crate std as dep;"),
+        [off.clone(), off]
+    );
+}
