@@ -2842,13 +2842,18 @@ fn main() {
     for (from, to) in [
         ("layers::domain::Repo", "layers::infra::Store"),
         ("layers::domain::Limit", "layers::infra::MAX"),
-        ("layers::domain::keep", "layers::infra::Store"),
     ] {
         assert!(
             has_edge(&doc, from, to, EdgeKind::References),
             "{from} -> {to}"
         );
     }
+    assert!(has_edge(
+        &doc,
+        "layers::domain::keep",
+        "layers::infra::Store",
+        EdgeKind::Signature
+    ));
     assert!(has_edge(
         &doc,
         "layers::domain::Limit",
@@ -3097,4 +3102,100 @@ fn a_block_extern_crate_uses_an_external_dependency() {
     ));
     assert_reported(&analysis::dead(&doc).unwrap(), &["app::dep::ping"]);
     assert_eq!(unused_deps(&ws, "app"), ["idle"]);
+}
+
+/// 공개 함수의 제약은 `impl Tr`로 쓰든 제네릭 bound·where 절로 쓰든 같은 `signature` 간선이고, 같은 설정에서 같은
+/// 규칙 결과를 낸다. 메서드(트레이트·고유·워크스페이스 밖 타입의 impl)도 같다. 타입 선언의 bound는 `references`다.
+#[test]
+fn generic_bounds_of_public_functions_obey_the_signature_rule() {
+    let head = "components:\n  app: [app]\n  api: ['app::api']\n  infra: ['app::infra']\n";
+    let forbid = format!("{head}deps:\n  api: [infra]\nsignature:\n  api: [api]\n");
+    let allow = format!("{head}deps:\n  api: []\nsignature:\n  api: [api, infra]\n");
+    // `rules --strict`의 종료 코드.
+    let strict = |ws: &Workspace, config: &str| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_rustograph"))
+            .args(["rules", "--strict", "--config"])
+            .arg(ws.path().join(config))
+            .arg("--dir")
+            .arg(ws.path())
+            .output()
+            .unwrap();
+        out.status.code()
+    };
+    for (tag, item, from) in [
+        (
+            "impl",
+            "pub fn keep(_: impl crate::infra::Store) {}",
+            "keep",
+        ),
+        (
+            "bound",
+            "pub fn keep<T: crate::infra::Store>(_: T) {}",
+            "keep",
+        ),
+        (
+            "where",
+            "pub fn keep<T>(_: T) where T: crate::infra::Store {}",
+            "keep",
+        ),
+        (
+            "method",
+            "pub struct S; impl S { pub fn m<T: crate::infra::Store>(&self, _: T) {} }",
+            "S::m",
+        ),
+        (
+            "trait",
+            "pub trait Tr { fn m<T: crate::infra::Store>(&self, _: T); }",
+            "Tr::m",
+        ),
+    ] {
+        let ws = Workspace::new(
+            &format!("signature-{tag}"),
+            &[
+                ("Cargo.toml", &manifest("app")),
+                ("forbid.yml", &forbid),
+                ("allow.yml", &allow),
+                (
+                    "src/lib.rs",
+                    &format!(
+                        "pub mod infra {{ pub trait Store {{}} }}\npub mod api {{ {item} }}\n"
+                    ),
+                ),
+            ],
+        );
+        let doc = symbols(ws.path());
+        let from = format!("app::api::{from}");
+        let kinds: Vec<EdgeKind> = doc
+            .edges
+            .iter()
+            .filter(|e| e.from == from && e.to == "app::infra::Store")
+            .map(|e| e.kind)
+            .collect();
+        assert_eq!(kinds, [EdgeKind::Signature], "{tag}");
+        assert_eq!(strict(&ws, "forbid.yml"), Some(1), "{tag}");
+        assert_eq!(strict(&ws, "allow.yml"), Some(0), "{tag}");
+    }
+
+    let ws = Workspace::new(
+        "signature-types",
+        &[
+            ("Cargo.toml", &manifest("app")),
+            ("forbid.yml", &forbid),
+            ("allow.yml", &allow),
+            (
+                "src/lib.rs",
+                "pub mod infra { pub trait Store {} }\n\
+                 pub mod api { pub struct Keep<T: crate::infra::Store>(T); }\n",
+            ),
+        ],
+    );
+    let doc = symbols(ws.path());
+    assert!(has_edge(
+        &doc,
+        "app::api::Keep",
+        "app::infra::Store",
+        EdgeKind::References
+    ));
+    assert_eq!(strict(&ws, "forbid.yml"), Some(0));
+    assert_eq!(strict(&ws, "allow.yml"), Some(1));
 }

@@ -137,6 +137,10 @@ pub struct DeclRef {
     /// 판 이후의 `::dep`은 외부 크레이트라 선언 모듈의 같은 이름 아이템을 보지 않는다. 필드 타입·별칭 우변·매크로 본문은
     /// 아직 이 구분을 쓰지 않는다.
     pub leading_colon: bool,
+    /// 함수·메서드 시그니처의 일부인가 — 제네릭 매개변수의 bound와 where 절이다. `fn f<T: Tr>(t: T)`와 `fn f(t: impl
+    /// Tr)`은 같은 공개 API라 간선도 같은 `signature`여야 한다. `references`면 계층 규칙의 `signature` 정책이 적은
+    /// 문법에 따라 통과하거나 실패한다. 타입·트레이트·impl 헤더의 선언은 `references`다.
+    pub signature: bool,
     /// 소유 아이템의 선언 파일 — 같은 경로의 선언이 여럿이면 소스 인스턴스 ID로 옮길 때 쓴다.
     pub file: PathBuf,
     /// 소유 아이템의 파일 안 바이트 시작 위치(syn span, 속성 포함).
@@ -371,7 +375,11 @@ pub(crate) fn decls_with_markers<'a>(
                         file,
                         f.span().byte_range().start,
                     )
-                    .push_generics(&f.sig.generics, &cfg, &mut out.decl_refs);
+                    .push_signature_generics(
+                        &f.sig.generics,
+                        &cfg,
+                        &mut out.decl_refs,
+                    );
                     out.bodies.push(BodyItem {
                         generic_scopes: generic_scopes([&f.sig.generics]),
                         id,
@@ -538,7 +546,7 @@ pub(crate) fn decls_with_markers<'a>(
                                 file,
                                 m.span().byte_range().start,
                             )
-                            .push_generics(
+                            .push_signature_generics(
                                 &m.sig.generics,
                                 &mcfg,
                                 &mut out.decl_refs,
@@ -685,6 +693,7 @@ pub(crate) fn decls_with_markers<'a>(
                                     slot,
                                     root_fallback: true,
                                     leading_colon: false,
+                                    signature: false,
                                     file: file.clone(),
                                     start: item_range().start,
                                 });
@@ -1127,7 +1136,7 @@ fn impl_decl_refs(b: &ImplBlock<'_>, site: Option<&ImplSite>, out: &mut Vec<Decl
     for m in &b.methods {
         let id = site.map_or_else(|| b.items_module.clone(), |s| method_id(b, &s.self_id, m));
         let start = m.span().byte_range().start;
-        owned(b, &id, &self_ty, &[b.generics, &m.sig.generics], start).push_generics(
+        owned(b, &id, &self_ty, &[b.generics, &m.sig.generics], start).push_signature_generics(
             &m.sig.generics,
             &with_attr_cfg(&m.attrs, cfg),
             out,
@@ -1375,11 +1384,11 @@ fn macro_hedge(
         .collect()
 }
 
-/// 모은 선언 참조([`DeclRef`])를 references 간선으로 해석한다(2패스).
+/// 모은 선언 참조([`DeclRef`])를 references 간선으로(함수 시그니처의 bound는 signature 간선으로) 해석한다(2패스).
 ///
 /// 본문 방문의 타입 경로처럼 해석 실패를 미해석으로 세지 않는다 — 필드 타입은 대부분 std 타입이고
 /// 매크로 본문의 경로는 메타변수·외부 경로가 섞여 있어, 세면 외부 참조 카운터가 의미 없이 부푼다.
-/// 같은 (소유자, 목적지, 조건, 추정 여부) 간선은 한 번만 낸다. 소유자 자신을 가리키는 참조
+/// 같은 (소유자, 목적지, 종류, 조건, 추정 여부) 간선은 한 번만 낸다. 소유자 자신을 가리키는 참조
 /// (`Option<Box<Self>>`)는 버린다.
 ///
 /// 메서드 색인이 없어 `macro_rules!` 본문의 타입 상대 경로(`Made::build`)는 타입에만 닿고 메서드 호출(`.kick()`)은
@@ -1429,18 +1438,22 @@ pub(crate) fn decl_edges_within(
         }
         // 재노출을 거친 필드 타입(`facade::Config`)은 그 크레이트를 쓴 것이다([`ModTree::entry_crate`]).
         let targets = found.iter().map(|to| to.target.as_str());
-        if let Some(head) = tree.entry_crate(&module, &r.path, dep_crates, targets) {
-            found.push(Resolved {
-                target: head,
-                cfg: None,
-            });
-        }
-        for to in found {
+        let head = tree
+            .entry_crate(&module, &r.path, dep_crates, targets)
+            .map(|target| Resolved { target, cfg: None });
+        let kind = if r.signature {
+            EdgeKind::Signature
+        } else {
+            EdgeKind::References
+        };
+        let found = found.into_iter().map(|to| (to, kind));
+        for (to, kind) in found.chain(head.map(|head| (head, EdgeKind::References))) {
             let cfg = with_import_cfg(&r.cfg, &to.cfg);
             if to.target == r.owner
                 || !seen.insert((
                     r.owner.as_str(),
                     to.target.clone(),
+                    kind,
                     cfg.clone(),
                     r.tentative,
                 ))
@@ -1448,9 +1461,9 @@ pub(crate) fn decl_edges_within(
                 continue;
             }
             let mut e = if r.tentative {
-                Edge::maybe(r.owner.clone(), to.target, EdgeKind::References)
+                Edge::maybe(r.owner.clone(), to.target, kind)
             } else {
-                Edge::new(r.owner.clone(), to.target, EdgeKind::References)
+                Edge::new(r.owner.clone(), to.target, kind)
             };
             e.cfg = cfg;
             edges.push(e);
@@ -1709,6 +1722,8 @@ struct DeclOwner<'a> {
     /// const 제네릭 매개변수 — 표현식 자리(배열 길이 `[u8; N]`, `{N}` 인자)의 `N`은 그 매개변수고, 맨 인자
     /// (`Buf<N>`)의 `N`은 같은 이름의 타입이 없으면 그 매개변수다.
     const_params: BTreeSet<String>,
+    /// 모은 경로가 함수·메서드 시그니처의 것인가([`DeclRef::signature`]).
+    signature: bool,
     file: &'a PathBuf,
     start: usize,
 }
@@ -1757,9 +1772,21 @@ impl<'a> DeclOwner<'a> {
                 .flat_map(|generics| generics.const_params())
                 .map(|param| param.ident.to_string())
                 .collect(),
+            signature: false,
             file,
             start,
         }
+    }
+
+    /// 함수·메서드의 제네릭 bound와 where 절을 시그니처의 경로로 넣는다([`DeclRef::signature`]).
+    fn push_signature_generics(
+        mut self,
+        generics: &syn::Generics,
+        cfg: &Option<String>,
+        out: &mut Vec<DeclRef>,
+    ) {
+        self.signature = true;
+        self.push_generics(generics, cfg, out);
     }
 
     /// bound 목록(`trait Tr: A + B`, `type Item: C`)의 경로를 선언 참조로 넣는다.
@@ -1859,6 +1886,7 @@ impl<'a> DeclOwner<'a> {
                 slot,
                 root_fallback,
                 leading_colon,
+                signature: self.signature,
                 file: self.file.clone(),
                 start: self.start,
             });
@@ -5058,6 +5086,7 @@ mod tests {
             slot: DeclSlot::Method,
             root_fallback: true,
             leading_colon: false,
+            signature: false,
             file: PathBuf::new(),
             start: 0,
         };
