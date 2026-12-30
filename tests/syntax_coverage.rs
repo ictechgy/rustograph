@@ -3199,3 +3199,193 @@ fn generic_bounds_of_public_functions_obey_the_signature_rule() {
     assert_eq!(strict(&ws, "forbid.yml"), Some(0));
     assert_eq!(strict(&ws, "allow.yml"), Some(1));
 }
+
+/// CLI의 표준 출력(JSON)에서 `key` 목록의 각 항목을 `field` 값으로.
+fn cli_list(dir: &Path, args: &[&str], key: &str, field: &str) -> Vec<String> {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rustograph"))
+        .args(args)
+        .args(["--format", "json", "--dir"])
+        .arg(dir)
+        .output()
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    json[key]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v[field].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// 꺼진 모듈 안의 impl은 그 모듈 조건 아래에만 있다 — self 타입이 켜져 있어도 연관 타입·연관 상수·헤더 bound·
+/// implements 간선이 조건 없이 남으면 어느 빌드에도 없는 구현이 의존을 쓴 증거가 된다.
+#[test]
+fn impls_in_disabled_modules_are_not_evidence() {
+    let items = "pub struct Row;\npub const fn n() -> u8 { 1 }\npub trait T {}\n";
+    let bodies = [
+        (
+            "type",
+            "impl super::Has for super::S { type Item = dep::Row; }",
+        ),
+        ("const", "impl super::S { pub const N: u8 = dep::n(); }"),
+        ("bound", "impl<A: dep::T> super::Gen for super::P<A> {}"),
+        (
+            "nested",
+            "pub mod deep { impl crate::Has for crate::S { type Item = dep::Row; } }",
+        ),
+    ];
+    for (tag, body) in bodies {
+        let main = |cfg: &str| {
+            format!(
+                "struct S;\nstruct P<A>(A);\ntrait Has {{ type Item; }}\ntrait Gen {{}}\n{cfg}\nmod off {{ {body} }}\nfn main() {{ let _ = S; }}\n"
+            )
+        };
+        let ws = |name: &str, cfg: &str| {
+            with_deps(&format!("impl-{name}-{tag}"), &[("dep", items)], &main(cfg))
+        };
+        assert_eq!(
+            unused_deps(&ws("never", "#[cfg(any())]"), "app"),
+            ["dep"],
+            "{tag}"
+        );
+        // 켜질 수 있는 모듈의 같은 impl은 그 조건을 단 쓴 증거다.
+        for (name, cfg, on) in [
+            ("on", "", None),
+            ("test", "#[cfg(test)]", Some("test")),
+            ("unix", "#[cfg(unix)]", Some("unix")),
+        ] {
+            let ws = ws(name, cfg);
+            assert!(unused_deps(&ws, "app").is_empty(), "{tag}: {name}");
+            let opts = source::Options {
+                symbol_level: true,
+                include_deps: true,
+                ..Default::default()
+            };
+            let doc = source::load(&ws.path().join("app"), &opts).unwrap();
+            let used: Vec<_> = doc
+                .edges
+                .iter()
+                .filter(|e| e.to.starts_with("dep") && e.kind != EdgeKind::Depends)
+                .filter(|e| e.from != "app::off")
+                .map(|e| e.cfg.as_deref())
+                .collect();
+            assert!(!used.is_empty(), "{tag}: {name}");
+            assert!(used.iter().all(|cfg| *cfg == on), "{tag}: {name}: {used:?}");
+        }
+    }
+}
+
+/// 테스트 모듈의 impl만 쓰는 타입은 `dead --exclude-tests`에서 그대로 보인다. 두 모듈이 같은 조건이면 간선은 조건을
+/// 거듭 달지 않는다.
+#[test]
+fn a_test_only_impl_does_not_keep_its_associated_type_alive() {
+    let ws = Workspace::new(
+        "impl-test-dead",
+        &[
+            ("Cargo.toml", &manifest("app")),
+            (
+                "src/main.rs",
+                r#"
+struct S;
+struct Row;
+struct Used;
+trait Has { type Item; }
+trait Make { fn make(&self) -> u8 { 0 } }
+fn only_in_tests() -> u8 { 1 }
+#[cfg(test)]
+mod tests {
+    struct Local;
+    impl super::Has for super::S { type Item = super::Row; }
+    impl super::Has for Local { type Item = super::Row; }
+    impl super::Make for u8 { fn make(&self) -> u8 { super::only_in_tests() } }
+}
+impl Has for u8 { type Item = Used; }
+impl Make for S {}
+fn uses<T: Has>() -> Used { Used }
+fn main() { let _ = S.make(); let _ = uses::<u8>(); }
+"#,
+            ),
+        ],
+    );
+    let dead = cli_list(ws.path(), &["dead", "--exclude-tests"], "findings", "id");
+    assert_eq!(dead, ["app::Row", "app::only_in_tests"]);
+    let doc = symbols(ws.path());
+    let cfg = |from: &str, to: &str| {
+        let e = doc
+            .edges
+            .iter()
+            .find(|e| e.from == from && e.to == to)
+            .unwrap_or_else(|| panic!("{from} -> {to}"));
+        e.cfg.clone()
+    };
+    assert_eq!(cfg("app::S", "app::Row").as_deref(), Some("test"));
+    assert_eq!(cfg("app::S", "app::Has").as_deref(), Some("test"));
+    assert_eq!(cfg("app::tests::Local", "app::Row"), None);
+    assert_eq!(cfg("app::tests::Local", "app::Has"), None);
+}
+
+/// 다른 크레이트의 타입에 단 impl의 의존은 impl을 적은 크레이트의 것이다. 그 타입에서는 추정으로만 닿는다.
+#[test]
+fn an_impl_for_another_members_type_depends_from_its_own_crate() {
+    let member = |name: &str, deps: &str| {
+        format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n[dependencies]\n{deps}")
+    };
+    let wire = "wire={path='../wire'}\n";
+    for (tag, body) in [
+        ("type", "impl Has for model::S { type X = wire::Row; }"),
+        (
+            "const",
+            "impl Lim for model::S { const N: u8 = wire::n(); }",
+        ),
+        ("bound", "impl<A: wire::T> Gen for model::P<A> {}"),
+    ] {
+        let ws = Workspace::new(
+            &format!("impl-other-{tag}"),
+            &[
+                (
+                    "Cargo.toml",
+                    "[workspace]\nresolver='2'\nmembers=['app','model','wire']\n",
+                ),
+                (
+                    "app/Cargo.toml",
+                    &member("app", &format!("model={{path='../model'}}\n{wire}")),
+                ),
+                (
+                    "app/src/main.rs",
+                    &format!(
+                        "trait Has {{ type X; }}\ntrait Lim {{ const N: u8; }}\ntrait Gen {{}}\n{body}\nfn main() {{ let _ = model::S; }}\n"
+                    ),
+                ),
+                ("model/Cargo.toml", &member("model", wire)),
+                (
+                    "model/src/lib.rs",
+                    "pub struct S;\npub struct P<A>(pub A);\n",
+                ),
+                ("wire/Cargo.toml", &member("wire", "")),
+                (
+                    "wire/src/lib.rs",
+                    "pub struct Row;\npub trait T {}\npub const fn n() -> u8 { 1 }\n",
+                ),
+            ],
+        );
+        let pairs: Vec<(String, String)> = cli_list(ws.path(), &["deps"], "unused", "package")
+            .into_iter()
+            .zip(cli_list(ws.path(), &["deps"], "unused", "dep"))
+            .collect();
+        assert_eq!(pairs, [("model".to_string(), "wire".to_string())], "{tag}");
+        let doc = symbols(ws.path());
+        let to_wire: Vec<(&str, bool)> = doc
+            .edges
+            .iter()
+            .filter(|e| e.to.starts_with("wire::") && e.kind != EdgeKind::Contains)
+            .filter(|e| !e.from.starts_with("wire"))
+            .map(|e| (e.from.as_str(), e.tentative))
+            .collect();
+        let owner = if tag == "bound" {
+            "model::P"
+        } else {
+            "model::S"
+        };
+        assert_eq!(to_wire, [("app", false), (owner, true)], "{tag}");
+    }
+}

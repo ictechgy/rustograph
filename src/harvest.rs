@@ -8,8 +8,8 @@
 use crate::fanout::{self, Fanned};
 use crate::graph::{Edge, EdgeKind, Kind, Vertex};
 use crate::modtree::{
-    cfg_contradicts, cfg_of, crate_of, with_import_cfg, DepCrates, ModTree, Ns, Resolved,
-    EXTERN_ROOT,
+    cfg_contradicts, cfg_of, crate_of, declared_under, with_import_cfg, DepCrates, ModTree, Ns,
+    Resolved, EXTERN_ROOT,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -865,6 +865,11 @@ pub(crate) struct ImplParts<'a> {
     /// impl 헤더의 제네릭 bound·where 절과 연관 타입(소유자는 self 타입, 워크스페이스 밖 타입이면 impl이 선언된
     /// 모듈), 메서드 제네릭의 bound(소유자는 그 메서드 정점, 없으면 그 모듈)가 담은 경로.
     pub decl_refs: Vec<DeclRef>,
+    /// 다른 크레이트의 타입에 단 impl(`impl Has for model::S`)의 연관 상수 초기식 가운데 그 타입이 소유한 사본 —
+    /// 확정 간선은 `assoc_bodies`의 impl 모듈 소유 항목이 낸다. 호출자는 추정 간선으로만 싣는다.
+    pub proxy_assoc_bodies: Vec<BodyItem<'a>>,
+    /// 그런 impl의 헤더 제네릭과 연관 타입이 담은 경로 가운데 그 타입이 소유한 사본 — 역시 추정 간선 재료다.
+    pub proxy_decl_refs: Vec<DeclRef>,
 }
 
 /// self 타입이 워크스페이스 정점이 아닌 impl(`impl Tr for String`)이 구현한 워크스페이스 트레이트의 선언 메서드
@@ -903,6 +908,8 @@ pub(crate) fn impls_with_identities<'a>(
         foreign_trait_methods: Vec::new(),
         assoc_bodies: Vec::new(),
         decl_refs: Vec::new(),
+        proxy_assoc_bodies: Vec::new(),
+        proxy_decl_refs: Vec::new(),
     };
     for b in blocks {
         // self 타입을 해석한다 — 모듈 로컬이면 정점이 있다. `#[cfg]`로 갈린 대안 임포트(`#[cfg(unix)] use
@@ -929,7 +936,8 @@ pub(crate) fn impls_with_identities<'a>(
             parts
                 .assoc_bodies
                 .extend(b.consts.iter().map(|c| assoc_const_body(b, c, None)));
-            impl_decl_refs(b, None, &mut parts.decl_refs);
+            impl_header_refs(b, None, &mut parts.decl_refs);
+            impl_method_bounds(b, None, &mut parts.decl_refs);
             parts.foreign_bodies.extend(foreign_impl_bodies(
                 b,
                 tree,
@@ -942,20 +950,21 @@ pub(crate) fn impls_with_identities<'a>(
         }
         let split = selves.len() > 1;
         for (i, self_res) in selves.into_iter().enumerate() {
-            let site = if split {
-                ImplSite {
-                    self_ty: canonical_path(&self_res.target, &b.items_module),
-                    cfg: with_import_cfg(&b.cfg, &self_res.cfg),
-                    self_id: self_res.target,
-                    first: i == 0,
-                }
+            let (self_ty, cfg) = if split {
+                (
+                    canonical_path(&self_res.target, &b.items_module),
+                    with_import_cfg(&b.cfg, &self_res.cfg),
+                )
             } else {
-                ImplSite {
-                    self_ty: b.self_ty.clone(),
-                    cfg: b.cfg.clone(),
-                    self_id: self_res.target,
-                    first: true,
-                }
+                (b.self_ty.clone(), b.cfg.clone())
+            };
+            let site = ImplSite {
+                self_ty,
+                type_cfg: declared_under(tree, &b.items_module, &self_res.target, &cfg),
+                cfg,
+                foreign: crate_of(&self_res.target) != crate_of(&b.items_module),
+                self_id: self_res.target,
+                first: i == 0,
             };
             impl_block_parts(b, &site, krate, tree, harvest, identities, &mut parts);
         }
@@ -971,6 +980,13 @@ struct ImplSite {
     self_ty: Vec<String>,
     /// impl의 `#[cfg]`와 그 self 타입에 닿은 임포트의 조건을 합친 것.
     cfg: Option<String>,
+    /// `cfg`에 impl이 선언된 모듈의 조건까지 더한 것([`declared_under`]) — self 타입 정점이 소유하는 간선은 그 모듈을
+    /// 지나지 않아 조건을 스스로 실어야 한다.
+    type_cfg: Option<String>,
+    /// self 타입이 impl과 다른 크레이트에 있는가 — 그러면 연관 타입·상수와 헤더 제네릭의 의존은 impl을 적은 크레이트의
+    /// 것이다. self 타입이 확정 간선으로 소유하면 `impl Has for model::S { type X = wire::Row; }`를 적은 크레이트의
+    /// `wire`가 unused로 나오고, `wire`를 쓰지 않는 `model`은 쓴 것이 됐다.
+    foreign: bool,
     /// 이 블록의 첫 자리인가 — 수확 계수(cfg 아이템·미해석 경로)는 블록마다 한 번만 센다.
     first: bool,
 }
@@ -1008,7 +1024,7 @@ fn impl_block_parts<'a>(
         for trait_res in traits {
             // unsafe impl의 implements는 경계의 일부다.
             let mut e = Edge::new(self_id.clone(), trait_res.target, EdgeKind::Implements);
-            e.cfg = with_import_cfg(&site.cfg, &trait_res.cfg);
+            e.cfg = with_import_cfg(&site.type_cfg, &trait_res.cfg);
             e.unsafe_ = b.unsafe_;
             parts.edges.push(e);
         }
@@ -1017,9 +1033,30 @@ fn impl_block_parts<'a>(
         if site.first {
             harvest.cfg_items += usize::from(cfg_of(&c.attrs).is_some());
         }
-        parts.assoc_bodies.push(assoc_const_body(b, c, Some(site)));
+        let owned = assoc_const_body(b, c, Some(site));
+        if site.foreign {
+            parts.assoc_bodies.push(BodyItem {
+                id: b.items_module.clone(),
+                ..owned.clone()
+            });
+            parts.proxy_assoc_bodies.push(owned);
+        } else {
+            parts.assoc_bodies.push(owned);
+        }
     }
-    impl_decl_refs(b, Some(site), &mut parts.decl_refs);
+    if site.foreign {
+        let first = parts.decl_refs.len();
+        impl_header_refs(b, Some(site), &mut parts.decl_refs);
+        parts
+            .proxy_decl_refs
+            .extend_from_slice(&parts.decl_refs[first..]);
+        for r in &mut parts.decl_refs[first..] {
+            r.owner.clone_from(&b.items_module);
+        }
+    } else {
+        impl_header_refs(b, Some(site), &mut parts.decl_refs);
+    }
+    impl_method_bounds(b, Some(site), &mut parts.decl_refs);
     for &m in &b.methods {
         let own_cfg = cfg_of(&m.attrs);
         if site.first {
@@ -1101,47 +1138,44 @@ fn impl_block_parts<'a>(
     }
 }
 
-/// impl 블록 `b`의 선언 자리 경로를 `out`에 모은다 — 헤더 제네릭의 bound·기본값·where 절과 연관 타입
-/// (`type X = infra::Row;`), 메서드 제네릭의 bound다. `site`가 있으면 그 self 타입과 메서드 정점이, 없으면(self
-/// 타입이 워크스페이스 정점이 아니면) impl이 선언된 모듈이 소유한다. 모으지 않으면 그 자리에서만 쓰는 의존을
-/// deps가 unused로 내고 rules가 그 의존을 놓쳤다. 헤더의 트레이트·self 타입의 제네릭 인자는 보지 않는다.
-fn impl_decl_refs(b: &ImplBlock<'_>, site: Option<&ImplSite>, out: &mut Vec<DeclRef>) {
-    /// impl 블록 안 선언 하나의 소유자.
-    fn owned<'o>(
-        b: &'o ImplBlock<'_>,
-        id: &'o str,
-        self_ty: &[String],
-        scopes: &[&syn::Generics],
-        start: usize,
-    ) -> DeclOwner<'o> {
-        let module = &b.items_module;
-        DeclOwner::scoped(id, module, self_ty.to_vec(), scopes, &b.file, start)
-    }
-    let owner_id = site.map_or(&b.items_module, |s| &s.self_id);
-    let self_ty = site.map(|s| s.self_ty.clone()).unwrap_or_default();
-    let cfg = site.map_or(&b.cfg, |s| &s.cfg);
-    owned(b, owner_id, &self_ty, &[b.generics], b.range.start).push_generics(b.generics, cfg, out);
+/// impl 블록 `b`의 헤더 제네릭의 bound·기본값·where 절과 연관 타입(`type X = infra::Row;`)이 담은 경로를 `out`에
+/// 모은다. `site`가 있으면 그 self 타입이, 없으면(self 타입이 워크스페이스 정점이 아니면) impl이 선언된 모듈이
+/// 소유한다. 모으지 않으면 그 자리에서만 쓰는 의존을 deps가 unused로 내고 rules가 그 의존을 놓쳤다. 헤더의
+/// 트레이트·self 타입의 제네릭 인자는 보지 않는다.
+fn impl_header_refs(b: &ImplBlock<'_>, site: Option<&ImplSite>, out: &mut Vec<DeclRef>) {
+    let id = site.map_or(&b.items_module, |s| &s.self_id);
+    let cfg = site.map_or(&b.cfg, |s| &s.type_cfg);
+    let owned = |scopes: &[&syn::Generics]| impl_decl_owner(b, site, id, scopes, b.range.start);
+    owned(&[b.generics]).push_generics(b.generics, cfg, out);
     for ty in &b.types {
         let own = with_attr_cfg(&ty.attrs, cfg);
-        let owner = owned(
-            b,
-            owner_id,
-            &self_ty,
-            &[b.generics, &ty.generics],
-            b.range.start,
-        );
+        let owner = owned(&[b.generics, &ty.generics]);
         owner.push_generics(&ty.generics, &own, out);
         owner.push_type(&ty.ty, &own, out);
     }
+}
+
+/// impl 블록 `b`의 메서드 제네릭 bound를 `out`에 모은다 — 메서드 정점이, 정점이 없으면 impl이 선언된 모듈이 소유한다.
+fn impl_method_bounds(b: &ImplBlock<'_>, site: Option<&ImplSite>, out: &mut Vec<DeclRef>) {
+    let cfg = site.map_or(&b.cfg, |s| &s.cfg);
     for m in &b.methods {
         let id = site.map_or_else(|| b.items_module.clone(), |s| method_id(b, &s.self_id, m));
         let start = m.span().byte_range().start;
-        owned(b, &id, &self_ty, &[b.generics, &m.sig.generics], start).push_signature_generics(
-            &m.sig.generics,
-            &with_attr_cfg(&m.attrs, cfg),
-            out,
-        );
+        impl_decl_owner(b, site, &id, &[b.generics, &m.sig.generics], start)
+            .push_signature_generics(&m.sig.generics, &with_attr_cfg(&m.attrs, cfg), out);
     }
+}
+
+/// impl 블록 안 선언 하나의 소유자 `id` — `Self`는 `site`의 self 타입이다.
+fn impl_decl_owner<'o>(
+    b: &'o ImplBlock<'_>,
+    site: Option<&ImplSite>,
+    id: &'o str,
+    scopes: &[&syn::Generics],
+    start: usize,
+) -> DeclOwner<'o> {
+    let self_ty = site.map(|s| s.self_ty.clone()).unwrap_or_default();
+    DeclOwner::scoped(id, &b.items_module, self_ty, scopes, &b.file, start)
 }
 
 /// self 타입 정점 `self_id` 아래 메서드 `m`의 정점 ID — 트레이트 impl 메서드는 `Type::<Trait>::m`이라 고유 선언과
@@ -1164,7 +1198,7 @@ fn assoc_const_body<'a>(
     c: &'a syn::ImplItemConst,
     site: Option<&ImplSite>,
 ) -> BodyItem<'a> {
-    let outer = site.map_or(&b.cfg, |s| &s.cfg);
+    let outer = site.map_or(&b.cfg, |s| &s.type_cfg);
     BodyItem {
         generic_scopes: generic_scopes([b.generics, &c.generics]),
         id: site.map_or_else(|| b.items_module.clone(), |s| s.self_id.clone()),
@@ -1245,7 +1279,10 @@ fn foreign_impl_bodies<'a>(
             if !methods.contains(&declared) {
                 continue;
             }
-            let cfg = with_import_cfg(&mcfg, &tr.cfg);
+            let cfg = with_import_cfg(
+                &declared_under(tree, &b.items_module, &tr.target, &mcfg),
+                &tr.cfg,
+            );
             trait_methods.push(ForeignTraitMethod {
                 method: declared.clone(),
                 trait_id: tr.target.clone(),
@@ -1260,13 +1297,14 @@ fn foreign_impl_bodies<'a>(
         bodies.push(body);
     }
     for tr in &traits {
-        inherited_trait_methods(b, tr, methods, trait_methods);
+        let cfg = declared_under(tree, &b.items_module, &tr.target, &b.cfg);
+        inherited_trait_methods(b, tr, &cfg, methods, trait_methods);
     }
     bodies
 }
 
 /// impl 블록 `b`가 재정의하지 않은 트레이트 `tr`의 선언 메서드 — 기본 구현을 그대로 쓰는 메서드다. 그 메서드를
-/// 부르면 이 impl을 거쳐 트레이트를 쓰니 재정의한 메서드처럼 [`ForeignTraitMethod`]로 더한다(조건은 impl의 것과
+/// 부르면 이 impl을 거쳐 트레이트를 쓰니 재정의한 메서드처럼 [`ForeignTraitMethod`]로 더한다(조건은 impl의 것 `cfg`와
 /// 임포트의 것). `impl T1 for u8 {}` 옆의 `1u8.t1()`이 기본 메서드 `T1::t1`에만 닿아 트레이트 `T1`이 unreachable이던
 /// 것을 막는다 — rustc는 쓰인 트레이트 아이템의 트레이트를 쓰인 것으로 본다.
 ///
@@ -1276,11 +1314,12 @@ fn foreign_impl_bodies<'a>(
 fn inherited_trait_methods(
     b: &ImplBlock<'_>,
     tr: &Resolved,
+    cfg: &Option<String>,
     methods: &BTreeSet<String>,
     trait_methods: &mut Vec<ForeignTraitMethod>,
 ) {
     let prefix = format!("{}::", tr.target);
-    let cfg = with_import_cfg(&b.cfg, &tr.cfg);
+    let cfg = with_import_cfg(cfg, &tr.cfg);
     let declared = methods
         .range(prefix.clone()..)
         .take_while(|id| id.starts_with(&prefix));

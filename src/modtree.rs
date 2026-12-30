@@ -1195,6 +1195,40 @@ fn extend_slot(slot: &mut Option<Vec<UseTarget>>, found: Vec<UseTarget>) {
     }
 }
 
+/// 모듈 `module`과 그 조상 모듈의 `mod` 선언에 단 `#[cfg]` 조건.
+pub(crate) fn module_cfg_chain(tree: &ModTree, module: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = Some(module.to_string());
+    while let Some(path) = cur {
+        if let Some(cfg) = tree.modules.get(&path).and_then(|m| m.cfg.clone()) {
+            out.push(cfg);
+        }
+        cur = parent_of(&path);
+    }
+    out
+}
+
+/// 모듈 `module`에 놓인 선언이 정점 `owner`의 것이 될 때 조건 `own`에 더해야 하는 조건 — `module`과 그 조상의 `mod`
+/// 조건 가운데 `owner`가 사는 모듈에는 없는 것이다. 간선은 양 끝 정점의 모듈 조건만 물려받으니, `#[cfg(any())] mod off
+/// { impl super::Has for super::S { type Item = dep::Row; } }`의 간선을 조건 없이 `S`가 소유하면 어느 빌드에도 없는
+/// 구현이 의존을 쓴 증거가 됐다. 두 모듈의 조건이 같으면 `own` 그대로다.
+pub(crate) fn declared_under(
+    tree: &ModTree,
+    module: &str,
+    owner: &str,
+    own: &Option<String>,
+) -> Option<String> {
+    let known = parent_of(owner)
+        .map(|home| module_cfg_chain(tree, &home))
+        .unwrap_or_default();
+    module_cfg_chain(tree, module)
+        .into_iter()
+        .filter(|cfg| !known.contains(cfg))
+        .fold(own.clone(), |cfg, outer| {
+            with_import_cfg(&cfg, &Some(outer))
+        })
+}
+
 /// 조건 `own`(간선·경로의 것)에 거쳐 온 임포트의 조건 `via`를 더한다 — 둘 다 성립해야 한다. `via`가 없거나 그
 /// 조건들이 이미 `own`에 있으면 `own`을 글자 그대로 둔다(아이템과 임포트가 같은 `#[cfg(feature = "x")]`을 달면 간선의
 /// 표기가 바뀌지 않는다). `own`이 없으면 `via` 그대로, 둘 다 있으면 [`conjoin_cfg`]처럼 정렬된 조건 집합의
