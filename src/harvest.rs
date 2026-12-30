@@ -8,8 +8,8 @@
 use crate::fanout::{self, Fanned};
 use crate::graph::{Edge, EdgeKind, Kind, Vertex};
 use crate::modtree::{
-    cfg_contradicts, cfg_of, crate_of, declared_under, with_import_cfg, DepCrates, ModTree, Ns,
-    Resolved, EXTERN_ROOT,
+    cfg_contradicts, cfg_of, crate_of, declared_under, parent_of, with_import_cfg, DepCrates,
+    ModTree, Ns, Resolved, EXTERN_ROOT,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -2260,6 +2260,8 @@ fn body_edges_within(
     );
     let mut vis = BodyVisitor {
         type_params: generic_type_parameters(b),
+        bounds: generic_bounds(b),
+        open_self: b.self_ty.is_none(),
         owner: &b.id,
         module: &b.module,
         self_ty: b.self_ty.as_deref(),
@@ -2359,6 +2361,13 @@ pub fn signature_edges(b: &BodyItem, tree: &ModTree, dep_crates: &DepCrates) -> 
 /// `unsafe {}` 블록 안에서 만든 간선은 경계 진입으로 표시한다.
 struct BodyVisitor<'a> {
     type_params: BTreeSet<String>,
+    /// 타입 매개변수(`T`)와 그 연관 타입(`T::Item`), 트레이트 안의 `Self`에 적힌 bound의 트레이트 경로 —
+    /// `T::m()`의 후보를 그 트레이트로 좁힌다. 블록 안 아이템의 매개변수에는 없다(bound가 블록 `use`의 이름일 수 있어
+    /// 좁히지 않는다).
+    bounds: BTreeMap<String, Vec<Vec<String>>>,
+    /// `Self`가 정해지지 않은 구현 타입인가 — 트레이트 기본 구현과 워크스페이스 밖 타입의 impl이다. 블록 안
+    /// 아이템에서는 거짓이다.
+    open_self: bool,
     owner: &'a str,
     module: &'a str,
     self_ty: Option<&'a [String]>,
@@ -2392,8 +2401,8 @@ struct BodyVisitor<'a> {
     capped_names: BTreeSet<String>,
     /// 수확이 지금까지 단 팬아웃 간선 수([`Harvest::fan_out_edges`]) — 총량 예산을 넘지 않게 본다.
     fan_out_edges: usize,
-    /// 이 본문이 이미 펼친 (메서드 이름, 문장 조건, unsafe 안인가) — 같은 호출을 다시 펼치면 같은 간선이다.
-    fanned_out: BTreeSet<(String, Option<String>, bool)>,
+    /// 이 본문이 이미 펼친 호출 — 같은 호출을 다시 펼치면 같은 간선이다.
+    fanned_out: BTreeSet<FanCall>,
     over_budget: usize,
     over_budget_names: BTreeSet<String>,
     ext_macros: usize,
@@ -2404,6 +2413,12 @@ impl BodyVisitor<'_> {
     /// 같은 이름의 아이템을 가리므로 `Item::Fn`처럼 묶는다(묶지 않으면 매개변수 호출이 모듈 함수로
     /// 읽혀 거짓 간선·순환이 생겼다). 시그니처의 타입 경로는 그대로 방문한다.
     fn visit_local_method(&mut self, sig: &syn::Signature, body: Option<&syn::Block>) {
+        let saved_types = self.type_params.clone();
+        self.type_params.extend(
+            sig.generics
+                .type_params()
+                .map(|param| param.ident.to_string()),
+        );
         self.scopes.push();
         for input in &sig.inputs {
             if let syn::FnArg::Typed(t) = input {
@@ -2415,6 +2430,7 @@ impl BodyVisitor<'_> {
             self.visit_block(block);
         }
         self.scopes.pop();
+        self.type_params = saved_types;
     }
 
     /// `<T>::X`·`<T as Tr>::X`를 호출이 아니라 값으로 쓴 경로 — `.map(<T>::new)`나 `let f = <T as Tr>::m;`.
@@ -2424,7 +2440,10 @@ impl BodyVisitor<'_> {
     /// 타입과 경로의 타입 인자는 참조다.
     fn visit_qualified_value_path(&mut self, qself: &syn::QSelf, path: &syn::Path) {
         let segs = path_segments(path);
+        let open = self.open_qself(&qself.ty);
+        let dispatched = open && self.qualified_open_dispatch(qself, &segs, EdgeKind::References);
         let owners = match &*qself.ty {
+            _ if open => Vec::new(),
             syn::Type::Path(ty) => self.resolve_in(&path_segments(&ty.path), Ns::Type),
             _ => Vec::new(),
         };
@@ -2435,7 +2454,7 @@ impl BodyVisitor<'_> {
                         self.push_associated(ty, name);
                     }
                 }
-                _ => self.unresolved += 1,
+                _ => self.unresolved += usize::from(!dispatched),
             }
         } else {
             let found = self.resolve_in(&segs[..qself.position], Ns::Type);
@@ -3418,31 +3437,179 @@ impl BodyVisitor<'_> {
         let Some(ids) = self.method_index.get(&name) else {
             return;
         };
+        let call = self.fan_call(&name, None, EdgeKind::Call);
+        if !self.already_spread(&call) {
+            self.spread(ids, call);
+        }
+    }
+
+    /// 지금 자리의 이름 팬아웃 하나.
+    fn fan_call(&self, name: &str, traits: Option<Vec<String>>, kind: EdgeKind) -> FanCall {
+        FanCall {
+            name: name.to_string(),
+            traits,
+            kind,
+            cfg: self.stmt_cfg.clone(),
+            unsafe_: self.in_unsafe > 0,
+        }
+    }
+
+    /// 이미 펼친 호출인가 — 그러면 세기만 한다.
+    fn already_spread(&mut self, call: &FanCall) -> bool {
+        let seen = self.fanned_out.contains(call);
+        self.fanned += usize::from(seen);
+        seen
+    }
+
+    /// `ids` 가운데 닿을 수 있는 후보에 추정 간선을 단다 — 폭 상한과 총량 예산을 지키고, 펼치지 못한 호출은 센다.
+    fn spread<S: AsRef<str>>(&mut self, ids: &[S], call: FanCall) {
         match fanout::select(ids, self.visible) {
             Fanned::Candidates(picked) => {
-                let call = (name, self.stmt_cfg.clone(), self.in_unsafe > 0);
-                if self.fanned_out.contains(&call) {
-                    self.fanned += 1;
-                    return;
-                }
                 if !fanout::fits(self.fan_out_edges, picked.len()) {
                     self.over_budget += 1;
-                    self.over_budget_names.insert(call.0);
+                    self.over_budget_names.insert(call.name);
                     return;
                 }
                 self.fan_out_edges += picked.len();
-                self.fanned_out.insert(call);
                 for mid in picked {
-                    self.push_maybe(mid.to_string(), &None, EdgeKind::Call);
+                    self.push_maybe(mid.to_string(), &None, call.kind);
                 }
+                self.fanned_out.insert(call);
                 self.fanned += 1;
             }
             Fanned::OutOfReach => self.out_of_reach += 1,
             Fanned::Capped => {
                 self.capped += 1;
-                self.capped_names.insert(name);
+                self.capped_names.insert(call.name);
             }
         }
+    }
+
+    /// 경로의 앞부분이 부르는 쪽이 정하는 타입인가 — 타입 매개변수(`T`, `T::Item`)나 정해지지 않은 `Self`다
+    /// ([`BodyVisitor::open_self`]).
+    fn open_type(&self, prefix: &[String]) -> bool {
+        prefix.first().is_some_and(|first| {
+            self.type_params.contains(first) || (self.open_self && first == "Self")
+        })
+    }
+
+    /// `T::m`·`T::Item::m`·`Self::m`(트레이트 기본 구현) — 어느 구현이 불릴지 부르는 쪽이 정하는 정적 디스패치다.
+    /// 수신자를 모르는 `x.m()`처럼 추정 간선으로 펼친다. 간선이 없던 때는 그렇게만 부르는 구현과 그 안에서만 부르는
+    /// 함수가 표시도 없이 unreachable이었다.
+    ///
+    /// 반환: 펼칠 후보가 있었는가 — 연관 상수이거나 같은 이름 트레이트 메서드가 워크스페이스에 없으면 거짓이다.
+    fn open_dispatch(&mut self, segs: &[String], kind: EdgeKind) -> bool {
+        let Some((name, prefix)) = segs.split_last() else {
+            return false;
+        };
+        if !self.open_type(prefix) {
+            return false;
+        }
+        let traits = self.bound_traits(prefix, name);
+        self.trait_fan_out(name, traits, kind)
+    }
+
+    /// `<T as Tr>::m`·`<T>::m`의 [`Self::open_dispatch`] — 트레이트를 적었으면 그 트레이트로 좁힌다.
+    fn qualified_open_dispatch(
+        &mut self,
+        qself: &syn::QSelf,
+        segs: &[String],
+        kind: EdgeKind,
+    ) -> bool {
+        let (Some(name), syn::Type::Path(ty)) = (segs.last(), &*qself.ty) else {
+            return false;
+        };
+        let traits = if qself.position > 0 {
+            let found = self.resolve_in(&segs[..qself.position], Ns::Type);
+            self.declaring(found, name)
+        } else if ty.qself.is_none() {
+            self.bound_traits(&path_segments(&ty.path), name)
+        } else {
+            Vec::new()
+        };
+        self.trait_fan_out(name, traits, kind)
+    }
+
+    /// `<T as Tr>::m`의 `T`가 [`Self::open_type`]인가 — `<<T as A>::B as Tr>::m`처럼 겹친 것도 본다.
+    fn open_qself(&self, ty: &syn::Type) -> bool {
+        let syn::Type::Path(ty) = ty else {
+            return false;
+        };
+        match &ty.qself {
+            Some(inner) => self.open_qself(&inner.ty),
+            None => self.open_type(&path_segments(&ty.path)),
+        }
+    }
+
+    /// `prefix`에 적힌 bound(트레이트 기본 구현의 `Self`면 그 트레이트도) 가운데 메서드 `name`을 선언한 워크스페이스
+    /// 트레이트. 비어 있으면 어느 트레이트의 것인지 모른다(supertrait의 메서드, 워크스페이스 밖 트레이트).
+    fn bound_traits(&self, prefix: &[String], name: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        for path in self.bounds.get(&prefix.join("::")).into_iter().flatten() {
+            let resolve: ResolveFn = if legacy_root_paths(self.tree, self.module) {
+                ModTree::resolve_all
+            } else {
+                ModTree::resolve_all_scoped
+            };
+            let ns = Some(Ns::Type);
+            found.extend(resolve(self.tree, self.module, path, self.dep_crates, ns));
+        }
+        if matches!(prefix, [only] if only == "Self") {
+            found.extend(parent_of(self.owner).map(|target| Resolved { target, cfg: None }));
+        }
+        self.declaring(found, name)
+    }
+
+    /// `found` 가운데 메서드 `name`을 선언한 워크스페이스 트레이트의 ID.
+    fn declaring(&self, found: Vec<Resolved>, name: &str) -> Vec<String> {
+        let ids = self.method_index.get(name);
+        let declared = |id: &String| ids.is_some_and(|ids| ids.contains(id));
+        let traits: BTreeSet<String> = found
+            .into_iter()
+            .map(|r| r.target)
+            .filter(|id| self.tree.traits.contains(id) && declared(&format!("{id}::{name}")))
+            .collect();
+        traits.into_iter().collect()
+    }
+
+    /// 트레이트 메서드 `name`의 선언과 구현에 추정 간선을 단다. `traits`가 있으면 그 트레이트의 선언과, impl ID에 적힌
+    /// 이름이 같은 메서드를 선언한 다른 워크스페이스 트레이트가 아닌 구현만이다 — impl ID는 적힌 이름(별칭일 수
+    /// 있다)만 담아, 다른 트레이트임이 분명할 때만 뺀다. 고유 메서드는 타입 매개변수로 부를 수 없어 후보가 아니다.
+    fn trait_fan_out(&mut self, name: &str, traits: Vec<String>, kind: EdgeKind) -> bool {
+        let Some(ids) = self.method_index.get(name) else {
+            return false;
+        };
+        let call = self.fan_call(name, Some(traits.clone()), kind);
+        if self.already_spread(&call) {
+            return true;
+        }
+        let known = &self.tree.traits;
+        let declared_by = |id: &'_ str| -> Option<usize> {
+            let end = id.rfind("::")?;
+            known.contains(&id[..end]).then_some(end)
+        };
+        let last = |id: &str| id.rsplit("::").next().unwrap_or(id).to_string();
+        let wanted: BTreeSet<String> = traits.iter().map(|id| last(id)).collect();
+        let others: BTreeSet<String> = ids
+            .iter()
+            .filter(|_| !traits.is_empty())
+            .filter_map(|id| declared_by(id).map(|end| last(&id[..end])))
+            .filter(|tr| !wanted.contains(tr))
+            .collect();
+        let candidates: Vec<&String> = ids
+            .iter()
+            .filter(|id| match (implemented_trait(id), declared_by(id)) {
+                (Some(tr), _) => !others.contains(tr),
+                (None, Some(end)) => traits.is_empty() || traits.iter().any(|tr| *tr == id[..end]),
+                // 소스 인스턴스 ID는 트레이트의 것인지 가릴 수 없다.
+                (None, None) => id.contains("::@"),
+            })
+            .collect();
+        if candidates.is_empty() {
+            return false;
+        }
+        self.spread(&candidates, call);
+        true
     }
 
     /// 경로를 이 본문의 모듈에서 해석한다. impl 본문의 `Self`는 impl self 타입 경로로 바꿔 해석한다
@@ -3646,6 +3813,11 @@ impl BodyVisitor<'_> {
         let (Some(method), syn::Type::Path(ty)) = (segs.last(), &*qself.ty) else {
             return type_relative;
         };
+        if self.open_qself(&qself.ty) {
+            let hit = self.qualified_open_dispatch(qself, segs, EdgeKind::Call);
+            self.unresolved += usize::from(type_relative && !hit);
+            return type_relative;
+        }
         let index = self.method_index;
         let owners = self.resolve_in(&path_segments(&ty.path), Ns::Type);
         let Some(ids) = index.get(method).filter(|_| !owners.is_empty()) else {
@@ -3819,6 +3991,9 @@ impl BodyVisitor<'_> {
             // 표현식 목록이 아닌 인자(`json!({"k": f()})`, `matches!(x, P)`) — 토큰 안의 이름이
             // 아이템으로 해석되면 추정 간선을 단다. 문법을 모르니 확정 사용이 아니다(dead·도달성만).
             for path in token_paths(mac.tokens.clone(), 1) {
+                if self.open_dispatch(&path, EdgeKind::References) {
+                    continue;
+                }
                 if let ValueRes::Item(ids) = self.resolve_mention(&path) {
                     self.push_all_maybe(ids, EdgeKind::References);
                 }
@@ -3919,6 +4094,24 @@ struct BlockHit {
     entries: Vec<Resolved>,
     /// 후보가 모두 꺼지는 빌드의 대상이 정점 없는 것(지역 묶음·블록 안 아이템)이다.
     local: bool,
+}
+
+/// 트레이트 impl 메서드 ID `X::<Tr>::m`에 적힌 트레이트 이름 — 고유·트레이트 선언 메서드면 None이다.
+fn implemented_trait(id: &str) -> Option<&str> {
+    let (owner, _) = id.rsplit_once("::")?;
+    Some(owner.strip_suffix('>')?.rsplit_once("::<")?.1)
+}
+
+/// 이름 팬아웃 하나 — 이 값이 같으면 펼친 간선도 같다.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct FanCall {
+    name: String,
+    /// `T::m`처럼 타입 매개변수로 부른 것이면 좁힌 트레이트들(좁히지 못했으면 빈 목록), `x.m()`이면 None.
+    traits: Option<Vec<String>>,
+    kind: EdgeKind,
+    /// 문장 조건과 unsafe 안인가.
+    cfg: Option<String>,
+    unsafe_: bool,
 }
 
 /// 연관 함수 호출의 후보 하나 — 대상 메서드, 그 후보가 성립하는 조건, 확정인가.
@@ -4244,10 +4437,10 @@ impl Visit<'_> for BodyVisitor<'_> {
         // foo::bar() — 경로 호출은 정확히 해석된다.
         if let syn::Expr::Path(p) = &*e.func {
             let segs = path_segments(&p.path);
-            let type_relative = p
-                .qself
-                .as_ref()
-                .is_some_and(|qself| self.qualified_self_call(qself, &segs));
+            let type_relative = match &p.qself {
+                Some(qself) => self.qualified_self_call(qself, &segs),
+                None => self.open_dispatch(&segs, EdgeKind::Call),
+            };
             match if type_relative {
                 ValueRes::Local
             } else {
@@ -4403,6 +4596,8 @@ impl Visit<'_> for BodyVisitor<'_> {
         let saved = self.scopes.take();
         let saved_cond = std::mem::take(&mut self.cond_locals);
         let saved_types = self.type_params.clone();
+        let saved_bounds = std::mem::take(&mut self.bounds);
+        let saved_open = std::mem::take(&mut self.open_self);
         // 안쪽 아이템은 바깥 impl의 `Self`를 쓸 수 없다(rustc E0401) — 안쪽 `impl`의 `Self`는
         // 그 impl의 타입이라, 바깥 self 타입으로 바꾸면 거짓 간선이 된다. 안쪽에서는 바꾸지 않는다.
         let saved_self = self.self_ty.take();
@@ -4440,6 +4635,8 @@ impl Visit<'_> for BodyVisitor<'_> {
         self.scopes.restore(saved);
         self.cond_locals = saved_cond;
         self.type_params = saved_types;
+        self.bounds = saved_bounds;
+        self.open_self = saved_open;
         self.self_ty = saved_self;
     }
 
@@ -4520,7 +4717,12 @@ impl Visit<'_> for BodyVisitor<'_> {
         // 호출이 아닌 경로 참조 — filter_map(f) 같은 함수 값 포함.
         // 단일 식별자는 모듈 아이템이면 잡고 지역 변수면 조용히 넘긴다.
         let segs = path_segments(&e.path);
-        match self.resolve_value(&segs) {
+        let resolved = if self.open_dispatch(&segs, EdgeKind::References) {
+            ValueRes::Local
+        } else {
+            self.resolve_value(&segs)
+        };
+        match resolved {
             ValueRes::Item(ids) => self.push_all(ids, EdgeKind::References),
             ValueRes::Local => {}
             ValueRes::Unresolved => {
@@ -4552,6 +4754,33 @@ fn generic_type_parameters(body: &BodyItem<'_>) -> BTreeSet<String> {
         .flat_map(|scope| scope.type_params())
         .map(|param| param.ident.to_string())
         .collect()
+}
+
+/// 본문을 감싸는 제네릭 스코프가 타입 매개변수·연관 타입·`Self`에 적은 bound의 트레이트 경로([`BodyVisitor::bounds`]).
+fn generic_bounds(body: &BodyItem<'_>) -> BTreeMap<String, Vec<Vec<String>>> {
+    let mut out: BTreeMap<String, Vec<Vec<String>>> = BTreeMap::new();
+    let mut add = |bounded: String, bounds: &mut dyn Iterator<Item = &syn::TypeParamBound>| {
+        let paths = bounds.filter_map(|bound| match bound {
+            syn::TypeParamBound::Trait(tr) => Some(path_segments(&tr.path)),
+            _ => None,
+        });
+        out.entry(bounded).or_default().extend(paths);
+    };
+    for scope in &body.generic_scopes {
+        for param in scope.type_params() {
+            add(param.ident.to_string(), &mut param.bounds.iter());
+        }
+        for predicate in scope.where_clause.iter().flat_map(|w| &w.predicates) {
+            if let syn::WherePredicate::Type(p) = predicate {
+                if let syn::Type::Path(ty) = &p.bounded_ty {
+                    if ty.qself.is_none() {
+                        add(path_segments(&ty.path).join("::"), &mut p.bounds.iter());
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// 선언 타입 안 경로의 자리 — [`DeclTypeVisitor`]가 경로마다 적고 [`decl_slot`]이 해석할 자리로 바꾼다.

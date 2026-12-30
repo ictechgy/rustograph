@@ -493,6 +493,9 @@ pub struct ModTree {
     /// 풀리지 않는다. 별칭이 모두 `#[cfg]` 뒤면 그것이 꺼진 빌드의 `y`는 원래 이름의 의존이다([`ExternName::off`]).
     /// [`fill_imports`]가 채운다.
     pub extern_names: BTreeMap<String, BTreeMap<String, ExternName>>,
+    /// 트레이트 정점의 경로 — 메서드 ID `X::m`의 `X`가 트레이트인지 타입인지는 ID만으로 알 수 없다. 제네릭 매개변수로
+    /// 부른 `T::m()`은 트레이트 메서드만 부를 수 있어 고유 메서드를 후보에서 뺀다. [`fill_items`]가 채운다.
+    pub traits: BTreeSet<String>,
 }
 
 /// `extern crate x as y;`가 묶은 이름 하나 — 한 모듈에서 `#[cfg]`로 갈린 같은 이름의 선언을 모은 것이다.
@@ -1859,6 +1862,11 @@ pub fn fill_items(tree: &mut ModTree, path: &str, items: &[&syn::Item]) {
         }
         names.insert(name);
     }
+    tree.traits
+        .extend(items.iter().filter_map(|item| match item {
+            syn::Item::Trait(t) => Some(format!("{path}::{}", t.ident)),
+            _ => None,
+        }));
     let module = tree.modules.get_mut(path).expect("module must exist");
     // 같은 모듈을 두 번 채우면 앞서 채운 선언과 합친다 — 앞서 본 조건 없는 선언이 있는 이름공간은 조건부가 아니다.
     // 앞선 선언은 아이템 표(이름공간별 표)로 본다 — 자식 모듈 표는 `mod` 선언을 훑을 때 미리 채워지므로, 그것을 보면

@@ -3389,3 +3389,210 @@ fn an_impl_for_another_members_type_depends_from_its_own_crate() {
         assert_eq!(to_wire, [("app", false), (owner, true)], "{tag}");
     }
 }
+
+/// 타입 매개변수나 트레이트 기본 구현의 `Self`로 부른 연관 함수는 구현 가운데 하나를 부른다 — 선언과 모든 구현에 추정
+/// 간선을 단다. 구현 안에서만 부르는 함수도 닿는다.
+#[test]
+fn static_calls_through_type_parameters_reach_the_implementations() {
+    let items = r#"
+trait Codec { fn make() -> u8; }
+trait Holds { type Item: Codec; }
+struct A;
+struct T;
+fn helper() -> u8 { 1 }
+impl Codec for A { fn make() -> u8 { helper() } }
+impl Holds for A { type Item = A; }
+impl T { fn make() -> u8 { 9 } }
+impl A { fn make(_n: u8) -> u8 { 8 } }
+"#;
+    for (tag, run, main) in [
+        ("bound", "fn run<T: Codec>() -> u8 { T::make() }", "run::<A>()"),
+        (
+            "where",
+            "fn run<T>() -> u8 where T: Codec { T::make() }",
+            "run::<A>()",
+        ),
+        (
+            "assoc",
+            "fn run<T: Holds>() -> u8 { T::Item::make() }",
+            "run::<A>()",
+        ),
+        (
+            "qualified",
+            "fn run<T: Codec>() -> u8 { <T as Codec>::make() }",
+            "run::<A>()",
+        ),
+        (
+            "qualified-assoc",
+            "fn run<T: Holds>() -> u8 { <<T as Holds>::Item as Codec>::make() }",
+            "run::<A>()",
+        ),
+        ("relative", "fn run<T: Codec>() -> u8 { <T>::make() }", "run::<A>()"),
+        (
+            "value",
+            "fn run<T: Codec>() -> u8 { Some(()).map(|_| 0).map_or_else(T::make, |n| n) }",
+            "run::<A>()",
+        ),
+        (
+            "qualified-value",
+            "fn run<T: Codec>() -> u8 { None.unwrap_or_else(<T as Codec>::make) }",
+            "run::<A>()",
+        ),
+        (
+            "local-fn",
+            "fn run() -> u8 { fn inner<U: Codec>() -> u8 { U::make() } inner::<A>() }",
+            "run()",
+        ),
+        (
+            "macro-tokens",
+            "macro_rules! pick { ($($t:tt)*) => { 1 } }\nfn run<T: Codec>() -> u8 { pick!(a => T::make()) }",
+            "run::<A>()",
+        ),
+        (
+            "impl-param",
+            "struct W<T>(T);\nimpl<T: Codec> W<T> { fn run() -> u8 { T::make() } }",
+            "W::<A>::run()",
+        ),
+    ] {
+        let ws = Workspace::new(
+            &format!("static-dispatch-{tag}"),
+            &[
+                ("Cargo.toml", &manifest("gen")),
+                (
+                    "src/main.rs",
+                    &format!("{items}{run}\nfn main() {{ let _ = {main}; }}\n"),
+                ),
+            ],
+        );
+        let doc = symbols(ws.path());
+        let report = analysis::dead(&doc).unwrap();
+        assert_not_reported(
+            &report,
+            &["gen::A::<Codec>::make", "gen::Codec::make", "gen::helper"],
+        );
+        // 타입 매개변수로는 고유 메서드를 부를 수 없다 — 매개변수와 이름이 같은 구조체의 것도 아니다.
+        assert_reported(&report, &["gen::T::make", "gen::A::make"]);
+        let firm: Vec<&str> = doc
+            .edges
+            .iter()
+            .filter(|e| e.to == "gen::A::<Codec>::make" && e.kind != EdgeKind::Contains)
+            .filter(|e| !e.tentative)
+            .map(|e| e.from.as_str())
+            .collect();
+        assert!(firm.is_empty(), "{tag}: {firm:?}");
+        assert!(
+            doc.limitations.iter().any(|l| l.contains("name fan-out")),
+            "{tag}: {:?}",
+            doc.limitations
+        );
+    }
+}
+
+/// 트레이트 기본 구현과 워크스페이스 밖 타입의 impl 안 `Self::stat()`도 같다. 전에는 "해석하지 못한 경로"로만 셌다.
+#[test]
+fn self_calls_in_default_methods_reach_the_implementations() {
+    let ws = Workspace::new(
+        "self-dispatch",
+        &[
+            ("Cargo.toml", &manifest("gen")),
+            (
+                "src/main.rs",
+                r#"
+trait Fac { fn stat() -> u8; fn go(&self) -> u8 { Self::stat() } }
+struct F;
+fn only_in_stat() -> u8 { 1 }
+impl Fac for F { fn stat() -> u8 { only_in_stat() } }
+trait Ext { fn base() -> u8 { ext_base() } fn call(&self) -> u8; }
+fn ext_base() -> u8 { 2 }
+impl Ext for u8 { fn call(&self) -> u8 { Self::base() } }
+struct Idle;
+impl Idle { fn stat() -> u8 { 3 } }
+fn main() { let _ = (F.go(), 1u8.call()); let _ = Idle; }
+"#,
+            ),
+        ],
+    );
+    let doc = symbols(ws.path());
+    let report = analysis::dead(&doc).unwrap();
+    assert_eq!(unreachable_ids(&report), ["gen::Idle::stat"]);
+    // 하나는 `impl Ext for u8`의 `u8`이다 — `Self::..` 호출은 이제 미해석으로 세지 않는다.
+    assert!(
+        doc.limitations
+            .iter()
+            .any(|l| l.starts_with("1 path references could not be resolved")),
+        "{:?}",
+        doc.limitations
+    );
+}
+
+/// bound가 워크스페이스 트레이트로 풀리면 그 트레이트의 구현만 후보다. 메서드가 bound의 supertrait 것이면 어느
+/// 트레이트인지 몰라 같은 이름 전부가 후보다.
+#[test]
+fn a_resolved_bound_narrows_static_dispatch_to_its_trait() {
+    let ws = Workspace::new(
+        "static-narrow",
+        &[
+            ("Cargo.toml", &manifest("gen")),
+            (
+                "src/main.rs",
+                r#"
+mod left { pub trait Left { fn make() -> u8; } }
+mod right { pub trait Right { fn make() -> u8; fn other() -> u8; } }
+use left::Left as Aliased;
+struct A;
+struct B;
+fn from_left() -> u8 { 1 }
+fn from_right() -> u8 { 2 }
+impl left::Left for A { fn make() -> u8 { from_left() } }
+impl Aliased for B { fn make() -> u8 { from_left() } }
+impl right::Right for A { fn make() -> u8 { from_right() } fn other() -> u8 { 3 } }
+fn run<T: Aliased>() -> u8 { T::make() }
+trait Sub: right::Right {}
+impl Sub for A {}
+fn sub<T: Sub>() -> u8 { T::other() }
+fn main() { let _ = (run::<A>(), run::<B>(), sub::<A>()); }
+"#,
+            ),
+        ],
+    );
+    let doc = symbols(ws.path());
+    let report = analysis::dead(&doc).unwrap();
+    assert_eq!(
+        unreachable_ids(&report),
+        [
+            "gen::A::<Right>::make",
+            "gen::from_right",
+            "gen::right::Right::make"
+        ]
+    );
+}
+
+/// 이을 워크스페이스 메서드가 없는 `T::default()`·`T::MAX`는 간선도 팬아웃 셈도 만들지 않는다.
+#[test]
+fn static_calls_without_a_workspace_candidate_add_nothing() {
+    let ws = Workspace::new(
+        "static-external",
+        &[
+            ("Cargo.toml", &manifest("gen")),
+            (
+                "src/main.rs",
+                r#"
+trait Lim { const MAX: u8; }
+impl Lim for u8 { const MAX: u8 = 3; }
+struct S;
+impl S { fn default() -> u8 { 1 } }
+fn run<T: Default + Lim>() -> (T, u8) { (T::default(), T::MAX) }
+fn main() { let _ = run::<u8>(); let _ = S; }
+"#,
+            ),
+        ],
+    );
+    let doc = symbols(ws.path());
+    let report = analysis::dead(&doc).unwrap();
+    assert_eq!(unreachable_ids(&report), ["gen::S::default"]);
+    assert!(
+        !doc.limitations.iter().any(|l| l.contains("name fan-out")),
+        "{:?}",
+        doc.limitations
+    );
+}
