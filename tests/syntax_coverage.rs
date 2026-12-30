@@ -3014,3 +3014,87 @@ fn main() { n::go(); }
         "{counted:?}"
     );
 }
+
+/// `from`이 부르는 정점 — 정렬한 확정 call 간선의 대상이다.
+fn firm_calls(doc: &Document, from: &str) -> Vec<String> {
+    let mut found: Vec<String> = doc
+        .edges
+        .iter()
+        .filter(|e| e.from == from && e.kind == EdgeKind::Call && !e.tentative)
+        .map(|e| e.to.clone())
+        .collect();
+    found.sort();
+    found
+}
+
+/// 블록 안 `extern crate dep`의 `dep`은 모듈에 같은 이름의 `mod dep`이 있어도 외부 크레이트다 — 이름을 바꾸든, 그대로
+/// 두든, 그 이름에서 다시 `use`하든 같다. 블록의 일반 `use dep as x;`는 그대로 모듈이다.
+#[test]
+fn a_block_extern_crate_is_not_a_module_of_the_same_name() {
+    let ws = Workspace::new(
+        "block-extern",
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers=['app','dep']\nresolver='2'\n",
+            ),
+            (
+                "app/Cargo.toml",
+                "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ndep={path='../dep'}\n",
+            ),
+            (
+                "app/src/main.rs",
+                r#"
+mod dep { pub fn ping() {} }
+fn renamed() { extern crate dep as ext; ext::ping(); }
+fn plain() { extern crate dep; dep::ping(); }
+fn imported() { extern crate dep as ext; use ext::ping; ping(); }
+fn nested() { extern crate dep as ext; { use ext::sub; sub::pong(); } }
+fn own() { extern crate self as me; me::dep::ping(); }
+fn module() { use dep as local; local::ping(); }
+fn main() { renamed(); plain(); imported(); nested(); own(); module(); }
+"#,
+            ),
+            (
+                "dep/Cargo.toml",
+                "[package]\nname='dep'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            (
+                "dep/src/lib.rs",
+                "pub fn ping() {}\npub mod sub { pub fn pong() {} }\n",
+            ),
+        ],
+    );
+    let doc = symbols(ws.path());
+    for (from, to) in [
+        ("renamed", "dep::ping"),
+        ("plain", "dep::ping"),
+        ("imported", "dep::ping"),
+        ("nested", "dep::sub::pong"),
+        ("own", "app::dep::ping"),
+        ("module", "app::dep::ping"),
+    ] {
+        assert_eq!(firm_calls(&doc, &format!("app::{from}")), [to], "{from}");
+    }
+    assert_eq!(unused_deps(&ws, "."), Vec::<String>::new());
+}
+
+/// 워크스페이스 밖 의존도 같다 — 안을 볼 수 없는 크레이트의 호출이 같은 이름의 모듈로 가지 않고, 그 의존은 쓰인
+/// 것이다.
+#[test]
+fn a_block_extern_crate_uses_an_external_dependency() {
+    let ws = with_deps(
+        "block-extern-outside",
+        &[("dep", "pub fn ping() {}\n"), ("idle", "")],
+        "mod dep { pub fn ping() {} }\nfn main() { extern crate dep as ext; ext::ping(); }\n",
+    );
+    let doc = symbols(&ws.path().join("app"));
+    assert!(!has_edge(
+        &doc,
+        "app::main",
+        "app::dep::ping",
+        EdgeKind::Call
+    ));
+    assert_reported(&analysis::dead(&doc).unwrap(), &["app::dep::ping"]);
+    assert_eq!(unused_deps(&ws, "app"), ["idle"]);
+}

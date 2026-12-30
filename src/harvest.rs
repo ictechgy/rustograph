@@ -9,6 +9,7 @@ use crate::fanout::{self, Fanned};
 use crate::graph::{Edge, EdgeKind, Kind, Vertex};
 use crate::modtree::{
     cfg_contradicts, cfg_of, crate_of, with_import_cfg, DepCrates, ModTree, Ns, Resolved,
+    EXTERN_ROOT,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -3990,15 +3991,16 @@ impl BlockItems {
         }
     }
 
-    /// 블록 안 `extern crate x as y;` — `use x as y;`처럼 `y`를 묶고 그 크레이트를 쓴 증거를 남긴다.
+    /// 블록 안 `extern crate x as y;` — `use x as y;`처럼 `y`를 묶고 그 크레이트를 쓴 증거를 남긴다. `x`는 늘 외부
+    /// 크레이트 이름이라([`EXTERN_ROOT`]) 모듈에 같은 이름의 `mod x`가 있어도 그것이 아니다.
     fn add_extern_crate(&mut self, x: &syn::ItemExternCrate) {
         let name = x.ident.to_string();
         let import = BlockUse {
-            path: vec![if name == "self" {
-                "crate".to_string()
+            path: if name == "self" {
+                vec!["crate".to_string()]
             } else {
-                name.clone()
-            }],
+                vec![EXTERN_ROOT.to_string(), name.clone()]
+            },
             cfg: cfg_of(&x.attrs),
             settled: true,
             glob: false,

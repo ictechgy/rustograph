@@ -505,6 +505,11 @@ pub struct ExternName {
     pub off: Option<String>,
 }
 
+/// 경로의 첫 세그먼트로 두면 그다음 이름을 모듈의 이름이 아니라 외부 크레이트 이름으로 찾는 표지 —
+/// `extern crate dep as ext;`의 `dep`은 같은 이름의 `mod dep`이 있어도 외부 크레이트다. 식별자가 될 수 없는 글자라
+/// 소스의 경로와 겹치지 않는다.
+pub(crate) const EXTERN_ROOT: &str = "::";
+
 /// 모듈 경로 깊이(세그먼트 수) 상한이다. 순환은 조상 파일 검사가 끊지만, 그 검사를
 /// 비껴가는 입력(정규화되지 않는 경로 등)에도 트리 확장이 끝나도록 둔 보조 상한이다.
 /// 실제 크레이트의 모듈 중첩(수십 단계 미만)보다 넉넉하게 잡은 판단값이다.
@@ -694,8 +699,9 @@ impl ModTree {
         dep_crates: &DepCrates,
         targets: impl IntoIterator<Item = &'t str>,
     ) -> Option<String> {
-        let (first, rest) = segs.split_first()?;
-        if rest.is_empty() || matches!(first.as_str(), "crate" | "self" | "super" | "Self") {
+        // 외부 크레이트에서 시작하는 경로의 크레이트 이름은 표지 다음 세그먼트다.
+        let head = 1 + usize::from(segs.first().is_some_and(|first| first == EXTERN_ROOT));
+        if segs.len() <= head || matches!(segs[0].as_str(), "crate" | "self" | "super" | "Self") {
             return None;
         }
         let own = crate_of(from);
@@ -709,12 +715,7 @@ impl ModTree {
             return None;
         }
         let head = self
-            .resolve_all_scoped(
-                from,
-                std::slice::from_ref(first),
-                dep_crates,
-                Some(Ns::Type),
-            )
+            .resolve_all_scoped(from, &segs[..head], dep_crates, Some(Ns::Type))
             .into_iter()
             .map(|head| head.target)
             .find(|head| !head.contains("::") && *head != own && self.modules.contains_key(head))?;
@@ -757,6 +758,13 @@ impl ModTree {
         // 첫 이름이 `#[cfg]`로 꺼질 수 있는 `extern crate` 별칭이면 꺼진 빌드의 조건.
         let mut original = None;
         let starts: Vec<Resolved> = match first.as_str() {
+            EXTERN_ROOT => {
+                let mut out = Vec::new();
+                if let Some(name) = segs.get(1) {
+                    self.walk_extern(from, name, &segs[2..], dep_crates, want, &mut out);
+                }
+                return merge_routes(out);
+            }
             "crate" => vec![Resolved::plain(crate_of(from))],
             "self" => vec![Resolved::plain(from.to_string())],
             "super" => {
