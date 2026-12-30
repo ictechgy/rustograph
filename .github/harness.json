@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "repo": "rustograph",
+  "conformanceRepo": "rustograph",
+  "tiers": {
+    "0": [
+      "**/*.md",
+      "docs/**",
+      "doc/**",
+      "LICENSE"
+    ],
+    "2": [
+      "conformance/**",
+      "fixtures/isthmus_conformance/**",
+      "**/conformance.lock",
+      "conformance.lock",
+      ".github/harness.json",
+      ".github/workflows/graph-harness.yml"
+    ]
+  }
+}
