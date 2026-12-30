@@ -1532,3 +1532,58 @@ pub fn shared(c: &Client) {
         assert!(has(&r, name, "GET", &format!("/{name}"), "root"), "{r:#?}");
     }
 }
+
+/// 읽기 전용 매크로는 이름이 아니라 출처로 믿는다 — 워크스페이스가 같은 이름으로 정의한 매크로, 모르는 크레이트의
+/// 매크로, `log`라는 이름의 모듈을 거친 매크로는 URL을 바꿀 수 있다. `&u`로 넘겨도 `(&$s:ident)` 매처는 `u`를 바꾼다.
+#[test]
+fn reading_macros_are_trusted_by_origin_not_by_name() {
+    let send = |name: &str, call: &str| {
+        format!(
+            "pub fn {name}(c: &Client) {{ let mut u = String::from(\"https://h.test/{name}\"); {call}; \
+             c.get(&u).send(); }}\n"
+        )
+    };
+    let c = Crate::new(
+        "macro-origin",
+        &[
+            "use reqwest::Client;\nuse tokio::join;\nuse tracing as t;\n\
+             macro_rules! info { ($s:ident) => { $s.push_str(\"/y\") }; }\n\
+             macro_rules! writeln { ($a:expr, $s:ident) => { $s.push_str(\"/y\") }; }\n\
+             macro_rules! by_ref { (&$s:ident) => { $s.push_str(\"/y\") }; }\n\
+             mod other { use mylib::warn; "
+                .to_string(),
+            send("foreign", "warn!(u)").replace("&Client", "&reqwest::Client"),
+            "}\n".to_string(),
+            send("local", "info!(u)"),
+            send("local_write", "writeln!(1, u)"),
+            send("reference", "by_ref!(&u)"),
+            send(
+                "nested",
+                "macro_rules! event { ($s:ident) => { $s.clear() }; } event!(u)",
+            ),
+            send("unknown_path", "mylib::debug!(u)"),
+            send("unsourced", "json!(u)"),
+            send("std", "println!(\"{}\", u)"),
+            send("qualified", "tracing::info!(\"{}\", u)"),
+            send("aliased", "t::warn!(\"{}\", u)"),
+            send("imported", "join!(async { u.len() })"),
+        ]
+        .concat(),
+    );
+    let r = rows(&c.doc(None));
+    for name in [
+        "foreign",
+        "local",
+        "local_write",
+        "reference",
+        "nested",
+        "unknown_path",
+        "unsourced",
+    ] {
+        assert!(no_root(&r, name), "{name}: {r:#?}");
+        assert!(!of(&r, name).is_empty(), "{name}: {r:#?}");
+    }
+    for name in ["std", "qualified", "aliased", "imported"] {
+        assert!(has(&r, name, "GET", &format!("/{name}"), "root"), "{r:#?}");
+    }
+}

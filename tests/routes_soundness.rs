@@ -2069,3 +2069,69 @@ pub fn serve() {{ actix_web::HttpServer::new(|| App::new().configure(conf)); }}
     has(&plain, "GET /a root strict app::h");
     assert_eq!(plain["limitations"], serde_json::json!([]));
 }
+
+/// 라우터를 받은 매크로가 읽기 전용 이름을 달았어도, 워크스페이스가 정의했거나 출처를 모르면 등록을 놓쳤을 수 있다고
+/// 알린다. 실제 `log`·`tracing` 매크로와 std 매크로는 한계를 만들지 않는다.
+#[test]
+fn a_local_macro_named_like_a_logger_is_not_trusted() {
+    let axum_src = |head: &str, body: &str| {
+        format!(
+            r#"use axum::{{routing::get, Router}};
+{head}
+async fn h() {{}}
+pub async fn run(l: L) {{
+    let mut r: Router = Router::new().route("/a", get(h));
+    {body}
+    axum::serve(l, r).await;
+}}
+"#
+        )
+    };
+    let hiding = |name: &str| {
+        format!("macro_rules! {name} {{ ($r:ident) => {{ $r = $r.route(\"/hid\", get(h)); }}; }}")
+    };
+    for (tag, head, body) in [
+        ("log", hiding("log"), "log!(r);"),
+        ("println", hiding("println"), "println!(r);"),
+        ("select", hiding("select"), "select!(r);"),
+        ("import", "use mylib::info;".to_string(), "info!(r);"),
+        ("path", "mod log {}".to_string(), "log::info!(r);"),
+    ] {
+        let doc = axum(&format!("originserver{tag}"), &axum_src(&head, body));
+        has(&doc, "GET /a root strict app::h");
+        limited(&doc, "route-coverage: a macro at");
+    }
+    for (tag, head, body) in [
+        ("log", "", "log::info!(\"{:?}\", r);"),
+        ("use", "use tracing::info;", "info!(\"{:?}\", r);"),
+        ("glob", "use tracing::*;", "debug!(\"{:?}\", r);"),
+        // 같은 이름의 지역 정의가 있어도 크레이트 경로로 부른 매크로는 그 크레이트의 것이다.
+        ("both", &hiding("info"), "tracing::info!(\"{:?}\", r);"),
+    ] {
+        let doc = axum(&format!("originplain{tag}"), &axum_src(head, body));
+        has(&doc, "GET /a root strict app::h");
+        assert_eq!(doc["limitations"], serde_json::json!([]), "{tag}");
+    }
+
+    let hidden = actix(
+        "originactix",
+        &format!(
+            r#"{ACTIX_HEAD}
+macro_rules! info {{ ($c:ident) => {{ $c.route("/hid", web::get().to(h)); }}; }}
+fn conf(c: &mut web::ServiceConfig) {{
+    c.route("/a", web::get().to(h));
+    info!(c);
+}}
+pub fn serve() {{ actix_web::HttpServer::new(|| App::new().configure(conf)); }}
+"#
+        ),
+    );
+    has(&hidden, "GET /a root strict app::h");
+    assert!(
+        hidden["limitations"]
+            .to_string()
+            .contains("a macro the analyzer does not expand"),
+        "{:#?}",
+        hidden["limitations"]
+    );
+}

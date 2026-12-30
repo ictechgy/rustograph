@@ -19,6 +19,7 @@ use super::common::{
     Imports, JPath, Loc, Output, PathArg, ScopeSpec, Trailing,
 };
 use super::flow::{self, Flow, Region};
+use super::macros::MacroKind;
 use super::pattern::parse_actix;
 use super::scope::{Looked, Scopes, Slot};
 use super::template::{render, Seg};
@@ -606,6 +607,10 @@ impl Flow for Eval<'_> {
             what: "a conditional or repeated registration".to_string(),
         }));
         Some(Val::Scope(Rc::new(out)))
+    }
+
+    fn macro_kind(&self, m: &syn::Macro) -> MacroKind {
+        self.ctx.macro_kind(&self.cur.module, m)
     }
 
     fn opaque_macro(&mut self, m: &syn::Macro) {

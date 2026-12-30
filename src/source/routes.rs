@@ -19,6 +19,7 @@ pub mod client;
 mod common;
 pub mod compose;
 mod flow;
+mod macros;
 mod pattern;
 mod scope;
 pub mod template;

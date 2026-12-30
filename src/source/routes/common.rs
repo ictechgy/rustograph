@@ -4,6 +4,7 @@
 //! 조립(템플릿 렌더링·usr·위치·스코프 검증)은 상위 모듈이 한 곳에서 한다 — 두
 //! 프레임워크가 계약 규칙을 따로 구현하면 갈라진다.
 
+use super::macros::{MacroKind, MacroOrigins};
 use super::scope::{Looked, Scopes, Slot};
 use super::template::{render, Seg};
 use crate::source::schema::{utf8_column, BridgeLocation};
@@ -166,6 +167,7 @@ pub(super) struct Ctx<'a> {
     sources: RefCell<BTreeMap<PathBuf, Option<String>>>,
     owners: BTreeMap<PathBuf, OwnerIndex>,
     consts: BTreeMap<String, ConstDef>,
+    macros: MacroOrigins,
 }
 
 /// 파일 하나의 정점 범위 색인 — 바이트 자리를 감싸는 가장 안쪽 정점을 이진 탐색과 조상 사슬로 찾는다.
@@ -314,9 +316,21 @@ impl<'a> Ctx<'a> {
             sources: RefCell::new(BTreeMap::new()),
             owners,
             consts: BTreeMap::new(),
+            macros: MacroOrigins::default(),
         };
         ctx.consts = collect_consts(parts);
+        let modules = parts.tree.modules.keys();
+        let modules: Vec<&str> = modules
+            .filter(|module| !ctx.module_is_test(module))
+            .map(String::as_str)
+            .collect();
+        ctx.macros = MacroOrigins::of(parts, &modules);
         ctx
+    }
+
+    /// 모듈 `module`에서 부른 매크로를 어떻게 읽을 것인가 — 이름과 그 출처를 본다([`MacroOrigins::kind`]).
+    pub fn macro_kind(&self, module: &str, m: &syn::Macro) -> MacroKind {
+        self.macros.kind(module, m)
     }
 
     /// 크레이트(루트 모듈 이름)의 테스트가 아닌 모듈 경로들이다.
@@ -927,6 +941,19 @@ impl Imports {
         for name in bound.names.into_keys() {
             self.names.insert(name, None);
         }
+    }
+
+    /// `use` 선언 하나가 묶는 (이름, 경로) 목록과 글롭 접두사 목록.
+    pub fn bound_by(u: &syn::ItemUse) -> (Vec<(String, Vec<String>)>, Vec<Vec<String>>) {
+        let mut bound = Imports::default();
+        bound.collect(&u.tree, &mut Vec::new());
+        let names = bound.names.into_iter();
+        (
+            names
+                .filter_map(|(name, full)| Some((name, full?)))
+                .collect(),
+            bound.globs,
+        )
     }
 
     fn bind(&mut self, local: String, full: Vec<String>) {

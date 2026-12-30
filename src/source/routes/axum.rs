@@ -17,6 +17,7 @@ use super::common::{
     Output, PathArg, ScopeSpec, Trailing,
 };
 use super::flow::{self, Flow, Region};
+use super::macros::MacroKind;
 use super::scope::{Looked, Scopes, Slot};
 use super::template::{normalize_uri_path, render, template_problem, Seg};
 use crate::harvest::path_segments;
@@ -547,6 +548,10 @@ impl Flow for Eval<'_> {
             return Some(Val::Method(out));
         }
         None
+    }
+
+    fn macro_kind(&self, m: &syn::Macro) -> MacroKind {
+        self.ctx.macro_kind(&self.cur.module, m)
     }
 
     fn opaque_macro(&mut self, m: &syn::Macro) {
