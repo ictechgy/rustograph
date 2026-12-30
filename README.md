@@ -266,7 +266,13 @@ Vertices: `crate`, `module`, `struct`, `enum`, `trait`, `union`, `typealias`,
     symbol-level use of the const, though: with
     `struct Holder<const N: usize = DEF>`, `const DEF: usize = make();` and a
     `const fn make` whose body names `Holder`, the uses loop back and
-    `cycles --level symbol` reports `DEF -> Holder -> make`.
+    `cycles --level symbol` reports `DEF -> Holder -> make`. What a trait
+    declaration names (supertraits, generic bounds, the bounds and defaults of
+    its associated types) is not a use by running code, so symbol level leaves
+    those edges out: `trait Node: AsRef<Tree<Self>>` with
+    `struct Tree<N: Node>` is no symbol-level cycle. They carry
+    `declaration: true` in a symbol-level document. The initializer of a
+    trait's associated const is code, and its edges still count.
 - `Self` in an impl body or signature resolves to the impl's self type.
   `<T as Tr>::m()` calls `T`'s impl method, `<T>::m()` and an associated
   function passed as a value (`.map(T::new)`) reach `T`'s same-name method.
@@ -343,6 +349,12 @@ Vertices: `crate`, `module`, `struct`, `enum`, `trait`, `union`, `typealias`,
   under that import's condition, as `implements` edges do. A module is a
   retention root only under `--retain-public` (a `pub mod`); then the
   module-owned edges widen `dead` too. `limitations` counts such impl blocks.
+- What an impl declares outside its methods (associated types and consts,
+  header bounds) belongs to its self type. When that type lives in another
+  crate (`impl Has for model::S`), the firm edges belong to the module that
+  declares the impl, so `deps` charges the crate that wrote it, and the type
+  gets `tentative` copies. Edges a type owns this way also carry the `#[cfg]`
+  of the impl's modules: an impl in `#[cfg(any())] mod off` is no evidence.
 - Name fan-out: a method call `x.m()` whose receiver type is unknown gets
   `tentative` call edges to the same-name workspace methods it could reach.
   Inherent (`T::m`) and trait-declared (`Tr::m`) methods come only
@@ -363,6 +375,12 @@ Vertices: `crate`, `module`, `struct`, `enum`, `trait`, `union`, `typealias`,
   adds at most 4,194,304 fan-out edges (about 1 GB of memory); calls that
   would pass that total are counted the same way. Without a
   resolve graph from `cargo metadata`, fan-out is not narrowed.
+- A static call through a type parameter (`T::make()`, `T::Item::make()`,
+  `<T as Codec>::make()`, or `.map(T::make)` as a value), and `Self::make()`
+  in a trait's default method, fan out the same way under the same limits. The
+  candidates are trait methods only, since a type parameter cannot reach an
+  inherent one. When a bound names a workspace trait that declares the method,
+  only that trait's declaration and impls are candidates.
 - Levels are projections: the symbol graph is the source of truth; shallower
   levels fold edges onto owning modules/crates.
 - `signature` edges record types leaked through a function's public
@@ -542,8 +560,10 @@ unqualified name that is a CTE of the same `;`-separated statement
 rule is statement-wide, so `WITH users AS (SELECT * FROM users …)` also
 drops the real `users` its body reads), and the operand of
 `IS [NOT] DISTINCT FROM`. In `COPY t FROM STDIN` the relation is `t`, not the
-data source after `FROM`/`TO`. PostgreSQL dollar quotes (`$tag$ … $tag$`) are
-strings, except a `DO` block or function body, whose statements are read.
+data source after `FROM`/`TO`; `COPY INTO 's3://…' FROM t` unloads `t`.
+PostgreSQL dollar quotes (`$tag$ … $tag$`) are strings, except a `DO` block, a
+function body, or the text `EXECUTE` runs, whose statements are read. A skipped
+quote that looks like SQL is counted in `unjoined-dynamic-relations:`.
 
 Each fact carries `symbol: {qualifiedName, usr}` where `usr` is the id of
 the enclosing graph vertex — the same id `impact`/`reach` use, so isthmus

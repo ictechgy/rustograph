@@ -851,6 +851,9 @@ pub(super) fn path_arg<V: Clone>(
     PathArg::Dyn(loc)
 }
 
+/// `use`가 묶은 이름과 그 이름이 가리키는 경로.
+pub type BoundName = (String, Vec<String>);
+
 /// 이름 해석 전에 `use`로 들여온 이름을 원래 경로로 펼친다.
 ///
 /// 모듈 트리의 import 표는 워크스페이스 안만 해석하므로 외부 크레이트(axum·
@@ -944,7 +947,7 @@ impl Imports {
     }
 
     /// `use` 선언 하나가 묶는 (이름, 경로) 목록과 글롭 접두사 목록.
-    pub fn bound_by(u: &syn::ItemUse) -> (Vec<(String, Vec<String>)>, Vec<Vec<String>>) {
+    pub fn bound_by(u: &syn::ItemUse) -> (Vec<BoundName>, Vec<Vec<String>>) {
         let mut bound = Imports::default();
         bound.collect(&u.tree, &mut Vec::new());
         let names = bound.names.into_iter();
