@@ -311,6 +311,9 @@ pub(crate) fn decls_with_markers<'a>(
         let generated = is_generated_file(file);
         for item in items.iter() {
             let first_vertex = out.vertices.len();
+            // 선언 전체의 범위는 아이템마다 한 번만 구한다([`declared_range`]).
+            let range = std::cell::OnceCell::new();
+            let item_range = || range.get_or_init(|| declared_range(item)).clone();
             let own_cfg = cfg_of(attrs_of(item));
             if own_cfg.is_some() {
                 harvest.cfg_items += 1;
@@ -388,7 +391,14 @@ pub(crate) fn decls_with_markers<'a>(
                     // 제네릭 매개변수의 bound·기본값과 where 절(`struct D<const N: usize = DEF>`의 `DEF`,
                     // `where T: OnlyWhere`)도 그 타입이 이름 붙이는 것이다 — 별칭과 같은 규칙이고 enum·union도 같다.
                     // 모으지 않으면 그 자리에서만 이름 붙는 상수·트레이트가 rustc 경고 없이 unreachable이었다.
-                    let owner = DeclOwner::new(&id, module_path, &s.ident, &s.generics, file, item);
+                    let owner = DeclOwner::new(
+                        &id,
+                        module_path,
+                        &s.ident,
+                        &s.generics,
+                        file,
+                        item_range().start,
+                    );
                     owner.push_fields(fields_with_cfg(&s.fields, &cfg), &mut out.decl_refs);
                     owner.push_generics(&s.generics, &cfg, &mut out.decl_refs);
                 }
@@ -396,7 +406,14 @@ pub(crate) fn decls_with_markers<'a>(
                     let id = format!("{module_path}::{}", e.ident);
                     out.vertices
                         .push(v(id.clone(), Kind::Enum, is_pub(&e.vis), false));
-                    let owner = DeclOwner::new(&id, module_path, &e.ident, &e.generics, file, item);
+                    let owner = DeclOwner::new(
+                        &id,
+                        module_path,
+                        &e.ident,
+                        &e.generics,
+                        file,
+                        item_range().start,
+                    );
                     owner.push_generics(&e.generics, &cfg, &mut out.decl_refs);
                     for variant in &e.variants {
                         let variant_cfg = match cfg_of(&variant.attrs) {
@@ -421,7 +438,7 @@ pub(crate) fn decls_with_markers<'a>(
                                 signature_surface: Vec::new(),
                                 cfg: variant_cfg,
                                 file: file.to_path_buf(),
-                                range: item.span().byte_range(),
+                                range: item_range(),
                             });
                         }
                     }
@@ -438,8 +455,14 @@ pub(crate) fn decls_with_markers<'a>(
                     // bound와 같은 규칙이다. 모으지 않으면 `trait Repo: crate::infra::Store`의 의존이 규칙에서
                     // 사라지고 supertrait로만 쓰는 크레이트가 unused였다.
                     let trait_id = format!("{module_path}::{}", t.ident);
-                    let owner =
-                        DeclOwner::new(&trait_id, module_path, &t.ident, &t.generics, file, item);
+                    let owner = DeclOwner::new(
+                        &trait_id,
+                        module_path,
+                        &t.ident,
+                        &t.generics,
+                        file,
+                        item_range().start,
+                    );
                     owner.push_generics(&t.generics, &cfg, &mut out.decl_refs);
                     owner.push_bounds(&t.supertraits, &cfg, &mut out.decl_refs);
                     // 트레이트 기본 메서드는 트레이트 소유 메서드 정점이다.
@@ -452,7 +475,7 @@ pub(crate) fn decls_with_markers<'a>(
                                 vec![t.ident.to_string()],
                                 &[&t.generics, &ty.generics],
                                 file,
-                                item.span().byte_range().start,
+                                item_range().start,
                             );
                             owner.push_generics(&ty.generics, &own, &mut out.decl_refs);
                             owner.push_bounds(&ty.bounds, &own, &mut out.decl_refs);
@@ -499,7 +522,7 @@ pub(crate) fn decls_with_markers<'a>(
                             identities.note(&vertex, file, m.span().byte_range().start);
                             identities.note_member(
                                 &format!("{module_path}::{}", t.ident),
-                                t.span().byte_range().start,
+                                item_range().start,
                                 &vertex,
                                 file,
                                 m.span().byte_range().start,
@@ -540,7 +563,14 @@ pub(crate) fn decls_with_markers<'a>(
                     let id = format!("{module_path}::{}", u.ident);
                     out.vertices
                         .push(v(id.clone(), Kind::Union, is_pub(&u.vis), false));
-                    let owner = DeclOwner::new(&id, module_path, &u.ident, &u.generics, file, item);
+                    let owner = DeclOwner::new(
+                        &id,
+                        module_path,
+                        &u.ident,
+                        &u.generics,
+                        file,
+                        item_range().start,
+                    );
                     let fields = u.fields.named.iter().map(|f| (&f.ty, field_cfg(f, &cfg)));
                     owner.push_fields(fields.collect(), &mut out.decl_refs);
                     owner.push_generics(&u.generics, &cfg, &mut out.decl_refs);
@@ -554,7 +584,14 @@ pub(crate) fn decls_with_markers<'a>(
                     // 경고하지 않는다), 별칭이 다른 모듈의 타입을 가리키는 의존이 규칙·순환에서 사라졌다.
                     // 제네릭 매개변수의 bound·기본값과 where 절(`type Result<T, E = Error> = ..`의 `Error`)도 그 별칭이
                     // 이름 붙이는 것이다 — rustc는 그 이름을 쓰인 것으로 본다.
-                    let owner = DeclOwner::new(&id, module_path, &t.ident, &t.generics, file, item);
+                    let owner = DeclOwner::new(
+                        &id,
+                        module_path,
+                        &t.ident,
+                        &t.generics,
+                        file,
+                        item_range().start,
+                    );
                     owner.push_fields(vec![(&*t.ty, cfg.clone())], &mut out.decl_refs);
                     owner.push_generics(&t.generics, &cfg, &mut out.decl_refs);
                 }
@@ -648,7 +685,7 @@ pub(crate) fn decls_with_markers<'a>(
                                     root_fallback: true,
                                     leading_colon: false,
                                     file: file.clone(),
-                                    start: item.span().byte_range().start,
+                                    start: item_range().start,
                                 });
                             }
                         }
@@ -697,7 +734,7 @@ pub(crate) fn decls_with_markers<'a>(
                 // 기본 구현 없는 같은 이름의 cfg 메서드도 각자의 실제 범위를 쓴다.
                 // 위에서 등록한 메서드를 이름으로 다시 찾으면 첫 선언으로 합쳐진다.
                 if !(matches!(item, syn::Item::Trait(_)) && vertex.kind == Kind::Method) {
-                    identities.note(vertex, file, item.span().byte_range().start);
+                    identities.note(vertex, file, item_range().start);
                 }
             }
             // 본문 없는 소유 아이템의 범위 — 필드 어트리뷰트 같은 선언 수준
@@ -718,7 +755,7 @@ pub(crate) fn decls_with_markers<'a>(
                     out.owner_spans.push(OwnerSpan {
                         id: format!("{module_path}::{ident}"),
                         file: file.clone(),
-                        range: item.span().byte_range(),
+                        range: item_range(),
                     });
                 }
             }
@@ -754,14 +791,25 @@ pub(crate) fn decls_with_markers<'a>(
                     });
                 }
             }
-            identities.note_attrs(
-                &out.attr_refs[first_attr..],
-                file,
-                item.span().byte_range().start,
-            );
+            identities.note_attrs(&out.attr_refs[first_attr..], file, item_range().start);
         }
     }
     out
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`declared_range`]를 부른 횟수 — 판별값·연관 타입·매크로 경로마다 선언 전체를 다시 훑지 않는지 단위 테스트가
+    /// 센다(테스트 스레드마다 따로).
+    static DECLARED_RANGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// 아이템이 파일에서 차지하는 바이트 범위(속성 포함). 아이템의 토큰을 모두 다시 만들어 재는 계산이라 비용이 선언
+/// 크기에 비례한다 — 배리언트나 트레이트 아이템마다 부르면 선언 하나의 수확이 제곱이 된다.
+fn declared_range(item: &syn::Item) -> std::ops::Range<usize> {
+    #[cfg(test)]
+    DECLARED_RANGES.with(|count| count.set(count.get() + 1));
+    item.span().byte_range()
 }
 
 /// impl 블록들을 정점·간선으로 변환한다(1패스 후속).
@@ -1357,9 +1405,10 @@ pub(crate) fn decl_edges_within(
     let mut seen = BTreeSet::new();
     let mut edges = Vec::new();
     let mut names = MacroNames::default();
+    let mut fanned = BTreeSet::new();
     for r in refs {
         if r.slot == DeclSlot::Method {
-            macro_method_edges(r, method_index, harvest, &mut edges);
+            macro_method_edges(r, method_index, &mut fanned, harvest, &mut edges);
             continue;
         }
         // 이름공간은 경로의 자리가 정한다([`DeclSlot`]). `#[cfg]`로 갈린 대안 임포트를 지나면 대안마다 간선이고,
@@ -1487,20 +1536,28 @@ fn resolve_decl_path(
 }
 
 /// `macro_rules!` 본문의 메서드 호출 `.m(..)` — 수신자를 모르니 같은 이름 메서드 전부로 추정 간선을 단다. 상한과
-/// 총량 예산은 본문의 이름 팬아웃과 같다.
-fn macro_method_edges(
-    r: &DeclRef,
+/// 총량 예산은 본문의 이름 팬아웃과 같다. `fanned`는 이미 펼친 (소유자, 이름, 조건)이다 — 같은 간선이 되는 호출은
+/// 세기만 한다. 다시 펼치면 예산을 헛되이 써 뒤의 다른 메서드 호출이 간선을 잃는다(본문의 이름 팬아웃과 같은 규칙).
+fn macro_method_edges<'r>(
+    r: &'r DeclRef,
     method_index: &BTreeMap<String, Vec<String>>,
+    fanned: &mut BTreeSet<(&'r str, &'r str, &'r Option<String>)>,
     harvest: &mut Harvest,
     edges: &mut Vec<Edge>,
 ) {
-    let Some((name, ids)) = r.path.first().and_then(|n| method_index.get_key_value(n)) else {
+    let Some((name, ids)) = r.path.first().and_then(|n| Some((n, method_index.get(n)?))) else {
         return;
     };
+    let call = (r.owner.as_str(), name.as_str(), &r.cfg);
+    if fanned.contains(&call) {
+        harvest.fanned_method_calls += 1;
+        return;
+    }
     match fanout::select(ids, None) {
         Fanned::Candidates(picked) if fanout::fits(harvest.fan_out_edges, picked.len()) => {
             harvest.fan_out_edges += picked.len();
             harvest.fanned_method_calls += 1;
+            fanned.insert(call);
             for id in picked {
                 let mut e = Edge::maybe(r.owner.clone(), id.to_string(), EdgeKind::References);
                 e.cfg = r.cfg.clone();
@@ -1656,16 +1713,15 @@ struct DeclOwner<'a> {
 }
 
 impl<'a> DeclOwner<'a> {
-    /// 타입 선언 하나의 소유자.
+    /// 타입 선언 하나의 소유자. `start`는 그 선언의 시작 위치다.
     fn new(
         id: &'a str,
         module: &'a str,
         ident: &syn::Ident,
         generics: &syn::Generics,
         file: &'a PathBuf,
-        item: &syn::Item,
+        start: usize,
     ) -> DeclOwner<'a> {
-        let start = item.span().byte_range().start;
         DeclOwner::scoped(
             id,
             module,
@@ -4991,11 +5047,11 @@ mod tests {
             BTreeSet::from(["go".to_string()])
         );
 
-        let from_macro = DeclRef {
-            owner: "c::m".to_string(),
+        let from_macro = |owner: &str, name: &str, cfg: Option<&str>| DeclRef {
+            owner: owner.to_string(),
             module: "c".to_string(),
-            path: vec!["go".to_string()],
-            cfg: None,
+            path: vec![name.to_string()],
+            cfg: cfg.map(str::to_string),
             tentative: true,
             slot: DeclSlot::Method,
             root_fallback: true,
@@ -5003,16 +5059,85 @@ mod tests {
             file: PathBuf::new(),
             start: 0,
         };
+        let expand = |refs: &[DeclRef], harvest: &mut Harvest| {
+            decl_edges_within(
+                refs,
+                &ModTree::default(),
+                &DepCrates::new(),
+                &index,
+                harvest,
+            )
+        };
         let mut harvest = full;
-        let edges = decl_edges_within(
-            &[from_macro],
-            &ModTree::default(),
-            &DepCrates::new(),
-            &index,
-            &mut harvest,
-        );
+        let edges = expand(&[from_macro("c::m", "go", None)], &mut harvest);
         assert!(edges.is_empty());
         assert_eq!(harvest.over_budget_method_calls, 3);
+
+        // 매크로 본문의 같은 호출도 예산을 한 번만 쓴다 — 되풀이가 뒤의 다른 메서드를 밀어내지 않는다.
+        let spent = |spent: usize| Harvest {
+            fan_out_edges: spent,
+            ..Harvest::default()
+        };
+        let mut harvest = spent(fanout::MAX_EDGES - 4);
+        let refs = ["go", "go", "stop"].map(|name| from_macro("c::m", name, None));
+        let targets: Vec<String> = expand(&refs, &mut harvest)
+            .into_iter()
+            .map(|e| e.to)
+            .collect();
+        assert_eq!(targets, ["c::A::go", "c::B::go", "c::A::stop"]);
+        assert_eq!(harvest.fan_out_edges, fanout::MAX_EDGES - 1);
+        assert_eq!(
+            (
+                harvest.fanned_method_calls,
+                harvest.over_budget_method_calls
+            ),
+            (3, 0)
+        );
+        // 소유 매크로나 조건이 다르면 다른 간선이라 따로 펼친다.
+        let mut harvest = spent(0);
+        let refs = [
+            from_macro("c::m", "go", None),
+            from_macro("c::m", "go", Some("unix")),
+            from_macro("c::n", "go", None),
+        ];
+        assert_eq!(expand(&refs, &mut harvest).len(), 6);
+        assert_eq!(harvest.fan_out_edges, 6);
+    }
+
+    /// 선언 전체의 범위는 배리언트·연관 타입·매크로 경로 수와 무관하게 아이템마다 한 번만 구한다 — 그 계산은 아이템
+    /// 크기에 비례해, 되풀이하면 판별값이 많은 생성 enum의 수확 시간이 제곱으로 늘었다.
+    #[test]
+    fn a_declaration_measures_its_range_once() {
+        let mut src = String::from("enum Code {");
+        for i in 0..200 {
+            src.push_str(&format!("V{i} = {i},"));
+        }
+        src.push_str("}\ntrait Many {");
+        for i in 0..200 {
+            src.push_str(&format!("type T{i}: Copy; fn m{i}();"));
+        }
+        src.push_str("}\nmacro_rules! calls { () => {");
+        for i in 0..200 {
+            src.push_str(&format!("f{i}();"));
+        }
+        src.push_str("}; }");
+        let file = syn::parse_file(&src).unwrap();
+        let before = DECLARED_RANGES.with(std::cell::Cell::get);
+        let out = decls_with_markers(
+            "c",
+            "c",
+            &[(PathBuf::from("lib.rs"), file.items.as_slice())],
+            None,
+            &|_| false,
+            &mut Harvest::default(),
+            &mut identity::Registry::default(),
+        );
+        let measured = DECLARED_RANGES.with(std::cell::Cell::get) - before;
+        assert!(measured <= file.items.len(), "{measured} range scans");
+        // 배리언트 본문은 저마다 enum 전체의 범위를 갖는다.
+        assert_eq!(out.assoc_bodies.len(), 200);
+        let whole = file.items[0].span().byte_range();
+        assert!(out.assoc_bodies.iter().all(|b| b.range == whole));
     }
 
     /// cfg_attr 술어의 문자열 리터럴은 이스케이프 원문 그대로 보존된다 —

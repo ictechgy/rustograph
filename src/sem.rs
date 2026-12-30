@@ -404,6 +404,7 @@ impl Engine {
                 matrix: &self.matrix,
                 st,
                 edges: Vec::new(),
+                fanned_out: BTreeSet::new(),
             };
             w.walk(&root, false, 0);
             Some(w.edges)
@@ -1359,6 +1360,8 @@ struct Walker<'a, 'b> {
     matrix: &'a BTreeMap<(String, String), Vec<Candidate>>,
     st: &'b mut Stats,
     edges: Vec<Edge>,
+    /// 이 본문에서 이름 팬아웃으로 이미 펼친 (메서드 이름, unsafe 안인가) — 같은 간선이 되는 호출은 세기만 한다.
+    fanned_out: BTreeSet<(String, bool)>,
 }
 
 impl<'a, 'b> Walker<'a, 'b> {
@@ -1639,12 +1642,18 @@ impl<'a, 'b> Walker<'a, 'b> {
         };
         match fanout::select(ids, self.visible) {
             Fanned::Candidates(picked) => {
+                let call = (name.to_string(), un);
+                if self.fanned_out.contains(&call) {
+                    self.st.fanned += 1;
+                    return;
+                }
                 if !fanout::fits(self.st.fan_out_edges, picked.len()) {
                     self.st.over_budget += 1;
                     self.st.over_budget_names.insert(name.to_string());
                     return;
                 }
                 self.st.fan_out_edges += picked.len();
+                self.fanned_out.insert(call);
                 for mid in picked {
                     self.push(mid.to_string(), EdgeKind::Call, true, un);
                 }

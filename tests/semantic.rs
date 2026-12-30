@@ -1219,3 +1219,74 @@ fn semantic_resolution_follows_the_requested_target() {
         "the host alternative must not be a firm edge for {other}"
     );
 }
+
+/// ra가 해석하지 못한 같은 메서드 호출은 이름 팬아웃 예산을 한 번만 쓴다 — 되풀이한 `x.go()`가 예산을 비워 뒤의
+/// `x.stop()`이 간선을 잃으면 안 된다. unsafe 안팎의 호출은 다른 간선이라 따로 펼친다.
+#[test]
+fn repeated_unresolved_calls_spend_the_fan_out_budget_once() {
+    use rustograph::sem::{Engine, OwnerSite, Site, Stats};
+    /// 수확 하나가 달 수 있는 팬아웃 간선 수 — `fanout::MAX_EDGES`다.
+    const BUDGET: usize = 1 << 22;
+    let dir = std::env::temp_dir().join(format!("rustograph-sem-budget-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname='sembudget'\nversion='0.1.0'\nedition='2021'\n[workspace]\n",
+    )
+    .unwrap();
+    let src = "pub fn call(x: Missing) { x.go(); x.go(); x.stop(); unsafe { x.stop(); } }\n";
+    let file = dir.join("src/lib.rs");
+    std::fs::write(&file, src).unwrap();
+    let range = 0..src.trim_end().len();
+    let sites = std::collections::BTreeMap::from([(
+        "sembudget::call".to_string(),
+        vec![Site {
+            file: file.clone(),
+            range: range.clone(),
+            module: "sembudget".to_string(),
+        }],
+    )]);
+    let engine = Engine::load(&dir, &sites, None).expect("semantic workspace load failed");
+    let index = std::collections::BTreeMap::from([
+        (
+            "go".to_string(),
+            vec!["sembudget::A::go".to_string(), "sembudget::B::go".into()],
+        ),
+        ("stop".to_string(), vec!["sembudget::A::stop".to_string()]),
+    ]);
+    let ids = ["sembudget::A::go", "sembudget::B::go", "sembudget::A::stop"].into();
+    let mut stats = Stats {
+        fan_out_edges: BUDGET - 4,
+        ..Stats::default()
+    };
+    let edges = engine
+        .body_edges(
+            &OwnerSite {
+                id: "sembudget::call",
+                cfg: &None,
+                file: &file,
+                range: &range,
+                krate: "sembudget",
+                module: "sembudget",
+            },
+            &ids,
+            &index,
+            &mut stats,
+        )
+        .expect("the engine does not know the body");
+    let _ = std::fs::remove_dir_all(&dir);
+    let found: Vec<(&str, bool)> = edges.iter().map(|e| (e.to.as_str(), e.unsafe_)).collect();
+    assert_eq!(
+        found,
+        [
+            ("sembudget::A::go", false),
+            ("sembudget::B::go", false),
+            ("sembudget::A::stop", false),
+            ("sembudget::A::stop", true),
+        ]
+    );
+    assert_eq!((stats.fanned, stats.over_budget), (4, 0));
+    assert_eq!(stats.fan_out_edges, BUDGET);
+}
