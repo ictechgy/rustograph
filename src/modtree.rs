@@ -488,11 +488,30 @@ pub struct ModTree {
     /// 푼다(2018 판 규칙) — 그 경로로만 쓰는 아이템을 `dead`가 낼 수 있고 간선이 다른 아이템으로 갈 수 있다. limitation으로
     /// 올린다.
     pub edition_2015_crate_relative: BTreeSet<String>,
-    /// 크레이트 루트 → 루트의 `extern crate x as y;`가 외부 크레이트 이름 목록(extern prelude)에 더한 이름 `y`와 그
-    /// 대상. rustc는 루트의 `extern crate`가 묶은 이름을 하위 모듈에서도 외부 크레이트 이름으로 본다 — 루트의
-    /// 임포트 표에만 두면 하위 모듈의 `y::f()`가 풀리지 않는다. [`fill_imports`]가 채운다.
-    pub extern_names: BTreeMap<String, BTreeMap<String, Vec<Import>>>,
+    /// 모듈 경로 → 그 모듈의 `extern crate x as y;`가 묶은 이름 `y`. rustc는 크레이트 루트의 것을 외부 크레이트 이름
+    /// 목록(extern prelude)에 더해 하위 모듈에서도 보이게 한다 — 루트의 임포트 표에만 두면 하위 모듈의 `y::f()`가
+    /// 풀리지 않는다. 별칭이 모두 `#[cfg]` 뒤면 그것이 꺼진 빌드의 `y`는 원래 이름의 의존이다([`ExternName::off`]).
+    /// [`fill_imports`]가 채운다.
+    pub extern_names: BTreeMap<String, BTreeMap<String, ExternName>>,
+    /// 트레이트 정점의 경로 — 메서드 ID `X::m`의 `X`가 트레이트인지 타입인지는 ID만으로 알 수 없다. 제네릭 매개변수로
+    /// 부른 `T::m()`은 트레이트 메서드만 부를 수 있어 고유 메서드를 후보에서 뺀다. [`fill_items`]가 채운다.
+    pub traits: BTreeSet<String>,
 }
+
+/// `extern crate x as y;`가 묶은 이름 하나 — 한 모듈에서 `#[cfg]`로 갈린 같은 이름의 선언을 모은 것이다.
+#[derive(Debug, Default, Clone)]
+pub struct ExternName {
+    /// 선언마다의 대상과 조건 — 정점으로 풀리지 않는 대상(std)은 없다.
+    pub imports: Vec<Import>,
+    /// 그 이름의 선언이 모두 꺼진 빌드의 조건 — 선언마다의 `#[cfg]`의 부정을 모두 합친 것이다. 조건 없는 선언이 있거나
+    /// 선언들이 모든 빌드를 덮으면 그런 빌드가 없어 `None`이다. 그 빌드에서 이름은 별칭이 없는 것처럼 풀린다.
+    pub off: Option<String>,
+}
+
+/// 경로의 첫 세그먼트로 두면 그다음 이름을 모듈의 이름이 아니라 외부 크레이트 이름으로 찾는 표지 —
+/// `extern crate dep as ext;`의 `dep`은 같은 이름의 `mod dep`이 있어도 외부 크레이트다. 식별자가 될 수 없는 글자라
+/// 소스의 경로와 겹치지 않는다.
+pub(crate) const EXTERN_ROOT: &str = "::";
 
 /// 모듈 경로 깊이(세그먼트 수) 상한이다. 순환은 조상 파일 검사가 끊지만, 그 검사를
 /// 비껴가는 입력(정규화되지 않는 경로 등)에도 트리 확장이 끝나도록 둔 보조 상한이다.
@@ -683,8 +702,9 @@ impl ModTree {
         dep_crates: &DepCrates,
         targets: impl IntoIterator<Item = &'t str>,
     ) -> Option<String> {
-        let (first, rest) = segs.split_first()?;
-        if rest.is_empty() || matches!(first.as_str(), "crate" | "self" | "super" | "Self") {
+        // 외부 크레이트에서 시작하는 경로의 크레이트 이름은 표지 다음 세그먼트다.
+        let head = 1 + usize::from(segs.first().is_some_and(|first| first == EXTERN_ROOT));
+        if segs.len() <= head || matches!(segs[0].as_str(), "crate" | "self" | "super" | "Self") {
             return None;
         }
         let own = crate_of(from);
@@ -698,12 +718,7 @@ impl ModTree {
             return None;
         }
         let head = self
-            .resolve_all_scoped(
-                from,
-                std::slice::from_ref(first),
-                dep_crates,
-                Some(Ns::Type),
-            )
+            .resolve_all_scoped(from, &segs[..head], dep_crates, Some(Ns::Type))
             .into_iter()
             .map(|head| head.target)
             .find(|head| !head.contains("::") && *head != own && self.modules.contains_key(head))?;
@@ -743,7 +758,16 @@ impl ModTree {
             return Vec::new();
         };
         let mut i = 1usize;
+        // 첫 이름이 `#[cfg]`로 꺼질 수 있는 `extern crate` 별칭이면 꺼진 빌드의 조건.
+        let mut original = None;
         let starts: Vec<Resolved> = match first.as_str() {
+            EXTERN_ROOT => {
+                let mut out = Vec::new();
+                if let Some(name) = segs.get(1) {
+                    self.walk_extern(from, name, &segs[2..], dep_crates, want, &mut out);
+                }
+                return merge_routes(out);
+            }
             "crate" => vec![Resolved::plain(crate_of(from))],
             "self" => vec![Resolved::plain(from.to_string())],
             "super" => {
@@ -770,9 +794,15 @@ impl ModTree {
                             .chain(imps.iter().map(Resolved::via))
                             .collect()
                     }
-                    Found::Import(imps) => imps.iter().map(Resolved::via).collect(),
+                    Found::Import(imps) => {
+                        original = self.extern_alias_off(from, first, imps);
+                        imps.iter().map(Resolved::via).collect()
+                    }
                     // 그래프 밖(std 등)에서 들인 이름이다 — 크레이트 루트의 같은 이름으로 넘어가지 않는다.
-                    Found::Unresolved => return Vec::new(),
+                    Found::Unresolved => {
+                        original = self.extern_alias_off(from, first, &[]);
+                        Vec::new()
+                    }
                     Found::Unbound => {
                         return self.resolve_unbound(
                             from,
@@ -790,7 +820,33 @@ impl ModTree {
         for start in starts {
             self.walk(start, &segs[i..], dep_crates, want, &mut out);
         }
+        if let Some(off) = original {
+            let rest = &segs[1..];
+            let mut found = Vec::new();
+            if from == crate_of(from) {
+                self.walk_extern(from, first, rest, dep_crates, want, &mut found);
+            } else {
+                found = self.resolve_unbound(from, first, rest, dep_crates, want, root_fallback);
+            }
+            out.extend(under_cfg(found, &off));
+        }
         merge_routes(out)
+    }
+
+    /// 모듈 `from`에서 이름 `first`가 `extern crate x as first;`의 별칭인데 그 이름을 묶는 선언이 모두 꺼진 빌드가 있으면
+    /// 그 빌드의 조건 — 거기서 `first`는 원래 이름의 의존이다. `imports`는 그 이름이 묶인 임포트다: 별칭 옆의 다른
+    /// `use`(`#[cfg(not(windows))] use crate::x as dep;`)도 꺼져 있어야 한다.
+    fn extern_alias_off(&self, from: &str, first: &str, imports: &[Import]) -> Option<String> {
+        let alias = self.extern_names.get(from)?.get(first)?;
+        let mut off = Some(alias.off.clone()?);
+        for import in imports {
+            if alias.imports.iter().any(|own| own.target == import.target) {
+                continue;
+            }
+            let condition = import.cfg.as_ref()?;
+            off = with_import_cfg(&off, &Some(format!("not ({condition})")));
+        }
+        off.filter(|off| !cfg_contradicts([off.as_str()]))
     }
 
     /// 첫 세그먼트 `first`가 모듈 `from`에 묶이지 않은 경로 — 크레이트 루트의 아이템(`root_fallback`일 때만), 선언된
@@ -814,14 +870,16 @@ impl ModTree {
         {
             let start = Resolved::plain(format!("{root}::{first}"));
             self.walk(start, rest, dep_crates, want, &mut out);
-        } else if let Some(imports) = self.extern_names.get(&root).and_then(|n| n.get(first)) {
+        } else if let Some(alias) = self.extern_names.get(&root).and_then(|n| n.get(first)) {
             // 루트의 `extern crate x as first;` — 같은 이름의 선언된 의존보다 먼저다.
-            for import in imports {
+            for import in &alias.imports {
                 self.walk(Resolved::via(import), rest, dep_crates, want, &mut out);
             }
             // 선언이 모두 `#[cfg]` 뒤면 꺼진 빌드의 그 이름은 같은 이름의 의존이다.
-            if imports.iter().all(|import| import.cfg.is_some()) {
-                self.walk_extern(from, first, rest, dep_crates, want, &mut out);
+            if let Some(off) = &alias.off {
+                let mut found = Vec::new();
+                self.walk_extern(from, first, rest, dep_crates, want, &mut found);
+                out.extend(under_cfg(found, off));
             }
         } else {
             self.walk_extern(from, first, rest, dep_crates, want, &mut out);
@@ -1107,6 +1165,18 @@ fn first_target(routes: Vec<Resolved>) -> Option<String> {
     routes.into_iter().next().map(|r| r.target)
 }
 
+/// 대상들에 조건 `cfg`를 더한다 — 이미 실은 조건과 글자로 모순이면 어느 빌드에도 없는 경로라 뺀다.
+fn under_cfg(routes: Vec<Resolved>, cfg: &str) -> impl Iterator<Item = Resolved> {
+    let cfg = Some(cfg.to_string());
+    routes
+        .into_iter()
+        .map(move |route| Resolved {
+            cfg: with_import_cfg(&cfg, &route.cfg),
+            ..route
+        })
+        .filter(|route| !cfg_contradicts(route.cfg.as_deref()))
+}
+
 /// 우선 순위 순의 대상들에서 같은 정점을 하나로 합친다 — 자리는 처음 나온 곳이고, 조건은 둘 중 약한 쪽이다
 /// (어느 경로로든 그 정점에 닿으면 그 이름이 가리키는 것이다).
 fn merge_routes(routes: Vec<Resolved>) -> Vec<Resolved> {
@@ -1126,6 +1196,40 @@ fn extend_slot(slot: &mut Option<Vec<UseTarget>>, found: Vec<UseTarget>) {
     if !found.is_empty() {
         slot.get_or_insert_with(Vec::new).extend(found);
     }
+}
+
+/// 모듈 `module`과 그 조상 모듈의 `mod` 선언에 단 `#[cfg]` 조건.
+pub(crate) fn module_cfg_chain(tree: &ModTree, module: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = Some(module.to_string());
+    while let Some(path) = cur {
+        if let Some(cfg) = tree.modules.get(&path).and_then(|m| m.cfg.clone()) {
+            out.push(cfg);
+        }
+        cur = parent_of(&path);
+    }
+    out
+}
+
+/// 모듈 `module`에 놓인 선언이 정점 `owner`의 것이 될 때 조건 `own`에 더해야 하는 조건 — `module`과 그 조상의 `mod`
+/// 조건 가운데 `owner`가 사는 모듈에는 없는 것이다. 간선은 양 끝 정점의 모듈 조건만 물려받으니, `#[cfg(any())] mod off
+/// { impl super::Has for super::S { type Item = dep::Row; } }`의 간선을 조건 없이 `S`가 소유하면 어느 빌드에도 없는
+/// 구현이 의존을 쓴 증거가 됐다. 두 모듈의 조건이 같으면 `own` 그대로다.
+pub(crate) fn declared_under(
+    tree: &ModTree,
+    module: &str,
+    owner: &str,
+    own: &Option<String>,
+) -> Option<String> {
+    let known = parent_of(owner)
+        .map(|home| module_cfg_chain(tree, &home))
+        .unwrap_or_default();
+    module_cfg_chain(tree, module)
+        .into_iter()
+        .filter(|cfg| !known.contains(cfg))
+        .fold(own.clone(), |cfg, outer| {
+            with_import_cfg(&cfg, &Some(outer))
+        })
 }
 
 /// 조건 `own`(간선·경로의 것)에 거쳐 온 임포트의 조건 `via`를 더한다 — 둘 다 성립해야 한다. `via`가 없거나 그
@@ -1758,6 +1862,11 @@ pub fn fill_items(tree: &mut ModTree, path: &str, items: &[&syn::Item]) {
         }
         names.insert(name);
     }
+    tree.traits
+        .extend(items.iter().filter_map(|item| match item {
+            syn::Item::Trait(t) => Some(format!("{path}::{}", t.ident)),
+            _ => None,
+        }));
     let module = tree.modules.get_mut(path).expect("module must exist");
     // 같은 모듈을 두 번 채우면 앞서 채운 선언과 합친다 — 앞서 본 조건 없는 선언이 있는 이름공간은 조건부가 아니다.
     // 앞선 선언은 아이템 표(이름공간별 표)로 본다 — 자식 모듈 표는 `mod` 선언을 훑을 때 미리 채워지므로, 그것을 보면
@@ -1902,8 +2011,10 @@ fn fill_imports_from(
     dep_crates: &DepCrates,
 ) -> Tables {
     let bundles = bundle_cfgs(tree, path, items.len());
-    if path == crate_of(path) {
-        let names = extern_prelude_names(tree, path, items, &bundles, dep_crates);
+    let names = extern_aliases(tree, path, items, &bundles, dep_crates);
+    if names.is_empty() {
+        tree.extern_names.remove(path);
+    } else {
         tree.extern_names.insert(path.to_string(), names);
     }
     let resolver: &ModTree = frozen.unwrap_or(tree);
@@ -2097,17 +2208,17 @@ fn fill_imports_from(
     )
 }
 
-/// 크레이트 루트 `path`의 `extern crate x as y;`가 외부 크레이트 이름 목록에 더하는 이름 `y`와 그 대상
-/// ([`ModTree::extern_names`]). 별칭 없는 선언은 의존 이름 그대로라 더할 것이 없고, 정점으로 풀리지 않는 대상은
-/// 뺀다.
-fn extern_prelude_names(
+/// 모듈 `path`의 `extern crate x as y;`가 묶는 이름 `y`([`ModTree::extern_names`]). 별칭 없는 선언은 의존 이름 그대로라
+/// 더할 것이 없다.
+fn extern_aliases(
     tree: &ModTree,
     path: &str,
     items: &[&syn::Item],
     bundles: &[Option<String>],
     dep_crates: &DepCrates,
-) -> BTreeMap<String, Vec<Import>> {
-    let mut names: BTreeMap<String, Vec<Import>> = BTreeMap::new();
+) -> BTreeMap<String, ExternName> {
+    let mut names: BTreeMap<String, ExternName> = BTreeMap::new();
+    let mut conditions: BTreeMap<String, Vec<Option<String>>> = BTreeMap::new();
     for (index, item) in items.iter().enumerate() {
         let syn::Item::ExternCrate(x) = item else {
             continue;
@@ -2117,12 +2228,26 @@ fn extern_prelude_names(
         };
         let cfg = with_import_cfg(&cfg_of(&x.attrs), &bundles.get(index).cloned().flatten());
         for target in tree.extern_crate_targets(path, &x.ident.to_string(), dep_crates) {
-            names.entry(name.to_string()).or_default().push(Import {
+            let alias = names.entry(name.to_string()).or_default();
+            alias.imports.push(Import {
                 target,
                 cfg: cfg.clone(),
                 scope: Scope::Public,
             });
         }
+        conditions.entry(name.to_string()).or_default().push(cfg);
+    }
+    for (name, conditions) in conditions {
+        // 조건 없는 선언이 하나라도 있으면 그 이름은 늘 별칭이다.
+        let gated: Option<Vec<String>> = conditions.into_iter().collect();
+        let off = gated
+            .filter(|all| !crate::cfgeval::exhaustive(all.iter().map(String::as_str), &[]))
+            .and_then(|all| {
+                all.iter().fold(None, |off, condition| {
+                    with_import_cfg(&off, &Some(format!("not ({condition})")))
+                })
+            });
+        names.entry(name).or_default().off = off;
     }
     names
 }

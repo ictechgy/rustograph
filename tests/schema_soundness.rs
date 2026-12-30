@@ -1223,3 +1223,40 @@ pub async fn run(c: &C) {
     let expected: BTreeSet<String> = ["orders", "t1", "users", "w1"].map(String::from).into();
     assert_eq!(statics(&doc), expected);
 }
+
+/// `EXECUTE`가 실행하는 달러 인용, 스테이지·파일로 내보내는 `COPY INTO`, 옛 문법의 `COPY BINARY`에서도 관계를 읽는다.
+/// 문자열로 건너뛴 달러 인용이 SQL 문장이면 dynamic으로 센다 — v0.8.0이 내던 관계가 표시 없이 사라지지 않는다.
+#[test]
+fn executed_quotes_and_copy_unloads_keep_their_relations() {
+    let doc = doc_of(
+        "copy-unload",
+        r##"
+pub async fn run(c: &C) {
+    sqlx::query("CREATE FUNCTION f() RETURNS void AS $$ BEGIN EXECUTE $q$ DELETE FROM dynq $q$; END $$ LANGUAGE plpgsql");
+    sqlx::query("COPY INTO 's3://b/x' FROM unloaded_t2");
+    sqlx::query("COPY INTO @stage/x FROM unloaded_t");
+    sqlx::query("COPY INTO loaded_t FROM @stage");
+    sqlx::query("COPY BINARY legacy FROM STDIN");
+}
+"##,
+    );
+    let expected: BTreeSet<String> = ["dynq", "legacy", "loaded_t", "unloaded_t", "unloaded_t2"]
+        .map(String::from)
+        .into();
+    assert_eq!(statics(&doc), expected);
+    assert_eq!(doc["limitations"], serde_json::json!([]));
+
+    let doc = doc_of(
+        "quoted-statement",
+        r##"
+pub async fn run(c: &C) {
+    sqlx::query("SELECT cron.schedule('j', $$DELETE FROM hidden$$) FROM seen");
+}
+"##,
+    );
+    assert_eq!(statics(&doc), BTreeSet::from(["seen".to_string()]));
+    assert!(
+        doc["limitations"].to_string().contains("unjoined-dynamic"),
+        "{doc:#?}"
+    );
+}

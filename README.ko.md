@@ -210,8 +210,9 @@ created_at)`·`TRIM(BOTH ' ' FROM name)`·`SUBSTRING(name FROM 2)`. 그 안의
 이름(비인용 이름은 대소문자 없이, 인용 이름은 쓴 그대로 비교합니다. 규칙이
 문장 단위라 `WITH users AS (SELECT * FROM users …)`는 본문이 읽는 실제
 `users`도 내지 않습니다), `IS [NOT] DISTINCT FROM`의 피연산자. `COPY t FROM STDIN`의 관계는
-`FROM`/`TO` 뒤의 데이터 자리가 아니라 `t`입니다. PostgreSQL 달러 인용(`$tag$ … $tag$`)은 문자열이고,
-`DO` 블록과 함수 본문만 안의 문장을 읽습니다.
+`FROM`/`TO` 뒤의 데이터 자리가 아니라 `t`이고, `COPY INTO 's3://…' FROM t`는 `t`를 내보냅니다. PostgreSQL
+달러 인용(`$tag$ … $tag$`)은 문자열이고, `DO` 블록과 함수 본문, `EXECUTE`가 실행하는 문자열만 안의 문장을 읽습니다.
+SQL처럼 보이는데 건너뛴 인용은 `unjoined-dynamic-relations:`로 셉니다.
 
 사실마다 `symbol: {qualifiedName, usr}`을 싣고 `usr`는 감싸는 그래프
 정점 ID입니다 — `impact`/`reach`와 같은 ID라 isthmus `trace`가 핸들러
@@ -482,7 +483,10 @@ Result<u8, io::Error>`는 prelude의 `Iterator`·`Result`이지 크레이트 루
   다른 모듈이면 module 레벨 순환입니다. 이 경우 심볼 레벨에서는 순환이 아닙니다 — 되돌아오는 간선은 기본 메서드에서
   나가고 트레이트는 그 메서드를 `contains`할 뿐입니다. 다만 const 매개변수의 기본값은 그 상수의 심볼 레벨 사용입니다 —
   `struct Holder<const N: usize = DEF>`, `const DEF: usize = make();`, 본문이 `Holder`를 이름 붙이는 `const fn make`는
-  사용이 되돌아와 `cycles --level symbol`이 `DEF -> Holder -> make`를 보고합니다.
+  사용이 되돌아와 `cycles --level symbol`이 `DEF -> Holder -> make`를 보고합니다. 트레이트 선언이 이름 붙이는
+  것(supertrait, 제네릭 bound, 연관 타입의 bound와 기본값)은 실행되는 코드의 사용이 아니라 심볼 레벨에서는 뺍니다 —
+  `trait Node: AsRef<Tree<Self>>`와 `struct Tree<N: Node>`는 심볼 레벨 순환이 아닙니다. 그 간선은 심볼 레벨 문서에서
+  `declaration: true`를 답니다. 트레이트 연관 상수의 초기식은 코드라 그 간선은 그대로 셉니다.
 
 impl 본문·시그니처의 `Self`는 impl self 타입이고, `<T as Tr>::m()`은 `T`의 impl 메서드를, `<T>::m()`과
 값으로 넘긴 연관 함수(`.map(T::new)`)는 `T`의 같은 이름 메서드를 가리킵니다. 타입 경로를 거친 호출(`T::new()`, 튜플
@@ -523,7 +527,14 @@ impl이 선언된 모듈이 소유합니다 — 의존이 실제로 나가는 �
 봅니다. 재정의가 자기 `#[cfg]`를 달면 그 조건이 거짓인 빌드에서 기본 구현이 쓰이므로 기본 메서드의 간선도 남습니다.
 트레이트 경로가 `#[cfg]`로 갈린 임포트를 지나면 `implements` 간선처럼 대안 트레이트마다 그 임포트의 조건을 달고
 그렇게 합니다. 모듈은 `--retain-public`일 때만(`pub mod`) 보존 루트라 그때는 모듈이 소유한
-간선도 `dead`를 넓힙니다. `limitations`가 그런 impl 블록 수를 셉니다. 보존 루트에는 `fn main`과 `#[no_mangle]`·
+간선도 `dead`를 넓힙니다. `limitations`가 그런 impl 블록 수를 셉니다. impl이 메서드 밖에 선언한 것(연관 타입·연관
+상수·헤더 bound)은 self 타입이 소유합니다. 그 타입이 다른 크레이트에 있으면(`impl Has for model::S`) 확정 간선은 impl이
+선언된 모듈이 소유해 `deps`가 그것을 적은 크레이트의 의존으로 보고, 타입에는 추정 간선만 둡니다. 타입이 이렇게 소유한
+간선은 impl이 놓인 모듈의 `#[cfg]`도 답니다 — `#[cfg(any())] mod off` 안의 impl은 사용 증거가 아닙니다. 타입 매개변수로
+부른 정적 호출(`T::make()`·`T::Item::make()`·`<T as Codec>::make()`, 값으로 넘긴 `.map(T::make)`)과 트레이트 기본
+메서드의 `Self::make()`는 이름 팬아웃처럼 같은 상한 아래 추정 간선으로 잇습니다. 타입 매개변수로 고유 메서드를 부를 수
+없으므로 후보는 트레이트 메서드뿐이고, bound가 그 메서드를 선언한 워크스페이스 트레이트면 그 트레이트의 선언과 구현만
+후보입니다. 보존 루트에는 `fn main`과 `#[no_mangle]`·
 `#[unsafe(no_mangle)]`·`#[export_name]` 함수·impl 메서드, `#[used]`·`#[no_mangle]`·`#[global_allocator]`
 static, `#[proc_macro*]` 진입점, 이름 없는 상수(`const _` — 컴파일러가 늘 평가하고 rustc는 그 초기식이 쓰는 것을
 경고하지 않습니다. 테스트 빌드에만 있는 것은 `--tests`일 때만)가 들어갑니다. 이름 없는 상수 루트만 있는 lib은 여전히

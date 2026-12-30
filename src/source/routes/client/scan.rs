@@ -10,7 +10,8 @@ use super::super::common::{
     AMBIGUOUS_IMPORT,
 };
 use super::super::compose::{Origin, Outcome, PathAnchor, Piece, UrlVal};
-use super::super::flow::{is_reading_macro, is_select, SelectArms};
+use super::super::flow::SelectArms;
+use super::super::macros::MacroKind;
 use super::super::wrappers::{self, ArgValue, CallArg, Wrapper, WrapperKind};
 use super::index::{module_groups, workspace_resolve, Index};
 use std::cell::RefCell;
@@ -693,7 +694,10 @@ impl Scanner<'_, '_> {
     fn scan_fn(&mut self, self_ty: Option<String>, sig: &syn::Signature, block: &syn::Block) {
         let saved_env = std::mem::take(&mut self.env);
         let saved_ty = std::mem::replace(&mut self.self_ty, self_ty);
-        let (mutated, touched) = mutations(sig, block, &self.cfgs);
+        let (mutated, touched) = {
+            let kind = |m: &syn::Macro| self.sh.ctx.macro_kind(&self.module, m);
+            mutations(sig, block, &self.cfgs, &kind)
+        };
         let saved_mut = (
             std::mem::replace(&mut self.mutated, mutated),
             std::mem::replace(&mut self.touched, touched),
@@ -2048,7 +2052,8 @@ impl<'ast> Visit<'ast> for Scanner<'_, '_> {
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-        if is_select(mac) {
+        let kind = self.sh.ctx.macro_kind(&self.module, mac);
+        if kind == MacroKind::Select {
             // `tokio::select!` — 가지마다 퓨처·가드·본문을 본다.
             if let Ok(SelectArms(arms)) = mac.parse_body::<SelectArms>() {
                 for arm in &arms {
@@ -2075,15 +2080,16 @@ impl<'ast> Visit<'ast> for Scanner<'_, '_> {
         match parsed {
             Ok(exprs) => {
                 let name = mac.path.segments.last().map(|s| s.ident.to_string());
-                if matches!(name.as_deref(), Some("write" | "writeln")) {
+                if kind == MacroKind::Opaque {
+                    // `add!(self.url)`은 펼친 본문이 필드를 바꿀 수 있다. `&self.url`로 넘겨도 `(&$s:expr)` 매처가
+                    // `$s.push_str(..)`를 펼칠 수 있으니 공유 참조라고 믿지 않는다.
+                    for e in &exprs {
+                        self.poison_targets(e);
+                    }
+                } else if matches!(name.as_deref(), Some("write" | "writeln")) {
                     // `write!(self.url, ..)`는 `&mut` 없이 첫 인자를 바꾼다.
                     if let Some(target) = exprs.first() {
                         self.poison_targets(target);
-                    }
-                } else if !is_reading_macro(mac) {
-                    // `add!(self.url)`은 펼친 본문이 필드를 바꿀 수 있다.
-                    for e in exprs.iter().filter(|e| !is_shared_ref(e)) {
-                        self.poison_targets(e);
                     }
                 }
                 for e in &exprs {
@@ -2500,9 +2506,10 @@ fn mutations(
     sig: &syn::Signature,
     block: &syn::Block,
     enclosing: &[String],
+    macro_kind: &dyn Fn(&syn::Macro) -> MacroKind,
 ) -> (BTreeSet<String>, BTreeSet<String>) {
-    #[derive(Default)]
-    struct Finder {
+    struct Finder<'k> {
+        macro_kind: &'k dyn Fn(&syn::Macro) -> MacroKind,
         /// 지금 자리를 감싸는 `#[cfg]` 조건들.
         cfgs: Vec<String>,
         /// 확실히 수정되는 이름.
@@ -2517,7 +2524,7 @@ fn mutations(
         /// 옮김 하나 — 받은 이름들과 그 값이 온 이름들.
         moves: Vec<(Vec<String>, Vec<String>)>,
     }
-    impl Finder {
+    impl Finder<'_> {
         /// 식의 값이 그대로(또는 다시 빌려) 옮겨 오는 이름들. 새 값을 만드는 호출(`base.clone()`,
         /// `build(base)`)은 따라가지 않는다 — 그 결과의 수정은 원래 값과 무관하고, 따라가면 `let mut url =
         /// base.clone(); url.push_str(..)`마다 필드를 잃는다. 가변 참조를 그대로 돌려주는 메서드와 값을 감싸기만
@@ -2691,7 +2698,7 @@ fn mutations(
             self.soft.extend(names);
         }
     }
-    impl<'ast> Visit<'ast> for Finder {
+    impl<'ast> Visit<'ast> for Finder<'_> {
         fn visit_pat_ident(&mut self, i: &'ast syn::PatIdent) {
             if i.mutability.is_some() {
                 self.mutable.insert(i.ident.to_string());
@@ -2776,7 +2783,8 @@ fn mutations(
         }
         fn visit_macro(&mut self, mac: &'ast syn::Macro) {
             // syn은 매크로 인자를 식으로 걷지 않는다 — 여기서 직접 읽는다.
-            if is_select(mac) {
+            let kind = (self.macro_kind)(mac);
+            if kind == MacroKind::Select {
                 if let Ok(SelectArms(arms)) = mac.parse_body::<SelectArms>() {
                     for arm in &arms {
                         if let Some(pat) = &arm.pat {
@@ -2798,14 +2806,15 @@ fn mutations(
             match parsed {
                 Ok(exprs) => {
                     let name = mac.path.segments.last().map(|s| s.ident.to_string());
-                    if matches!(name.as_deref(), Some("write" | "writeln")) {
+                    if kind == MacroKind::Opaque {
+                        // `add!(u)`는 펼친 본문이 `u.push_str(..)`일 수 있다 — `mut`로 받은 이름이면 수정이다.
+                        // `add!(&u)`도 같다: `(&$s:ident)` 매처는 `u` 자체를 받는다.
+                        for e in &exprs {
+                            self.soft(e);
+                        }
+                    } else if matches!(name.as_deref(), Some("write" | "writeln")) {
                         if let Some(target) = exprs.first() {
                             self.hard(target);
-                        }
-                    } else if !is_reading_macro(mac) {
-                        // `add!(u)`는 펼친 본문이 `u.push_str(..)`일 수 있다 — `mut`로 받은 이름이면 수정이다.
-                        for e in exprs.iter().filter(|e| !is_shared_ref(e)) {
-                            self.soft(e);
                         }
                     }
                     for e in &exprs {
@@ -2830,8 +2839,13 @@ fn mutations(
         }
     }
     let mut f = Finder {
+        macro_kind,
         cfgs: enclosing.to_vec(),
-        ..Finder::default()
+        hard: BTreeSet::new(),
+        soft: BTreeSet::new(),
+        mutable: BTreeSet::new(),
+        chains: BTreeMap::new(),
+        moves: Vec::new(),
     };
     for input in &sig.inputs {
         if let syn::FnArg::Typed(t) = input {
@@ -2849,11 +2863,6 @@ fn mutations(
     let touched: BTreeSet<String> = hard.union(&soft).cloned().collect();
     hard.extend(soft.into_iter().filter(|n| mutable.contains(n)));
     (hard, touched)
-}
-
-/// `&x`인가 — 매크로에 공유 참조로 넘긴 값은 펼친 본문도 바꾸지 못한다.
-fn is_shared_ref(e: &syn::Expr) -> bool {
-    matches!(strip(e), syn::Expr::Reference(r) if r.mutability.is_none())
 }
 
 /// 받은 가변 참조(또는 그 안의 참조)를 그대로 돌려주는 메서드 — 결과를 받은 이름은 같은 값을 가리킨다.
@@ -3146,7 +3155,7 @@ mod tests {
             let source = format!("fn f(mut s: S, t: T) {{ (s{chain}).done(); t.len(); }}");
             let item: syn::ItemFn = syn::parse_str(&source).unwrap();
             let before = ROOT_STEPS.with(std::cell::Cell::get);
-            let (mutated, touched) = mutations(&item.sig, &item.block, &[]);
+            let (mutated, touched) = mutations(&item.sig, &item.block, &[], &|_| MacroKind::Opaque);
             assert_eq!(mutated, BTreeSet::from(["s".to_string()]), "{links}");
             assert_eq!(touched, BTreeSet::from(["s".to_string()]), "{links}");
             ROOT_STEPS.with(std::cell::Cell::get) - before

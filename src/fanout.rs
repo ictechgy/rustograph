@@ -55,19 +55,22 @@ pub(crate) enum Fanned<'a> {
 
 /// 같은 이름 메서드 `ids` 중 이 호출이 닿을 수 있는 후보를 고른다. `visible`은 호출 크레이트의
 /// [`Reach`] 항목이고, None이면 좁히지 않는다(옛 동작 — 라이브러리 호출자가 준 색인 그대로).
-pub(crate) fn select<'a>(ids: &'a [String], visible: Option<&BTreeSet<String>>) -> Fanned<'a> {
+pub(crate) fn select<'a, S: AsRef<str>>(
+    ids: &'a [S],
+    visible: Option<&BTreeSet<String>>,
+) -> Fanned<'a> {
     select_within(ids, visible, MAX_CANDIDATES)
 }
 
 /// [`select`]의 본체 — 상한을 인자로 받아 단위 테스트가 작은 값으로 경계를 본다.
-fn select_within<'a>(
-    ids: &'a [String],
+fn select_within<'a, S: AsRef<str>>(
+    ids: &'a [S],
     visible: Option<&BTreeSet<String>>,
     max: usize,
 ) -> Fanned<'a> {
     let picked: Vec<&str> = ids
         .iter()
-        .map(String::as_str)
+        .map(S::as_ref)
         .filter(|id| in_reach(id, visible))
         .collect();
     if picked.is_empty() {

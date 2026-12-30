@@ -3461,7 +3461,7 @@ fn copy_shaped(tokens: &[SqlToken]) -> bool {
     let Some(head) = tokens.iter().position(is_name_token) else {
         return false;
     };
-    let mut k = head + 1;
+    let mut k = skip_copy_binary(tokens, head + 1);
     if token_is(tokens, k, "(") {
         return ["select", "with", "values", "table"]
             .iter()
@@ -3487,6 +3487,25 @@ fn copy_shaped(tokens: &[SqlToken]) -> bool {
     }
     token_is(tokens, k, "from") && token_is(tokens, k + 1, "stdin")
         || token_is(tokens, k, "to") && token_is(tokens, k + 1, "stdout")
+}
+
+/// `COPY`의 이름 자리 `k`가 PostgreSQL 옛 문법의 `BINARY`(`COPY BINARY t FROM STDIN`)면 그다음 자리다 — 뒤에 이름이
+/// (또는 이름 자리의 `{}`가) 또 올 때만이다. `COPY binary FROM STDIN`·`COPY binary (a) TO STDOUT`의 `binary`는
+/// 테이블 이름이다.
+fn skip_copy_binary(tokens: &[SqlToken], k: usize) -> usize {
+    let name_follows = tokens.get(k + 1).is_some_and(|t| {
+        t.quoted
+            || t.text == "{"
+            || is_name_token(t) && !matches!(t.text.to_ascii_lowercase().as_str(), "from" | "to")
+    });
+    k + usize::from(token_is(tokens, k, "binary") && name_follows)
+}
+
+/// 문장 머리 `COPY`(`tokens[head]`)가 파일·스테이지로 내보내는 `COPY INTO '…'|@stage FROM t`(Snowflake)인가 —
+/// 문자열은 어휘에 없어 따옴표 자리 뒤의 `FROM`이 바로 온다. 이때 관계는 `INTO`가 아니라 `FROM` 뒤에 있다.
+fn copies_into_location(tokens: &[SqlToken], head: usize) -> bool {
+    token_is(tokens, head + 1, "into")
+        && (token_is(tokens, head + 2, "from") || token_is(tokens, head + 2, "@"))
 }
 
 /// CREATE·ALTER·DROP 바로 뒤에 오는 객체 종류어·수식어다 — "Create a new session"의
@@ -3614,16 +3633,20 @@ fn sql_relations(text: &str) -> (Vec<String>, bool) {
 /// 뿐이다 — 정적 관계로 내지 않고 읽지 못한 피연산자로 센다. 같은 문장의 온전한
 /// 이름은 그대로 낸다.
 fn sql_relations_open(text: &str, open: Open) -> (Vec<String>, bool) {
-    let tokens = lex_sql(text);
+    let mut skipped = Vec::new();
+    let tokens = lex_sql_noting(text, &mut skipped);
     let shape = sql_shape(&tokens);
     let mut out = Vec::new();
     let mut seen = BTreeSet::new(); // 겹치는 키워드 창의 중복을 막는다
     let mut consumed = vec![false; tokens.len()]; // 이름·별칭·수식어로 소비된 토큰
-    let mut unresolved = false;
-    // `;`로 갈리는 각 문장의 머리 식별자 위치와 그 문장의 동사다 —
-    // update·truncate는 문장 머리에서만 관계 키워드로 열고, `on`은
-    // grant·revoke 문 안에서만 연다. 다중 문장 리터럴의 뒤 문장도
-    // 같은 규칙을 받는다.
+                                                  // 문자열로 건너뛴 달러 인용이 SQL 모양이면(`SELECT cron.schedule('j', $$DELETE FROM t$$)`) 관계를 지어내지도
+                                                  // 조용히 버리지도 않고 읽지 못한 문장으로 센다.
+    let mut unresolved = skipped.iter().any(|quoted| looks_like_sql(quoted, false));
+    let mut unloading = false; // 지금 `COPY` 문장이 파일·스테이지로 내보내는가
+                               // `;`로 갈리는 각 문장의 머리 식별자 위치와 그 문장의 동사다 —
+                               // update·truncate는 문장 머리에서만 관계 키워드로 열고, `on`은
+                               // grant·revoke 문 안에서만 연다. 다중 문장 리터럴의 뒤 문장도
+                               // 같은 규칙을 받는다.
     let mut stmt_head = vec![false; tokens.len()];
     let mut stmt_verb: Vec<Option<String>> = vec![None; tokens.len()];
     {
@@ -3661,8 +3684,13 @@ fn sql_relations_open(text: &str, open: Open) -> (Vec<String>, bool) {
         }
         let word = tok.text.to_ascii_lowercase();
         let grant_stmt = matches!(stmt_verb[i].as_deref(), Some("grant" | "revoke"));
-        // `COPY t FROM STDIN`의 FROM은 데이터의 출처다 — `COPY (SELECT … FROM t) TO …`의 괄호 안만 관계를 연다.
-        let copy_source = stmt_verb[i].as_deref() == Some("copy") && shape.enclosing[i].is_none();
+        if word == "copy" && stmt_head[i] {
+            unloading = copies_into_location(&tokens, i);
+        }
+        // `COPY t FROM STDIN`의 FROM은 데이터의 출처다 — `COPY (SELECT … FROM t) TO …`의 괄호 안과 내보내기의
+        // `COPY INTO @stage FROM t`만 관계를 연다.
+        let copy_source =
+            stmt_verb[i].as_deref() == Some("copy") && shape.enclosing[i].is_none() && !unloading;
         // 같은 문장(`;`로 갈리는 세그먼트) 안만 본다 — 뒤 세그먼트의
         // 단어를 앞 문장의 근거로 쓰지 않는다.
         let segment_before = |end: usize| tokens[..end].iter().rev().take_while(|t| t.text != ";");
@@ -3679,7 +3707,7 @@ fn sql_relations_open(text: &str, open: Open) -> (Vec<String>, bool) {
             // truncate는 항상 문장 머리 동사다 — 산문 중간의 "truncate"는 무시.
             "truncate" => stmt_head[i],
             // `COPY (질의) TO …`의 관계는 괄호 안의 키워드가 읽는다.
-            "copy" => stmt_head[i] && !token_is(&tokens, i + 1, "("),
+            "copy" => stmt_head[i] && !token_is(&tokens, i + 1, "(") && !unloading,
             // into는 같은 문장에 INSERT·SELECT·MERGE·REPLACE가 앞선 문맥에서만
             // 연다 — "merged the branch into main" 같은 산문을 막는다.
             // 단, 문장이 "merge"로 시작하는 산문은 SQL `MERGE INTO`와 어휘가
@@ -3736,6 +3764,8 @@ fn sql_relations_open(text: &str, open: Open) -> (Vec<String>, bool) {
         let head_is_truncate = word == "truncate";
         if word == "copy" && token_is(&tokens, j, "into") {
             j += 1; // `COPY INTO t FROM @stage`(Snowflake).
+        } else if word == "copy" {
+            j = skip_copy_binary(&tokens, j);
         }
         while j < tokens.len()
             && !tokens[j].quoted
@@ -4252,8 +4282,13 @@ fn is_clause_word(word: &str) -> bool {
 /// 공백이 낀 `FROM\u{a0}users`가 한 식별자가 되어 관계를 조용히 놓친다.
 ///
 /// PostgreSQL의 달러 인용(`$$ … $$`·`$tag$ … $tag$`)은 문자열이라 건너뛴다. `DO`·`AS`·`LANGUAGE x` 뒤의 것은 함수·
-/// 블록 본문이라 안의 문장을 읽고, 앞뒤에 문장 경계(`;`)를 둔다.
+/// 블록 본문, PL/pgSQL `EXECUTE` 뒤의 것은 실행할 문장이라 안의 문장을 읽고, 앞뒤에 문장 경계(`;`)를 둔다.
 fn lex_sql(text: &str) -> Vec<SqlToken> {
+    lex_sql_noting(text, &mut Vec::new())
+}
+
+/// [`lex_sql`]과 같되 문자열로 건너뛴 달러 인용의 내용을 `skipped`에 넣는다.
+fn lex_sql_noting<'t>(text: &'t str, skipped: &mut Vec<&'t str>) -> Vec<SqlToken> {
     let mut tokens = Vec::new();
     let mut it = text.char_indices().peekable();
     let closers = dollar_delimiters(text);
@@ -4287,7 +4322,10 @@ fn lex_sql(text: &str) -> Vec<SqlToken> {
                     tokens.push(boundary);
                     Some(after)
                 }
-                Some(close) => Some(close + delimiter.len()),
+                Some(close) => {
+                    skipped.push(&text[after..close]);
+                    Some(close + delimiter.len())
+                }
                 None => None,
             };
             if let Some(resume) = resume {
@@ -4398,12 +4436,17 @@ fn dollar_delimiters(text: &str) -> BTreeMap<&str, usize> {
         .collect()
 }
 
-/// 지금까지의 어휘 뒤에 오는 달러 인용이 코드인가 — `DO $$`, `… AS $$`, `DO LANGUAGE plpgsql $$`.
+/// 지금까지의 어휘 뒤에 오는 달러 인용이 코드인가 — `DO $$`, `… AS $$`, `DO LANGUAGE plpgsql $$`, PL/pgSQL의
+/// `EXECUTE $q$`·`EXECUTE format($q$`.
 fn opens_sql_body(tokens: &[SqlToken]) -> bool {
     let last = tokens.len().wrapping_sub(1);
     token_is(tokens, last, "do")
         || token_is(tokens, last, "as")
         || token_is(tokens, last.wrapping_sub(1), "language")
+        || token_is(tokens, last, "execute")
+        || token_is(tokens, last, "(")
+            && token_is(tokens, last.wrapping_sub(1), "format")
+            && token_is(tokens, last.wrapping_sub(2), "execute")
 }
 
 /// 이름 `tokens[start..end]`가 보간 자리나 열린 리터럴 경계와 맞닿았는가.
@@ -4587,6 +4630,27 @@ mod tests {
             ("COPY orders TO STDOUT", &["orders"], false),
             ("COPY \"Order\" FROM '/tmp/x.csv'", &["Order"], false),
             ("COPY INTO t FROM @stage", &["t"], false),
+            ("COPY INTO app.t (a, b) FROM 's3://b/x'", &["app.t"], false),
+            // 내보내기는 `FROM` 뒤가 관계고 위치는 관계도 읽지 못한 자리도 아니다.
+            ("COPY INTO 's3://b/x' FROM t1", &["t1"], false),
+            (
+                "COPY INTO @stage/x FROM t1 FILE_FORMAT = (TYPE = CSV)",
+                &["t1"],
+                false,
+            ),
+            ("COPY INTO @%t2 FROM (SELECT a FROM t1)", &["t1"], false),
+            (
+                "COPY INTO @s FROM t1; COPY t2 FROM STDIN",
+                &["t1", "t2"],
+                false,
+            ),
+            // 옛 문법의 `BINARY`는 이름 앞의 수식어다 — 이름이 뒤따르지 않으면 테이블 이름이다.
+            ("COPY BINARY t FROM STDIN", &["t"], false),
+            ("COPY BINARY \"Order\" TO STDOUT", &["Order"], false),
+            ("COPY BINARY {} FROM STDIN", &[], true),
+            ("COPY binary FROM STDIN", &["binary"], false),
+            ("COPY binary (a) TO STDOUT", &["binary"], false),
+            ("COPY binary.t TO STDOUT", &["binary.t"], false),
             (
                 "COPY (SELECT id FROM t1 JOIN t2 ON true) TO STDOUT",
                 &["t1", "t2"],
@@ -4609,6 +4673,8 @@ mod tests {
             "COPY users (id, name) FROM STDIN WITH (FORMAT csv)",
             "copy users to stdout",
             "COPY {} FROM STDIN BINARY",
+            "COPY BINARY users FROM STDIN",
+            "COPY binary FROM STDIN",
             "COPY (SELECT id FROM users) TO STDOUT",
         ] {
             assert!(looks_like_sql(sql, false), "{sql}");
@@ -4637,6 +4703,15 @@ mod tests {
                 "CREATE FUNCTION f() RETURNS int AS $$ SELECT a FROM t1 $$ LANGUAGE sql; SELECT 1 FROM t2",
                 &["t1", "t2"],
             ),
+            (
+                "CREATE FUNCTION f() RETURNS void AS $$ BEGIN EXECUTE $q$ DELETE FROM t1 $q$; UPDATE t2 SET a = 1; END $$ LANGUAGE plpgsql",
+                &["t1", "t2"],
+            ),
+            (
+                "DO $$ BEGIN EXECUTE format($q$ DELETE FROM t1 WHERE a = %L $q$, x); END $$",
+                &["t1"],
+            ),
+            ("SELECT execute, $q$ x FROM nope $q$ FROM t1", &["t1"]),
             ("SELECT * FROM t1 WHERE a = $1 AND b = $2", &["t1"]),
             ("SELECT * FROM a$b$c JOIN t1 ON true", &["a$b$c", "t1"]),
             ("SELECT $open$ x FROM t1", &["t1"]),
@@ -4644,6 +4719,14 @@ mod tests {
         for (sql, names) in cases {
             let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
             assert_eq!(sql_relations(sql).0, names, "{sql}");
+        }
+        // 문자열로 건너뛴 인용이 SQL 문장이면 읽지 못한 문장으로 센다 — 산문은 세지 않는다.
+        for (sql, unresolved) in [
+            ("SELECT cron.schedule('j', $$DELETE FROM logs$$)", true),
+            ("SELECT $$hello FROM nope$$ FROM t1", false),
+            ("DO $$ BEGIN DELETE FROM t1; END $$", false),
+        ] {
+            assert_eq!(sql_relations(sql).1, unresolved, "{sql}");
         }
         // 겹친 본문과 닫히지 않은 인용이 많아도 끝난다.
         let nested: String = (0..20_000).map(|i| format!("DO $t{i}$ ")).collect();

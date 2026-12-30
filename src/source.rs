@@ -1380,6 +1380,8 @@ fn harvest(
         .collect();
     let mut foreign_bodies: Vec<BodyItem<'_>> = Vec::new();
     let mut foreign_trait_methods: Vec<harvest::ForeignTraitMethod> = Vec::new();
+    let mut proxy_assoc_bodies: Vec<BodyItem<'_>> = Vec::new();
+    let mut proxy_decl_refs: Vec<harvest::DeclRef> = Vec::new();
     for block in &impls {
         let krate = modtree::crate_of(&block.items_module);
         let parts = harvest::impls_with_identities(
@@ -1399,6 +1401,8 @@ fn harvest(
         foreign_trait_methods.extend(parts.foreign_trait_methods);
         assoc_bodies.extend(parts.assoc_bodies);
         decl_refs.extend(parts.decl_refs);
+        proxy_assoc_bodies.extend(parts.proxy_assoc_bodies);
+        proxy_decl_refs.extend(parts.proxy_decl_refs);
     }
     let identities = identity_registry.identify(&mut vertices, &meta.workspace_root);
     drop(identity_registry);
@@ -1436,6 +1440,9 @@ fn harvest(
             proxy_bodies.push(body);
         }
     }
+    // 다른 크레이트의 타입이 소유한 사본도 그 타입이 정점으로 남았을 때만 쓴다 — 확정 간선은 impl 모듈이 이미 낸다.
+    proxy_assoc_bodies.retain(|body| vertex_ids.contains(body.id.as_str()));
+    proxy_decl_refs.retain(|r| vertex_ids.contains(r.owner.as_str()));
     // 연관 상수 초기식은 소유 타입·트레이트가 정점으로 남았을 때만 그 소유다. 같은 경로의 선언이 여럿이라
     // 소스 인스턴스 ID로 갈렸으면 어느 인스턴스의 상수인지 구문으로 모른다 — 선언 모듈이 소유한다(유령 정점 금지).
     // enum 판별값은 선언 위치로 제 인스턴스를 안다.
@@ -1498,7 +1505,7 @@ fn harvest(
                 // 조건부 고유 메서드는 그 조건에서만 트레이트 구현을 가린다. 조건은 메서드·`impl`에 단 것만이
                 // 아니다 — `#[cfg(test)] mod fake { impl super::S { .. } }`의 메서드는 선언한 모듈과 그 조상의
                 // 조건 아래에만 있다(정점 ID는 타입의 경로라 모듈 조건이 ID에 드러나지 않는다).
-                let declared_under = module_cfg_chain(&tree, &v.module)
+                let declared_under = modtree::module_cfg_chain(&tree, &v.module)
                     .into_iter()
                     .fold(v.cfg.clone(), |all, cfg| {
                         modtree::with_import_cfg(&all, &Some(cfg))
@@ -1636,6 +1643,25 @@ fn harvest(
             &fan_out_scope,
             &mut proxy_harvest,
         );
+        // 다른 크레이트의 타입에 단 impl의 연관 상수·연관 타입·헤더 제네릭도 같다 — 확정 의존은 impl을 적은 크레이트의
+        // 것이고, 그 타입에서는 추정으로만 닿는다. 타입 자신으로 가는 간선은 아래 연관 상수처럼 버린다.
+        let mut of_types = harvest::bodies_within(
+            &proxy_assoc_bodies,
+            &tree,
+            &dep_crates,
+            &method_index,
+            &fan_out_scope,
+            &mut proxy_harvest,
+        );
+        of_types.retain(|e| e.from != e.to);
+        proxied.extend(of_types);
+        proxied.extend(harvest::decl_edges_within(
+            &proxy_decl_refs,
+            &tree,
+            &dep_crates,
+            &method_index,
+            &mut proxy_harvest,
+        ));
         for e in &mut proxied {
             e.tentative = true;
         }
@@ -2603,7 +2629,7 @@ fn drop_impossible_edges(edges: &mut Vec<Edge>, vertices: &[Vertex], tree: &ModT
         };
         let chain = chains
             .entry(module.to_string())
-            .or_insert_with(|| module_cfg_chain(tree, module));
+            .or_insert_with(|| modtree::module_cfg_chain(tree, module));
         let own = source.and_then(|v| v.cfg.as_deref());
         !modtree::cfg_contradicts(
             std::iter::once(cfg)
@@ -2612,19 +2638,6 @@ fn drop_impossible_edges(edges: &mut Vec<Edge>, vertices: &[Vertex], tree: &ModT
         )
     });
     before - edges.len()
-}
-
-/// 모듈 `module`과 그 조상 모듈의 `mod` 선언에 단 `#[cfg]` 조건.
-fn module_cfg_chain(tree: &ModTree, module: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = Some(module.to_string());
-    while let Some(path) = cur {
-        if let Some(cfg) = tree.modules.get(&path).and_then(|m| m.cfg.clone()) {
-            out.push(cfg);
-        }
-        cur = modtree::parent_of(&path);
-    }
-    out
 }
 
 /// 임포트 표를 수렴시키며 남은 실측([`modtree::fill_imports_settled`])을 limitation으로 싣는다 — 다시 쌓아도 거둔

@@ -7,8 +7,11 @@
 같은 소스에서 dead·rules·cycles·deps·schema·routes 결과가 바뀐다. 선언 간선이 늘어 `rules --strict`와 `cycles --strict`가
 전에 놓친 의존·순환으로 실패할 수 있다. CLI 플래그와 문서 v1 형식은 그대로다. 라이브러리에서는 공개 구조체
 `harvest::Harvest`(`fan_out_edges`·`over_budget_method_calls`·`over_budget_method_names`·`unlinked_macro_names`),
-`harvest::ImplBlock`(`types`), `modtree::ModTree`(`extern_names`)에 필드를 더했다 — 구조체 리터럴로 만드는 호출자는 필드를
-채워야 한다.
+`harvest::ImplBlock`(`types`), `harvest::DeclRef`(`origin`), `graph::Edge`(`declaration`), `modtree::ModTree`
+(`extern_names`·`traits`), semantic feature의 `sem::Stats`(`fan_out_edges`·`over_budget`·`over_budget_names`)에 필드를
+더했다 — 구조체 리터럴로 만드는 호출자는 필드를 채워야 한다. `Harvest`·`ModTree`·`Stats`는 `..Default::default()`로,
+간선은 `Edge::new`·`Edge::maybe`로 만들면 되고, 모든 필드를 적은 패턴에는 `..`를 더한다. 심볼 레벨 문서의 간선은
+`declaration: true`를 달 수 있다(없으면 키가 빠진다).
 
 ### Added
 
@@ -17,22 +20,36 @@
 - `macro_rules!` 본문의 호출·구조체 리터럴·매크로 호출(`helper()`, `Lit { .. }`, `other!()`), 타입 상대 경로
   (`Made::build`)의 메서드, 메서드 호출(`.kick()`)에 추정 간선을 단다. 워크스페이스 아이템과 이름이 같은데 매크로를 정의한
   모듈에서 풀리지 않는 이름은 limitation으로 센다.
+- 타입 매개변수로 부른 연관 함수(`T::make()`, `T::Item::make()`, `<T as Tr>::make()`, 값으로 넘긴 `T::make`)와 트레이트 기본
+  구현의 `Self::stat()`을 트레이트의 선언·구현 메서드에 추정 간선으로 잇는다. 이전에는 간선도 한계 표시도 없이 빠져 쓰이는
+  구현이 `dead`에 나왔다. bound가 워크스페이스 트레이트로 풀리면 그 트레이트로 좁힌다.
 - 이름 팬아웃 간선의 총량을 수확마다 4,194,304개로 제한한다. 넘는 호출은 간선 없이 limitation으로 센다. 이전에는 호출마다의
   상한만 있어 277 KB 소스가 메모리 3.7 GB를 썼다(지금 약 1.1 GB).
 
 ### Changed
 
+- 함수·메서드의 제네릭 bound와 `where` 절은 `signature` 간선이다. `fn f<T: Tr>(t: T)`가 `fn f(t: impl Tr)`과 같은 `signature`
+  규칙을 받는다.
+- 심볼 레벨 순환은 트레이트 선언이 이름만 붙인 간선(supertrait·bound·연관 타입)을 빼고 본다. 간선은 `declaration: true`로
+  남아 dead·rules와 type·module 레벨 순환에 쓰인다.
 - rustc가 모르는 `--target`은 오류(종료 2)다. 이전에는 오타도 이름으로 추정해 조건부 코드를 지우고 종료 0으로 끝났다.
   rustc를 실행할 수 없을 때만 추정하고 limitation을 남기며, OS를 알아내지 못한 추정은 `unix`·`windows`를 판정하지 않는다.
 
 ### Fixed
 
 - `extern crate x as y`의 별칭을 경로 해석에 쓰고, `#[macro_use]`를 포함한 `extern crate` 선언을 그 의존의 사용으로 본다.
-- 알려진 읽기 전용 매크로가 아닌 매크로에 넘긴 URL 지역·필드는 바뀔 수 있어 `dynamic: false`로 확정하지 않는다.
+  별칭이 `#[cfg]` 뒤면 꺼진 빌드의 원래 의존도 남기고, 블록 안 `extern crate dep`은 같은 이름의 `mod dep`이 아니라 외부
+  크레이트로만 푼다.
+- impl의 연관 타입·연관 상수·헤더 bound·`implements` 간선에 impl이 놓인 모듈의 `#[cfg]`를 단다. 꺼진 모듈의 impl이 의존과
+  타입을 쓴 증거가 됐다. 다른 크레이트의 타입에 단 impl이면 확정 간선은 impl을 적은 모듈이 낸다.
+- 알려진 읽기 전용 매크로가 아닌 매크로에 넘긴 URL 지역·필드는 바뀔 수 있어 `dynamic: false`로 확정하지 않는다. 읽기 전용인지는
+  이름이 아니라 매크로가 온 곳으로 정한다 — `log!`라는 이름의 로컬 매크로는 믿지 않고, `use`로 들인 `tracing::info!`는 믿는다.
 - axum 라우터나 actix-web App·ServiceConfig를 받는 매크로를 `route-coverage:` 한계로 알린다. 이전에는 인자가 식으로 읽히면
   그 안의 등록이 조용히 빠졌다.
-- SQL `COPY t FROM STDIN`·`COPY t TO STDOUT`의 관계를 `t`로 읽는다(이전에는 `STDIN`). PostgreSQL 달러 인용은 문자열로
-  건너뛰고 `DO` 블록·함수 본문만 안의 문장을 읽는다.
+- SQL `COPY t FROM STDIN`·`COPY t TO STDOUT`·`COPY BINARY t`의 관계를 `t`로 읽는다(이전에는 `STDIN`·`BINARY`).
+  `COPY INTO '…' FROM t`의 `t`도 읽는다. PostgreSQL 달러 인용은 문자열로 건너뛰고 `DO` 블록·함수 본문·`EXECUTE`가 실행하는
+  문자열만 안의 문장을 읽는다. SQL처럼 보이는데 건너뛴 인용은 `unjoined-dynamic-relations:`로 센다.
+- `macro_rules!` 본문의 같은 메서드 호출을 되풀이해도 팬아웃 간선 예산을 한 번만 쓰고, 선언마다 소스 범위를 한 번만 잰다.
 
 ### 남은 범위
 

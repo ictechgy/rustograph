@@ -2842,13 +2842,18 @@ fn main() {
     for (from, to) in [
         ("layers::domain::Repo", "layers::infra::Store"),
         ("layers::domain::Limit", "layers::infra::MAX"),
-        ("layers::domain::keep", "layers::infra::Store"),
     ] {
         assert!(
             has_edge(&doc, from, to, EdgeKind::References),
             "{from} -> {to}"
         );
     }
+    assert!(has_edge(
+        &doc,
+        "layers::domain::keep",
+        "layers::infra::Store",
+        EdgeKind::Signature
+    ));
     assert!(has_edge(
         &doc,
         "layers::domain::Limit",
@@ -3012,5 +3017,582 @@ fn main() { n::go(); }
     assert!(
         counted[0].starts_with("1 names in macro_rules! bodies"),
         "{counted:?}"
+    );
+}
+
+/// `from`이 부르는 정점 — 정렬한 확정 call 간선의 대상이다.
+fn firm_calls(doc: &Document, from: &str) -> Vec<String> {
+    let mut found: Vec<String> = doc
+        .edges
+        .iter()
+        .filter(|e| e.from == from && e.kind == EdgeKind::Call && !e.tentative)
+        .map(|e| e.to.clone())
+        .collect();
+    found.sort();
+    found
+}
+
+/// 블록 안 `extern crate dep`의 `dep`은 모듈에 같은 이름의 `mod dep`이 있어도 외부 크레이트다 — 이름을 바꾸든, 그대로
+/// 두든, 그 이름에서 다시 `use`하든 같다. 블록의 일반 `use dep as x;`는 그대로 모듈이다.
+#[test]
+fn a_block_extern_crate_is_not_a_module_of_the_same_name() {
+    let ws = Workspace::new(
+        "block-extern",
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers=['app','dep']\nresolver='2'\n",
+            ),
+            (
+                "app/Cargo.toml",
+                "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ndep={path='../dep'}\n",
+            ),
+            (
+                "app/src/main.rs",
+                r#"
+mod dep { pub fn ping() {} }
+fn renamed() { extern crate dep as ext; ext::ping(); }
+fn plain() { extern crate dep; dep::ping(); }
+fn imported() { extern crate dep as ext; use ext::ping; ping(); }
+fn nested() { extern crate dep as ext; { use ext::sub; sub::pong(); } }
+fn own() { extern crate self as me; me::dep::ping(); }
+fn module() { use dep as local; local::ping(); }
+fn main() { renamed(); plain(); imported(); nested(); own(); module(); }
+"#,
+            ),
+            (
+                "dep/Cargo.toml",
+                "[package]\nname='dep'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            (
+                "dep/src/lib.rs",
+                "pub fn ping() {}\npub mod sub { pub fn pong() {} }\n",
+            ),
+        ],
+    );
+    let doc = symbols(ws.path());
+    for (from, to) in [
+        ("renamed", "dep::ping"),
+        ("plain", "dep::ping"),
+        ("imported", "dep::ping"),
+        ("nested", "dep::sub::pong"),
+        ("own", "app::dep::ping"),
+        ("module", "app::dep::ping"),
+    ] {
+        assert_eq!(firm_calls(&doc, &format!("app::{from}")), [to], "{from}");
+    }
+    assert_eq!(unused_deps(&ws, "."), Vec::<String>::new());
+}
+
+/// 워크스페이스 밖 의존도 같다 — 안을 볼 수 없는 크레이트의 호출이 같은 이름의 모듈로 가지 않고, 그 의존은 쓰인
+/// 것이다.
+#[test]
+fn a_block_extern_crate_uses_an_external_dependency() {
+    let ws = with_deps(
+        "block-extern-outside",
+        &[("dep", "pub fn ping() {}\n"), ("idle", "")],
+        "mod dep { pub fn ping() {} }\nfn main() { extern crate dep as ext; ext::ping(); }\n",
+    );
+    let doc = symbols(&ws.path().join("app"));
+    assert!(!has_edge(
+        &doc,
+        "app::main",
+        "app::dep::ping",
+        EdgeKind::Call
+    ));
+    assert_reported(&analysis::dead(&doc).unwrap(), &["app::dep::ping"]);
+    assert_eq!(unused_deps(&ws, "app"), ["idle"]);
+}
+
+/// 공개 함수의 제약은 `impl Tr`로 쓰든 제네릭 bound·where 절로 쓰든 같은 `signature` 간선이고, 같은 설정에서 같은
+/// 규칙 결과를 낸다. 메서드(트레이트·고유·워크스페이스 밖 타입의 impl)도 같다. 타입 선언의 bound는 `references`다.
+#[test]
+fn generic_bounds_of_public_functions_obey_the_signature_rule() {
+    let head = "components:\n  app: [app]\n  api: ['app::api']\n  infra: ['app::infra']\n";
+    let forbid = format!("{head}deps:\n  api: [infra]\nsignature:\n  api: [api]\n");
+    let allow = format!("{head}deps:\n  api: []\nsignature:\n  api: [api, infra]\n");
+    // `rules --strict`의 종료 코드.
+    let strict = |ws: &Workspace, config: &str| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_rustograph"))
+            .args(["rules", "--strict", "--config"])
+            .arg(ws.path().join(config))
+            .arg("--dir")
+            .arg(ws.path())
+            .output()
+            .unwrap();
+        out.status.code()
+    };
+    for (tag, item, from) in [
+        (
+            "impl",
+            "pub fn keep(_: impl crate::infra::Store) {}",
+            "keep",
+        ),
+        (
+            "bound",
+            "pub fn keep<T: crate::infra::Store>(_: T) {}",
+            "keep",
+        ),
+        (
+            "where",
+            "pub fn keep<T>(_: T) where T: crate::infra::Store {}",
+            "keep",
+        ),
+        (
+            "method",
+            "pub struct S; impl S { pub fn m<T: crate::infra::Store>(&self, _: T) {} }",
+            "S::m",
+        ),
+        (
+            "trait",
+            "pub trait Tr { fn m<T: crate::infra::Store>(&self, _: T); }",
+            "Tr::m",
+        ),
+    ] {
+        let ws = Workspace::new(
+            &format!("signature-{tag}"),
+            &[
+                ("Cargo.toml", &manifest("app")),
+                ("forbid.yml", &forbid),
+                ("allow.yml", &allow),
+                (
+                    "src/lib.rs",
+                    &format!(
+                        "pub mod infra {{ pub trait Store {{}} }}\npub mod api {{ {item} }}\n"
+                    ),
+                ),
+            ],
+        );
+        let doc = symbols(ws.path());
+        let from = format!("app::api::{from}");
+        let kinds: Vec<EdgeKind> = doc
+            .edges
+            .iter()
+            .filter(|e| e.from == from && e.to == "app::infra::Store")
+            .map(|e| e.kind)
+            .collect();
+        assert_eq!(kinds, [EdgeKind::Signature], "{tag}");
+        assert_eq!(strict(&ws, "forbid.yml"), Some(1), "{tag}");
+        assert_eq!(strict(&ws, "allow.yml"), Some(0), "{tag}");
+    }
+
+    let ws = Workspace::new(
+        "signature-types",
+        &[
+            ("Cargo.toml", &manifest("app")),
+            ("forbid.yml", &forbid),
+            ("allow.yml", &allow),
+            (
+                "src/lib.rs",
+                "pub mod infra { pub trait Store {} }\n\
+                 pub mod api { pub struct Keep<T: crate::infra::Store>(T); }\n",
+            ),
+        ],
+    );
+    let doc = symbols(ws.path());
+    assert!(has_edge(
+        &doc,
+        "app::api::Keep",
+        "app::infra::Store",
+        EdgeKind::References
+    ));
+    assert_eq!(strict(&ws, "forbid.yml"), Some(0));
+    assert_eq!(strict(&ws, "allow.yml"), Some(1));
+}
+
+/// CLI의 표준 출력(JSON)에서 `key` 목록의 각 항목을 `field` 값으로.
+fn cli_list(dir: &Path, args: &[&str], key: &str, field: &str) -> Vec<String> {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rustograph"))
+        .args(args)
+        .args(["--format", "json", "--dir"])
+        .arg(dir)
+        .output()
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    json[key]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v[field].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// 꺼진 모듈 안의 impl은 그 모듈 조건 아래에만 있다 — self 타입이 켜져 있어도 연관 타입·연관 상수·헤더 bound·
+/// implements 간선이 조건 없이 남으면 어느 빌드에도 없는 구현이 의존을 쓴 증거가 된다.
+#[test]
+fn impls_in_disabled_modules_are_not_evidence() {
+    let items = "pub struct Row;\npub const fn n() -> u8 { 1 }\npub trait T {}\n";
+    let bodies = [
+        (
+            "type",
+            "impl super::Has for super::S { type Item = dep::Row; }",
+        ),
+        ("const", "impl super::S { pub const N: u8 = dep::n(); }"),
+        ("bound", "impl<A: dep::T> super::Gen for super::P<A> {}"),
+        (
+            "nested",
+            "pub mod deep { impl crate::Has for crate::S { type Item = dep::Row; } }",
+        ),
+    ];
+    for (tag, body) in bodies {
+        let main = |cfg: &str| {
+            format!(
+                "struct S;\nstruct P<A>(A);\ntrait Has {{ type Item; }}\ntrait Gen {{}}\n{cfg}\nmod off {{ {body} }}\nfn main() {{ let _ = S; }}\n"
+            )
+        };
+        let ws = |name: &str, cfg: &str| {
+            with_deps(&format!("impl-{name}-{tag}"), &[("dep", items)], &main(cfg))
+        };
+        assert_eq!(
+            unused_deps(&ws("never", "#[cfg(any())]"), "app"),
+            ["dep"],
+            "{tag}"
+        );
+        // 켜질 수 있는 모듈의 같은 impl은 그 조건을 단 쓴 증거다.
+        for (name, cfg, on) in [
+            ("on", "", None),
+            ("test", "#[cfg(test)]", Some("test")),
+            ("unix", "#[cfg(unix)]", Some("unix")),
+        ] {
+            let ws = ws(name, cfg);
+            assert!(unused_deps(&ws, "app").is_empty(), "{tag}: {name}");
+            let opts = source::Options {
+                symbol_level: true,
+                include_deps: true,
+                ..Default::default()
+            };
+            let doc = source::load(&ws.path().join("app"), &opts).unwrap();
+            let used: Vec<_> = doc
+                .edges
+                .iter()
+                .filter(|e| e.to.starts_with("dep") && e.kind != EdgeKind::Depends)
+                .filter(|e| e.from != "app::off")
+                .map(|e| e.cfg.as_deref())
+                .collect();
+            assert!(!used.is_empty(), "{tag}: {name}");
+            assert!(used.iter().all(|cfg| *cfg == on), "{tag}: {name}: {used:?}");
+        }
+    }
+}
+
+/// 테스트 모듈의 impl만 쓰는 타입은 `dead --exclude-tests`에서 그대로 보인다. 두 모듈이 같은 조건이면 간선은 조건을
+/// 거듭 달지 않는다.
+#[test]
+fn a_test_only_impl_does_not_keep_its_associated_type_alive() {
+    let ws = Workspace::new(
+        "impl-test-dead",
+        &[
+            ("Cargo.toml", &manifest("app")),
+            (
+                "src/main.rs",
+                r#"
+struct S;
+struct Row;
+struct Used;
+trait Has { type Item; }
+trait Make { fn make(&self) -> u8 { 0 } }
+fn only_in_tests() -> u8 { 1 }
+#[cfg(test)]
+mod tests {
+    struct Local;
+    impl super::Has for super::S { type Item = super::Row; }
+    impl super::Has for Local { type Item = super::Row; }
+    impl super::Make for u8 { fn make(&self) -> u8 { super::only_in_tests() } }
+}
+impl Has for u8 { type Item = Used; }
+impl Make for S {}
+fn uses<T: Has>() -> Used { Used }
+fn main() { let _ = S.make(); let _ = uses::<u8>(); }
+"#,
+            ),
+        ],
+    );
+    let dead = cli_list(ws.path(), &["dead", "--exclude-tests"], "findings", "id");
+    assert_eq!(dead, ["app::Row", "app::only_in_tests"]);
+    let doc = symbols(ws.path());
+    let cfg = |from: &str, to: &str| {
+        let e = doc
+            .edges
+            .iter()
+            .find(|e| e.from == from && e.to == to)
+            .unwrap_or_else(|| panic!("{from} -> {to}"));
+        e.cfg.clone()
+    };
+    assert_eq!(cfg("app::S", "app::Row").as_deref(), Some("test"));
+    assert_eq!(cfg("app::S", "app::Has").as_deref(), Some("test"));
+    assert_eq!(cfg("app::tests::Local", "app::Row"), None);
+    assert_eq!(cfg("app::tests::Local", "app::Has"), None);
+}
+
+/// 다른 크레이트의 타입에 단 impl의 의존은 impl을 적은 크레이트의 것이다. 그 타입에서는 추정으로만 닿는다.
+#[test]
+fn an_impl_for_another_members_type_depends_from_its_own_crate() {
+    let member = |name: &str, deps: &str| {
+        format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n[dependencies]\n{deps}")
+    };
+    let wire = "wire={path='../wire'}\n";
+    for (tag, body) in [
+        ("type", "impl Has for model::S { type X = wire::Row; }"),
+        (
+            "const",
+            "impl Lim for model::S { const N: u8 = wire::n(); }",
+        ),
+        ("bound", "impl<A: wire::T> Gen for model::P<A> {}"),
+    ] {
+        let ws = Workspace::new(
+            &format!("impl-other-{tag}"),
+            &[
+                (
+                    "Cargo.toml",
+                    "[workspace]\nresolver='2'\nmembers=['app','model','wire']\n",
+                ),
+                (
+                    "app/Cargo.toml",
+                    &member("app", &format!("model={{path='../model'}}\n{wire}")),
+                ),
+                (
+                    "app/src/main.rs",
+                    &format!(
+                        "trait Has {{ type X; }}\ntrait Lim {{ const N: u8; }}\ntrait Gen {{}}\n{body}\nfn main() {{ let _ = model::S; }}\n"
+                    ),
+                ),
+                ("model/Cargo.toml", &member("model", wire)),
+                (
+                    "model/src/lib.rs",
+                    "pub struct S;\npub struct P<A>(pub A);\n",
+                ),
+                ("wire/Cargo.toml", &member("wire", "")),
+                (
+                    "wire/src/lib.rs",
+                    "pub struct Row;\npub trait T {}\npub const fn n() -> u8 { 1 }\n",
+                ),
+            ],
+        );
+        let pairs: Vec<(String, String)> = cli_list(ws.path(), &["deps"], "unused", "package")
+            .into_iter()
+            .zip(cli_list(ws.path(), &["deps"], "unused", "dep"))
+            .collect();
+        assert_eq!(pairs, [("model".to_string(), "wire".to_string())], "{tag}");
+        let doc = symbols(ws.path());
+        let to_wire: Vec<(&str, bool)> = doc
+            .edges
+            .iter()
+            .filter(|e| e.to.starts_with("wire::") && e.kind != EdgeKind::Contains)
+            .filter(|e| !e.from.starts_with("wire"))
+            .map(|e| (e.from.as_str(), e.tentative))
+            .collect();
+        let owner = if tag == "bound" {
+            "model::P"
+        } else {
+            "model::S"
+        };
+        assert_eq!(to_wire, [("app", false), (owner, true)], "{tag}");
+    }
+}
+
+/// 타입 매개변수나 트레이트 기본 구현의 `Self`로 부른 연관 함수는 구현 가운데 하나를 부른다 — 선언과 모든 구현에 추정
+/// 간선을 단다. 구현 안에서만 부르는 함수도 닿는다.
+#[test]
+fn static_calls_through_type_parameters_reach_the_implementations() {
+    let items = r#"
+trait Codec { fn make() -> u8; }
+trait Holds { type Item: Codec; }
+struct A;
+struct T;
+fn helper() -> u8 { 1 }
+impl Codec for A { fn make() -> u8 { helper() } }
+impl Holds for A { type Item = A; }
+impl T { fn make() -> u8 { 9 } }
+impl A { fn make(_n: u8) -> u8 { 8 } }
+"#;
+    for (tag, run, main) in [
+        ("bound", "fn run<T: Codec>() -> u8 { T::make() }", "run::<A>()"),
+        (
+            "where",
+            "fn run<T>() -> u8 where T: Codec { T::make() }",
+            "run::<A>()",
+        ),
+        (
+            "assoc",
+            "fn run<T: Holds>() -> u8 { T::Item::make() }",
+            "run::<A>()",
+        ),
+        (
+            "qualified",
+            "fn run<T: Codec>() -> u8 { <T as Codec>::make() }",
+            "run::<A>()",
+        ),
+        (
+            "qualified-assoc",
+            "fn run<T: Holds>() -> u8 { <<T as Holds>::Item as Codec>::make() }",
+            "run::<A>()",
+        ),
+        ("relative", "fn run<T: Codec>() -> u8 { <T>::make() }", "run::<A>()"),
+        (
+            "value",
+            "fn run<T: Codec>() -> u8 { Some(()).map(|_| 0).map_or_else(T::make, |n| n) }",
+            "run::<A>()",
+        ),
+        (
+            "qualified-value",
+            "fn run<T: Codec>() -> u8 { None.unwrap_or_else(<T as Codec>::make) }",
+            "run::<A>()",
+        ),
+        (
+            "local-fn",
+            "fn run() -> u8 { fn inner<U: Codec>() -> u8 { U::make() } inner::<A>() }",
+            "run()",
+        ),
+        (
+            "macro-tokens",
+            "macro_rules! pick { ($($t:tt)*) => { 1 } }\nfn run<T: Codec>() -> u8 { pick!(a => T::make()) }",
+            "run::<A>()",
+        ),
+        (
+            "impl-param",
+            "struct W<T>(T);\nimpl<T: Codec> W<T> { fn run() -> u8 { T::make() } }",
+            "W::<A>::run()",
+        ),
+    ] {
+        let ws = Workspace::new(
+            &format!("static-dispatch-{tag}"),
+            &[
+                ("Cargo.toml", &manifest("gen")),
+                (
+                    "src/main.rs",
+                    &format!("{items}{run}\nfn main() {{ let _ = {main}; }}\n"),
+                ),
+            ],
+        );
+        let doc = symbols(ws.path());
+        let report = analysis::dead(&doc).unwrap();
+        assert_not_reported(
+            &report,
+            &["gen::A::<Codec>::make", "gen::Codec::make", "gen::helper"],
+        );
+        // 타입 매개변수로는 고유 메서드를 부를 수 없다 — 매개변수와 이름이 같은 구조체의 것도 아니다.
+        assert_reported(&report, &["gen::T::make", "gen::A::make"]);
+        let firm: Vec<&str> = doc
+            .edges
+            .iter()
+            .filter(|e| e.to == "gen::A::<Codec>::make" && e.kind != EdgeKind::Contains)
+            .filter(|e| !e.tentative)
+            .map(|e| e.from.as_str())
+            .collect();
+        assert!(firm.is_empty(), "{tag}: {firm:?}");
+        assert!(
+            doc.limitations.iter().any(|l| l.contains("name fan-out")),
+            "{tag}: {:?}",
+            doc.limitations
+        );
+    }
+}
+
+/// 트레이트 기본 구현과 워크스페이스 밖 타입의 impl 안 `Self::stat()`도 같다. 전에는 "해석하지 못한 경로"로만 셌다.
+#[test]
+fn self_calls_in_default_methods_reach_the_implementations() {
+    let ws = Workspace::new(
+        "self-dispatch",
+        &[
+            ("Cargo.toml", &manifest("gen")),
+            (
+                "src/main.rs",
+                r#"
+trait Fac { fn stat() -> u8; fn go(&self) -> u8 { Self::stat() } }
+struct F;
+fn only_in_stat() -> u8 { 1 }
+impl Fac for F { fn stat() -> u8 { only_in_stat() } }
+trait Ext { fn base() -> u8 { ext_base() } fn call(&self) -> u8; }
+fn ext_base() -> u8 { 2 }
+impl Ext for u8 { fn call(&self) -> u8 { Self::base() } }
+struct Idle;
+impl Idle { fn stat() -> u8 { 3 } }
+fn main() { let _ = (F.go(), 1u8.call()); let _ = Idle; }
+"#,
+            ),
+        ],
+    );
+    let doc = symbols(ws.path());
+    let report = analysis::dead(&doc).unwrap();
+    assert_eq!(unreachable_ids(&report), ["gen::Idle::stat"]);
+    // 하나는 `impl Ext for u8`의 `u8`이다 — `Self::..` 호출은 이제 미해석으로 세지 않는다.
+    assert!(
+        doc.limitations
+            .iter()
+            .any(|l| l.starts_with("1 path references could not be resolved")),
+        "{:?}",
+        doc.limitations
+    );
+}
+
+/// bound가 워크스페이스 트레이트로 풀리면 그 트레이트의 구현만 후보다. 메서드가 bound의 supertrait 것이면 어느
+/// 트레이트인지 몰라 같은 이름 전부가 후보다.
+#[test]
+fn a_resolved_bound_narrows_static_dispatch_to_its_trait() {
+    let ws = Workspace::new(
+        "static-narrow",
+        &[
+            ("Cargo.toml", &manifest("gen")),
+            (
+                "src/main.rs",
+                r#"
+mod left { pub trait Left { fn make() -> u8; } }
+mod right { pub trait Right { fn make() -> u8; fn other() -> u8; } }
+use left::Left as Aliased;
+struct A;
+struct B;
+fn from_left() -> u8 { 1 }
+fn from_right() -> u8 { 2 }
+impl left::Left for A { fn make() -> u8 { from_left() } }
+impl Aliased for B { fn make() -> u8 { from_left() } }
+impl right::Right for A { fn make() -> u8 { from_right() } fn other() -> u8 { 3 } }
+fn run<T: Aliased>() -> u8 { T::make() }
+trait Sub: right::Right {}
+impl Sub for A {}
+fn sub<T: Sub>() -> u8 { T::other() }
+fn main() { let _ = (run::<A>(), run::<B>(), sub::<A>()); }
+"#,
+            ),
+        ],
+    );
+    let doc = symbols(ws.path());
+    let report = analysis::dead(&doc).unwrap();
+    assert_eq!(
+        unreachable_ids(&report),
+        [
+            "gen::A::<Right>::make",
+            "gen::from_right",
+            "gen::right::Right::make"
+        ]
+    );
+}
+
+/// 이을 워크스페이스 메서드가 없는 `T::default()`·`T::MAX`는 간선도 팬아웃 셈도 만들지 않는다.
+#[test]
+fn static_calls_without_a_workspace_candidate_add_nothing() {
+    let ws = Workspace::new(
+        "static-external",
+        &[
+            ("Cargo.toml", &manifest("gen")),
+            (
+                "src/main.rs",
+                r#"
+trait Lim { const MAX: u8; }
+impl Lim for u8 { const MAX: u8 = 3; }
+struct S;
+impl S { fn default() -> u8 { 1 } }
+fn run<T: Default + Lim>() -> (T, u8) { (T::default(), T::MAX) }
+fn main() { let _ = run::<u8>(); let _ = S; }
+"#,
+            ),
+        ],
+    );
+    let doc = symbols(ws.path());
+    let report = analysis::dead(&doc).unwrap();
+    assert_eq!(unreachable_ids(&report), ["gen::S::default"]);
+    assert!(
+        !doc.limitations.iter().any(|l| l.contains("name fan-out")),
+        "{:?}",
+        doc.limitations
     );
 }

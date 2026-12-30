@@ -8,6 +8,7 @@
 //! 한계를 남긴다. 도메인(프레임워크)은 제어 흐름이 아닌 식([`Flow::leaf`])만 안다.
 
 use super::common::{pat_ident, str_lit, Presence};
+use super::macros::MacroKind;
 use super::scope::{Looked, Scopes, Slot};
 use crate::harvest::path_segments;
 use proc_macro2::Span;
@@ -51,7 +52,11 @@ pub(super) trait Flow: Sized {
         region: Region,
     ) -> Option<Self::V>;
 
-    /// 펼치지 않는 매크로(인자를 식으로 읽지 못했거나 [`is_reading_macro`]가 아니다) — 추적 값이 안에서
+    /// 매크로 호출을 어떻게 읽을 것인가 — 지금 걷는 함수의 모듈에서 이름의 출처를 본다
+    /// ([`super::common::Ctx::macro_kind`]).
+    fn macro_kind(&self, m: &syn::Macro) -> MacroKind;
+
+    /// 펼치지 않는 매크로(인자를 식으로 읽지 못했거나 읽기만 하는 매크로가 아니다) — 추적 값이 안에서
     /// 쓰였을 수 있다.
     fn opaque_macro(&mut self, _m: &syn::Macro) {}
 
@@ -746,7 +751,8 @@ trait Walk: Flow + Sized {
     /// (`tokio::join!`·`vec!`·`println!`·`assert!`)으로 읽는다. 못 읽으면 도메인에 알린다.
     fn walk_mac(&mut self, m: &syn::Macro) -> Option<Self::V> {
         let f = self;
-        if is_select(m) {
+        let kind = f.macro_kind(m);
+        if kind == MacroKind::Select {
             let Ok(SelectArms(arms)) = m.parse_body::<SelectArms>() else {
                 f.opaque_macro(m);
                 return None;
@@ -782,7 +788,7 @@ trait Walk: Flow + Sized {
         match m.parse_body_with(parser) {
             Ok(args) => {
                 // `add!(router)`는 인자가 식이어도 본문이 등록을 더할 수 있다.
-                if !is_reading_macro(m) {
+                if kind == MacroKind::Opaque {
                     f.opaque_macro(m);
                 }
                 for a in &args {
@@ -935,71 +941,4 @@ impl syn::parse::Parse for SelectArms {
         }
         Ok(SelectArms(arms))
     }
-}
-
-/// 매크로 이름이 `select`로 끝나는가(`tokio::select!`·`futures::select!`).
-pub(super) fn is_select(m: &syn::Macro) -> bool {
-    m.path.segments.last().is_some_and(|s| s.ident == "select")
-}
-
-/// 인자를 읽거나 옮기기만 한다고 알려진 매크로인가 — 이름만 본다(std, tokio·futures의 합류, log·tracing, anyhow).
-/// 그 밖의 매크로는 `$s.push_str(..)`처럼 넘겨받은 지역을 바꿀 수 있다. `write!`·`writeln!`은 첫 인자를 바꾸므로
-/// 호출자가 따로 다룬다.
-pub(super) fn is_reading_macro(m: &syn::Macro) -> bool {
-    m.path.segments.last().is_some_and(|s| {
-        matches!(
-            s.ident.to_string().as_str(),
-            "format"
-                | "format_args"
-                | "print"
-                | "println"
-                | "eprint"
-                | "eprintln"
-                | "write"
-                | "writeln"
-                | "panic"
-                | "todo"
-                | "unimplemented"
-                | "unreachable"
-                | "assert"
-                | "assert_eq"
-                | "assert_ne"
-                | "debug_assert"
-                | "debug_assert_eq"
-                | "debug_assert_ne"
-                | "dbg"
-                | "vec"
-                | "matches"
-                | "concat"
-                | "stringify"
-                | "env"
-                | "option_env"
-                | "include_str"
-                | "include_bytes"
-                | "cfg"
-                | "line"
-                | "file"
-                | "module_path"
-                | "join"
-                | "try_join"
-                | "select"
-                | "log"
-                | "trace"
-                | "debug"
-                | "info"
-                | "warn"
-                | "error"
-                | "event"
-                | "span"
-                | "trace_span"
-                | "debug_span"
-                | "info_span"
-                | "warn_span"
-                | "error_span"
-                | "anyhow"
-                | "bail"
-                | "ensure"
-                | "json"
-        )
-    })
 }
