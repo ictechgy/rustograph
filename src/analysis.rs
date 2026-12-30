@@ -928,9 +928,13 @@ impl<'a> FirmGraph<'a> {
         let mut numbers: HashMap<&str, usize> =
             names.iter().enumerate().map(|(i, id)| (*id, i)).collect();
         let data_types = symbol_level_data_types(doc);
+        let symbols = doc.level == Level::Symbol;
         let mut edges = Vec::new();
         for e in doc.edges.iter().filter(|e| {
-            e.kind.is_dependency() && !e.tentative && !is_data_recursion(e, &data_types)
+            e.kind.is_dependency()
+                && !e.tentative
+                && !(symbols && e.declaration)
+                && !is_data_recursion(e, &data_types)
         }) {
             let from = number_of(&mut numbers, &mut names, &e.from);
             let to = number_of(&mut numbers, &mut names, &e.to);

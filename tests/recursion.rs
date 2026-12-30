@@ -182,3 +182,103 @@ fn alias_recursion_is_not_a_symbol_level_cycle() {
     let modules = doc.view(rustograph::graph::Level::Module).unwrap();
     assert_eq!(members(&modules), [["aliasrec::a", "aliasrec::b"]]);
 }
+
+/// `main.rs` 하나짜리 크레이트의 심볼 레벨 문서.
+fn symbols_of(name: &str, main: &str) -> rustograph::graph::Document {
+    let root = std::env::temp_dir().join(format!("rustograph-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n[workspace]\n"),
+    )
+    .unwrap();
+    std::fs::write(root.join("src/main.rs"), main).unwrap();
+    let doc = source::load(
+        &root,
+        &source::Options {
+            symbol_level: true,
+            ..Default::default()
+        },
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+    doc.unwrap()
+}
+
+/// 문서의 순환마다 멤버 목록.
+fn cycle_members(doc: &rustograph::graph::Document) -> Vec<Vec<String>> {
+    let report = analysis::cycles(doc);
+    report.cycles.into_iter().map(|c| c.members).collect()
+}
+
+/// 트레이트 선언이 서로를 이름 붙이는 고리는 재귀하는 코드가 아니다 — 심볼 레벨 순환이 아니다. 간선은 그대로 있어
+/// dead와 상위 레벨 순환에 쓰인다.
+#[test]
+fn trait_declarations_naming_each_other_are_not_symbol_level_cycles() {
+    for (name, main, from, to) in [
+        (
+            "supertraitrec",
+            "pub trait Node: AsRef<Tree<Self>> + Sized {}\npub struct Tree<N: Node> { pub n: N }\n",
+            "Node",
+            "Tree",
+        ),
+        (
+            "assocrec",
+            "pub trait Expr { type V: Visitor<E = Self>; }\npub trait Visitor { type E: Expr; }\n",
+            "Expr",
+            "Visitor",
+        ),
+        (
+            "paramrec",
+            "pub trait Left<R: Right<Self>>: Sized {}\npub trait Right<L> where L: Left<Self>, Self: Sized {}\n",
+            "Left",
+            "Right",
+        ),
+    ] {
+        let doc = symbols_of(name, &format!("{main}fn main() {{}}\n"));
+        assert_eq!(cycle_members(&doc), Vec::<Vec<String>>::new(), "{name}");
+        let (from, to) = (format!("{name}::{from}"), format!("{name}::{to}"));
+        let e = doc
+            .edges
+            .iter()
+            .find(|e| e.from == from && e.to == to)
+            .unwrap_or_else(|| panic!("{from} -> {to}"));
+        assert!(e.declaration && !e.tentative, "{e:?}");
+        let types = doc.view(rustograph::graph::Level::Type).unwrap();
+        assert!(types.edges.iter().all(|e| !e.declaration), "{name}");
+        assert_eq!(cycle_members(&types), [[from, to]], "{name}");
+    }
+}
+
+/// 같은 트레이트가 연관 상수 초기식에서 코드를 부르면 그 고리는 재귀다. 초기식과 선언이 같은 대상을 이름 붙여도
+/// 선언 간선이 본문 간선을 가리지 않는다.
+#[test]
+fn trait_constant_initializers_still_make_symbol_level_cycles() {
+    let doc = symbols_of(
+        "constrec",
+        "pub trait Limits { const MAX: usize = limit(); }\n\
+         struct A;\nimpl Limits for A {}\n\
+         pub const fn limit() -> usize { if false { <A as Limits>::MAX } else { 1 } }\n\
+         fn main() { let _ = limit(); }\n",
+    );
+    assert_eq!(
+        cycle_members(&doc),
+        [["constrec::A", "constrec::Limits", "constrec::limit"]]
+    );
+    let doc = symbols_of(
+        "bothrec",
+        "pub trait Other { const Y: usize = <A as One>::X; }\n\
+         pub trait One: Other { const X: usize = <A as Other>::Y; }\n\
+         struct A;\nimpl Other for A {}\nimpl One for A { const X: usize = 1; }\n\
+         fn main() { let _ = <A as One>::X; }\n",
+    );
+    let e = doc
+        .edges
+        .iter()
+        .find(|e| e.from == "bothrec::One" && e.to == "bothrec::Other")
+        .unwrap();
+    assert!(!e.declaration && !e.tentative, "{e:?}");
+    assert_eq!(
+        cycle_members(&doc),
+        [["bothrec::A", "bothrec::One", "bothrec::Other"]]
+    );
+}

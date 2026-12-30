@@ -137,14 +137,25 @@ pub struct DeclRef {
     /// 판 이후의 `::dep`은 외부 크레이트라 선언 모듈의 같은 이름 아이템을 보지 않는다. 필드 타입·별칭 우변·매크로 본문은
     /// 아직 이 구분을 쓰지 않는다.
     pub leading_colon: bool,
-    /// 함수·메서드 시그니처의 일부인가 — 제네릭 매개변수의 bound와 where 절이다. `fn f<T: Tr>(t: T)`와 `fn f(t: impl
-    /// Tr)`은 같은 공개 API라 간선도 같은 `signature`여야 한다. `references`면 계층 규칙의 `signature` 정책이 적은
-    /// 문법에 따라 통과하거나 실패한다. 타입·트레이트·impl 헤더의 선언은 `references`다.
-    pub signature: bool,
+    /// 경로를 적은 선언의 종류 — 간선의 종류와 심볼 순환에서의 쓰임을 정한다.
+    pub origin: DeclOrigin,
     /// 소유 아이템의 선언 파일 — 같은 경로의 선언이 여럿이면 소스 인스턴스 ID로 옮길 때 쓴다.
     pub file: PathBuf,
     /// 소유 아이템의 파일 안 바이트 시작 위치(syn span, 속성 포함).
     pub start: usize,
+}
+
+/// 선언 참조([`DeclRef`])를 적은 선언의 종류.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DeclOrigin {
+    /// 타입·별칭 선언, impl 헤더와 연관 타입, `macro_rules!` 본문 — `references` 간선이다.
+    Item,
+    /// 함수·메서드의 제네릭 bound와 where 절. `fn f<T: Tr>(t: T)`와 `fn f(t: impl Tr)`은 같은 공개 API라 간선도 같은
+    /// `signature`다. `references`면 계층 규칙의 `signature` 정책이 적은 문법에 따라 통과하거나 실패한다.
+    Signature,
+    /// 트레이트 선언의 supertrait·제네릭 bound·연관 타입 — [`Edge::declaration`]을 단 `references` 간선이다.
+    Trait,
 }
 
 /// 선언 참조 경로([`DeclRef`])·시그니처 경로가 놓인 자리 — 경로를 어느 이름공간에서 해석할지 정한다.
@@ -471,7 +482,8 @@ pub(crate) fn decls_with_markers<'a>(
                         &t.generics,
                         file,
                         item_range().start,
-                    );
+                    )
+                    .of_trait();
                     owner.push_generics(&t.generics, &cfg, &mut out.decl_refs);
                     owner.push_bounds(&t.supertraits, &cfg, &mut out.decl_refs);
                     // 트레이트 기본 메서드는 트레이트 소유 메서드 정점이다.
@@ -485,7 +497,8 @@ pub(crate) fn decls_with_markers<'a>(
                                 &[&t.generics, &ty.generics],
                                 file,
                                 item_range().start,
-                            );
+                            )
+                            .of_trait();
                             owner.push_generics(&ty.generics, &own, &mut out.decl_refs);
                             owner.push_bounds(&ty.bounds, &own, &mut out.decl_refs);
                             if let Some((_, default)) = &ty.default {
@@ -693,7 +706,7 @@ pub(crate) fn decls_with_markers<'a>(
                                     slot,
                                     root_fallback: true,
                                     leading_colon: false,
-                                    signature: false,
+                                    origin: DeclOrigin::Item,
                                     file: file.clone(),
                                     start: item_range().start,
                                 });
@@ -1480,7 +1493,7 @@ pub(crate) fn decl_edges_within(
         let head = tree
             .entry_crate(&module, &r.path, dep_crates, targets)
             .map(|target| Resolved { target, cfg: None });
-        let kind = if r.signature {
+        let kind = if r.origin == DeclOrigin::Signature {
             EdgeKind::Signature
         } else {
             EdgeKind::References
@@ -1505,6 +1518,7 @@ pub(crate) fn decl_edges_within(
                 Edge::new(r.owner.clone(), to.target, kind)
             };
             e.cfg = cfg;
+            e.declaration = r.origin == DeclOrigin::Trait;
             edges.push(e);
         }
     }
@@ -1761,8 +1775,8 @@ struct DeclOwner<'a> {
     /// const 제네릭 매개변수 — 표현식 자리(배열 길이 `[u8; N]`, `{N}` 인자)의 `N`은 그 매개변수고, 맨 인자
     /// (`Buf<N>`)의 `N`은 같은 이름의 타입이 없으면 그 매개변수다.
     const_params: BTreeSet<String>,
-    /// 모은 경로가 함수·메서드 시그니처의 것인가([`DeclRef::signature`]).
-    signature: bool,
+    /// 모은 경로에 달 선언의 종류([`DeclRef::origin`]).
+    origin: DeclOrigin,
     file: &'a PathBuf,
     start: usize,
 }
@@ -1811,20 +1825,26 @@ impl<'a> DeclOwner<'a> {
                 .flat_map(|generics| generics.const_params())
                 .map(|param| param.ident.to_string())
                 .collect(),
-            signature: false,
+            origin: DeclOrigin::Item,
             file,
             start,
         }
     }
 
-    /// 함수·메서드의 제네릭 bound와 where 절을 시그니처의 경로로 넣는다([`DeclRef::signature`]).
+    /// 이 소유자가 트레이트 선언이다 — 모은 경로에 [`DeclOrigin::Trait`]를 단다.
+    fn of_trait(mut self) -> DeclOwner<'a> {
+        self.origin = DeclOrigin::Trait;
+        self
+    }
+
+    /// 함수·메서드의 제네릭 bound와 where 절을 시그니처의 경로로 넣는다([`DeclOrigin::Signature`]).
     fn push_signature_generics(
         mut self,
         generics: &syn::Generics,
         cfg: &Option<String>,
         out: &mut Vec<DeclRef>,
     ) {
-        self.signature = true;
+        self.origin = DeclOrigin::Signature;
         self.push_generics(generics, cfg, out);
     }
 
@@ -1925,7 +1945,7 @@ impl<'a> DeclOwner<'a> {
                 slot,
                 root_fallback,
                 leading_colon,
-                signature: self.signature,
+                origin: self.origin,
                 file: self.file.clone(),
                 start: self.start,
             });
@@ -5125,7 +5145,7 @@ mod tests {
             slot: DeclSlot::Method,
             root_fallback: true,
             leading_colon: false,
-            signature: false,
+            origin: DeclOrigin::Item,
             file: PathBuf::new(),
             start: 0,
         };

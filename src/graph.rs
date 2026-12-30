@@ -181,6 +181,12 @@ pub struct Edge {
     /// 호출·참조 지점이 `unsafe {}` 블록 안에 있다 — 경계를 넘는 진입 간선.
     #[serde(default, rename = "unsafe", skip_serializing_if = "std::ops::Not::not")]
     pub unsafe_: bool,
+    /// 트레이트 선언이 이름만 붙인 간선(supertrait·제네릭 bound·연관 타입의 bound와 기본값)이다. 트레이트는 연관 상수
+    /// 초기식도 소유하는데 그쪽은 실행되는 코드라, 종류와 출발 정점만으로는 둘을 구분할 수 없다. 심볼 레벨 순환만
+    /// 이 간선을 뺀다 — `trait Node: AsRef<Tree<Self>>`와 `struct Tree<N: Node>`는 서로를 이름 붙일 뿐 재귀하는 코드가
+    /// 아니다. 심볼 레벨 문서에만 있고, 투영한 간선에는 없다.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub declaration: bool,
 }
 
 impl Edge {
@@ -193,6 +199,7 @@ impl Edge {
             tentative: false,
             cfg: None,
             unsafe_: false,
+            declaration: false,
         }
     }
 
@@ -205,6 +212,7 @@ impl Edge {
             tentative: true,
             cfg: None,
             unsafe_: false,
+            declaration: false,
         }
     }
 }
@@ -259,6 +267,10 @@ impl Document {
                 // b가 남는 항목이다. 확정 간선이 앞서도 추정 간선의 unsafe
                 // 위치 증거는 사라지면 안 된다 — view와 같은 병합 규칙이다.
                 b.unsafe_ |= a.unsafe_;
+                // 본문의 확정 간선이 하나라도 있으면 선언만의 간선이 아니다. 추정 간선은 그 증거가 못 된다.
+                if a.tentative == b.tentative {
+                    b.declaration &= a.declaration;
+                }
                 true
             } else {
                 false
@@ -499,6 +511,7 @@ impl Document {
                     tentative,
                     cfg,
                     unsafe_,
+                    declaration: false,
                 })
                 .collect(),
             limitations,
