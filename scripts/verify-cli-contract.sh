@@ -229,6 +229,9 @@ fi
 # 쓰고 64다. schema 사실의 usr는 전부 root로 받아져야 한다(0).
 check 0  "reach"                reach fixture_app::main
 check 0  "impact traversal"     impact --format language-traversal fixture_core::Used fixture_core::entry
+check 0  "reach agent"          reach --format agent fixture_app::main
+check 0  "impact agent"         impact --format agent fixture_core::Used
+check 64 "impact agent no roots" impact --format agent
 check 64 "reach root-not-found" reach fixture_app::main no_such::root
 check 64 "reach no roots"       reach
 check 64 "reach control char"   reach "$(printf 'a\007b')"

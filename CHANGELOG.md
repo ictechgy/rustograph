@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `reach`·`impact`에 `--format agent`를 더한다 — 같은 순회를 심볼당 한 줄(깊이·위치·이름·근거·소스 미리보기), 최대 20줄로 줄이고 나머지와 limitation은 개수로 적는다. 기본 출력은 그대로다.
+
 ## [0.8.1] - 2026-12-30
 
 같은 소스에서 dead·rules·cycles·deps·schema·routes 결과가 바뀐다. 선언 간선이 늘어 `rules --strict`와 `cycles --strict`가

@@ -3,6 +3,9 @@
 //! isthmus `trace`가 relation-use 사실의 `symbol.usr`와 핸들러·호출부 도달을 문자열 그대로 잇는다.
 //! 계열 규칙(pythograph·tsograph·cartograph)과 같은 종료 코드를 쓴다: 사용법 오류는 표준 출력을
 //! 비운 채 64, 그래프 정점이 아닌 root가 섞이면 나머지 root로 순회한 문서를 쓰고 64, 수확 실패는 2.
+//! `--format agent`는 같은 문서를 한 심볼당 한 줄로 줄인 텍스트다(`agent`).
+
+mod agent;
 
 use crate::cli_args::{self, Args};
 use crate::graph::{Document, Edge, Level, Vertex};
@@ -54,9 +57,17 @@ pub(crate) fn is_traversal_argv(args: &[String]) -> bool {
         || (args.first().is_some_and(|c| c == "impact")
             && (args
                 .windows(2)
-                .any(|w| w[0] == "--format" && w[1] == "language-traversal")
+                .any(|w| w[0] == "--format" && is_traversal_format(&w[1]))
                 // `=` 표기도 같은 요청이다 — 파싱이 실패해도 순회 명령의 64 계약을 따른다.
-                || args.iter().any(|a| a == "--format=language-traversal")))
+                || args
+                    .iter()
+                    .filter_map(|a| a.strip_prefix("--format="))
+                    .any(is_traversal_format)))
+}
+
+/// `impact`를 순회 명령으로 만드는 `--format` 값인가(`reach`는 항상 순회 명령이다).
+pub(crate) fn is_traversal_format(format: &str) -> bool {
+    matches!(format, "language-traversal" | "agent")
 }
 
 /// 순회 명령을 실행한다. 반환값은 종료 코드다.
@@ -74,7 +85,16 @@ pub(crate) fn cmd(
     let project = std::fs::canonicalize(a.get("dir").unwrap_or("."))
         .map_err(|e| Failure::Analysis(format!("cannot resolve --dir: {e}")))?;
     let document = build(&doc, &opts, &project, version);
-    write!(out, "{}", export::to_json(&document.body)).ok();
+    let text = if opts.agent {
+        let mut source = agent::SourceLines::new(&project);
+        // 저장 그래프의 줄 번호는 지금 소스와 어긋났을 수 있어 미리보기를 싣지 않는다.
+        agent::render(&document.body, |l| {
+            (!opts.snapshot).then(|| source.line(l)).flatten()
+        })
+    } else {
+        export::to_json(&document.body)
+    };
+    write!(out, "{text}").ok();
     Ok(if document.missing > 0 { EXIT_USAGE } else { 0 })
 }
 
@@ -88,6 +108,8 @@ struct Options {
     /// 문서를 `--graph` 저장 파일에서 읽는가 — 그러면 revision을 작업 트리가 아니라 문서의 기록에서 찾는다.
     snapshot: bool,
     generated_at: String,
+    /// `--format agent` — 문서 대신 압축 텍스트를 낸다.
+    agent: bool,
 }
 
 impl Options {
@@ -102,14 +124,15 @@ impl Options {
             return Err(Failure::Usage(format!("--{k} may be given only once")));
         }
         let format = a.get("format").unwrap_or("language-traversal");
-        if format != "language-traversal" {
+        if !is_traversal_format(format) {
             return Err(Failure::Usage(format!(
-                "--format {format} is not supported — traversal output is language-traversal"
+                "--format {format} is not supported — traversal output is language-traversal or agent"
             )));
         }
         let roots = collect_roots(a, stdin).map_err(Failure::Usage)?;
         Ok(Options {
             direction,
+            agent: format == "agent",
             roots,
             max_depth: depth_of(a).map_err(Failure::Usage)?,
             max_reached: bounded(a.get("max-reached"), traversal::MAX_REACHED, "max-reached")
@@ -992,6 +1015,9 @@ mod tests {
             "--format",
             "language-traversal"
         ])));
+        assert!(is_traversal_argv(&v(&["impact", "--format", "agent"])));
+        assert!(is_traversal_argv(&v(&["impact", "--format=agent"])));
+        assert!(!is_traversal_argv(&v(&["impact", "--format", "json"])));
         assert!(!is_traversal_argv(&v(&["impact", "x"])));
         assert!(!is_traversal_argv(&v(&[])));
     }

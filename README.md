@@ -145,11 +145,12 @@ rustograph impact --format language-traversal --roots-from calls.json
 # isthmus language-traversal v1 for `isthmus trace` (many roots, one pass)
 rustograph reach mycrate::api::list_users mycrate::api::create_user
 rustograph impact --format language-traversal --roots-from schema-facts.json
+rustograph impact --format agent mycrate::Type  # same traversal as compact text
 ```
 
 Exit codes: `0` ok · `1` strict violation/finding · `2` usage or analysis
 error. The traversal commands (`reach`, `impact --format
-language-traversal`) follow the isthmus family contract instead: `64` for a
+language-traversal|agent`) follow the isthmus family contract instead: `64` for a
 usage error (stdout stays empty) or when some roots are not graph vertices
 (the document is still written).
 
@@ -717,6 +718,21 @@ strings as `symbol.usr` in `schema`.
 - **root-not-found**: ids that are not graph vertices are listed without
   `symbol`, a `root-not-found:` limitation is added, and the command exits
   `64` after writing the document.
+
+`--format agent` (both commands) prints the same traversal as compact text for a
+coding agent's context instead of the document:
+
+```text
+[IMPACT] Type (src/lib.rs:9) | reached:23 | depth:3
+  d1 src/api.rs:40 list_users [direct] | pub fn list_users(db: &Db) -> Vec<Type> {
+  ... +3 more (re-run with --format language-traversal for full list)
+unknown: 4 repo-wide limitation(s) (see --format language-traversal)
+```
+
+It lists the nearest 20 symbols and counts the rest. A cut traversal adds
+`truncated:<reasons>` to the first line, and ids that are not graph vertices get
+a `not-found:` line. Source previews are omitted with `--graph`, whose line
+numbers may no longer match the files.
 
 isthmus accepts Rust `route-decl` and (since isthmus #133) `route-call`
 documents, so a workspace `trace` joins a reqwest client to an axum/actix-web
