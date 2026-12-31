@@ -1125,3 +1125,153 @@ fn only_runs_that_read_a_revision_from_the_work_tree_run_git() {
     let _ = std::fs::remove_dir_all(&repo);
     let _ = std::fs::remove_dir_all(&kit.dir);
 }
+
+#[test]
+fn agent_format_condenses_the_same_traversal() {
+    let dir = fixture().display().to_string();
+    for (command, label, root) in [
+        ("impact", "[IMPACT]", "fixture_core::Used"),
+        ("reach", "[REACH]", "fixture_app::main"),
+    ] {
+        let args = |format: &'static str| [command, "--dir", &dir, "--format", format, root];
+        let (code, text, err) = run(&args("agent"));
+        assert_eq!(code, 0, "stderr: {err}");
+        let (_, full, _) = run(&args("language-traversal"));
+        let d = json(&full);
+        let reached = d["reached"].as_array().unwrap();
+        let depth = reached.iter().filter_map(|r| r["depth"].as_u64()).max();
+        let shown = reached.len().min(20);
+        let omitted = reached.len() - shown;
+        // impact는 상한 안, reach는 상한을 넘는 경우를 맡는다.
+        assert_eq!(omitted > 0, command == "reach", "{full}");
+
+        let lines: Vec<&str> = text.lines().collect();
+        // 머리줄 + 심볼 줄 + (넘칠 때만) 생략 줄 + limitation 줄.
+        let extra = usize::from(omitted > 0);
+        assert_eq!(lines.len(), 1 + shown + extra + 1, "{text}");
+        assert!(lines[0].starts_with(label), "{text}");
+        assert!(
+            lines[0].ends_with(&format!(
+                "| reached:{} | depth:{}",
+                reached.len(),
+                depth.unwrap()
+            )),
+            "{text}"
+        );
+        for (line, r) in lines[1..=shown].iter().zip(reached) {
+            let place = r["symbol"]["location"]["path"].as_str().unwrap();
+            assert!(
+                line.starts_with(&format!("  d{} {place}", r["depth"])),
+                "{line}"
+            );
+            assert!(
+                line.contains(&format!(" [{}]", r["evidence"].as_str().unwrap())),
+                "{line}"
+            );
+        }
+        if omitted > 0 {
+            assert_eq!(
+                lines[21],
+                format!(
+                    "  ... +{omitted} more (re-run with --format language-traversal for full list)"
+                )
+            );
+        }
+        assert_eq!(
+            lines[lines.len() - 1],
+            format!(
+                "unknown: {} repo-wide limitation(s) (see --format language-traversal)",
+                d["limitations"].as_array().unwrap().len()
+            )
+        );
+        assert!(text.len() * 3 < full.len());
+    }
+}
+
+#[test]
+fn agent_format_previews_harvested_source_but_not_a_snapshot() {
+    let dir = fixture().display().to_string();
+    let (_, text, _) = run(&[
+        "reach",
+        "--dir",
+        &dir,
+        "--format",
+        "agent",
+        "fixture_app::main",
+    ]);
+    let preview = "  d1 fixture_app/src/extra.rs:1 run [direct] | pub fn run() {";
+    assert!(text.lines().any(|l| l.starts_with(preview)), "{text}");
+
+    let graph = temp_dir("agent").join("graph.json");
+    let graph = graph.to_str().unwrap();
+    let (code, _, err) = run(&["graph", "--level", "symbol", "--dir", &dir, "--out", graph]);
+    assert_eq!(code, 0, "{err}");
+    let (code, text, err) = run(&[
+        "reach",
+        "--dir",
+        &dir,
+        "--graph",
+        graph,
+        "--format",
+        "agent",
+        "fixture_app::main",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        text.lines()
+            .any(|l| l == "  d1 fixture_app/src/extra.rs:1 run [direct]"),
+        "{text}"
+    );
+}
+
+#[test]
+fn agent_format_keeps_the_traversal_exit_codes() {
+    let dir = fixture().display().to_string();
+    let (code, out, err) = run(&[
+        "impact",
+        "--dir",
+        &dir,
+        "--format",
+        "agent",
+        "fixture_core::Used",
+        "no_such::root",
+    ]);
+    assert_eq!(code, 64);
+    assert!(err.contains("root-not-found"), "{err}");
+    assert!(out.contains(" | truncated:root-not-found\n"), "{out}");
+    assert!(out.contains("\nnot-found: no_such::root\n"), "{out}");
+
+    for args in [
+        &["impact", "--format", "agent"][..],
+        &["impact", "--format", "agent", "x", "--max", "3"][..],
+        &["impact", "--format", "agent", "x", "--bogus"][..],
+    ] {
+        let (code, out, _) = run(&[args, &["--dir", &dir]].concat());
+        assert_eq!((code, out.as_str()), (64, ""), "{args:?}");
+    }
+}
+
+/// `--format agent`는 골랐을 때만 나온다 — `--format` 없는 두 명령의 출력은 그대로다.
+#[test]
+fn default_formats_are_unchanged() {
+    let dir = fixture().display().to_string();
+    let at = "2026-09-30T00:00:00Z";
+    let reach = [
+        "reach",
+        "--dir",
+        &dir,
+        "--generated-at",
+        at,
+        "fixture_app::main",
+    ];
+    let (code, default, _) = run(&reach);
+    let (_, explicit, _) = run(&[&reach[..], &["--format", "language-traversal"]].concat());
+    assert_eq!((code, &default), (0, &explicit));
+
+    let (code, report, _) = run(&["impact", "--dir", &dir, "fixture_core::Used"]);
+    assert_eq!(code, 0);
+    let report = json(&report);
+    assert_eq!(report["id"], "fixture_core::Used");
+    assert!(report["impacted"].is_array());
+    assert!(report.get("format").is_none());
+}

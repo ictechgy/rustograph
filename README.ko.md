@@ -89,6 +89,7 @@ rustograph routes --role server --out routes.json  # isthmus http route-decl(axu
 rustograph routes --role client --wrappers http-wrappers.json --out calls.json  # route-call(reqwest·ureq)
 rustograph reach mycrate::api::list_users          # isthmus language-traversal(정방향)
 rustograph impact --format language-traversal --roots-from schema-facts.json  # 역방향
+rustograph impact --format agent mycrate::Type     # 같은 순회를 심볼당 한 줄로 압축
 ```
 
 `#[cfg]` 조건은 메타데이터로 그래프에 실립니다 — 정점의 `cfg`는 자기
@@ -142,7 +143,7 @@ rustograph impact --format language-traversal --roots-from schema-facts.json  # 
 않습니다. `--no-cache`로 끌 수 있습니다.
 
 종료 코드: `0` 정상 · `1` strict 위반/발견 · `2` 사용법/분석 오류.
-순회 명령(`reach`, `impact --format language-traversal`)은 isthmus 계열
+순회 명령(`reach`, `impact --format language-traversal|agent`)은 isthmus 계열
 계약을 따릅니다 — 사용법 오류는 표준 출력을 비운 채 `64`, 그래프 정점이
 아닌 root가 섞이면 문서를 쓴 뒤 `64`입니다.
 
@@ -330,6 +331,9 @@ isthmus [`language-traversal` v1](https://github.com/ictechgy/isthmus/blob/main/
   있으면 다음 실행의 트리가 바뀐 것으로 보입니다.
 - 그래프 정점이 아닌 root는 `symbol` 없이 싣고 `root-not-found:` limitation을
   더한 문서를 쓴 뒤 64로 끝납니다.
+- `--format agent`(두 명령 모두)는 같은 순회를 심볼당 한 줄(깊이·위치·이름·근거·소스
+  미리보기)로 줄인 텍스트입니다. 가까운 순서로 20개까지 싣고 나머지와 limitation은 개수로
+  적습니다. `--graph`면 줄 번호가 지금 소스와 어긋났을 수 있어 미리보기를 싣지 않습니다.
 
 isthmus는 Rust `route-decl`과(isthmus #133부터) `route-call` 문서를 받아,
 workspace `trace`가 reqwest 클라이언트를 axum·actix-web 핸들러와 잇고

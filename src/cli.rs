@@ -32,7 +32,8 @@ usage:
                            [--depth N] [--max N]
   rustograph reach ID... [--roots-from FILE|-] [--max-depth N] [--max-reached N]
                    [--revision REV] [--generated-at TIMESTAMP]
-  rustograph impact --format language-traversal ID... (same options as reach)
+                   [--format language-traversal|agent]
+  rustograph impact --format language-traversal|agent ID... (same options as reach)
   rustograph paths FROM TO [--max N] [--budget N]
   rustograph search QUERY [--max N]
   rustograph mcp [--dir DIR] [--graph FILE] [--config FILE] [--root ID] [--deps]
@@ -64,6 +65,8 @@ is a usage error (exit 2) instead of being clipped.
 reach / impact --format language-traversal emit an isthmus language-traversal
 v1 document (dependencies / dependents) for many roots in one pass; ids that
 are not graph vertices are listed without symbol and the command exits 64.
+--format agent prints the same traversal as compact text: one line per symbol,
+at most 20, with the rest and the limitations only counted.
 
 exit codes: 0 ok · 1 strict violation found · 2 usage/analysis error
   (traversal output: 64 usage error with empty stdout, or root-not-found)";
@@ -147,7 +150,7 @@ fn run_inner(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Resul
         "rules" => cmd_rules(&a, out),
         "deps" => cmd_deps(&a, out),
         "query" => cmd_query(&a, out, false),
-        "impact" if a.get("format") == Some("language-traversal") => {
+        "impact" if a.get("format").is_some_and(reach::is_traversal_format) => {
             cmd_traversal(&a, traversal::Direction::Dependents, out, err)
         }
         "impact" => cmd_query(&a, out, true),
@@ -166,7 +169,7 @@ fn run_inner(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Resul
     }
 }
 
-/// `reach`·`impact --format language-traversal` — 순회 문서를 낸다.
+/// `reach`·`impact --format language-traversal|agent` — 순회 문서나 그 압축 텍스트를 낸다.
 /// 사용법 오류는 표준 출력을 비운 채 64, 수확 실패는 2다.
 fn cmd_traversal(
     a: &Args,
@@ -826,12 +829,12 @@ fn cmd_change(a: &Args, out: &mut dyn Write) -> Result<i32, String> {
 }
 
 fn cmd_query(a: &Args, out: &mut dyn Write, reverse: bool) -> Result<i32, String> {
-    // impact의 --format은 순회 문서(language-traversal)를 고르는 값 하나뿐이다 — 그 값은 run_inner가
+    // impact의 --format은 순회 출력(language-traversal·agent)을 고르는 값뿐이다 — 그 값은 run_inner가
     // 순회 명령으로 보냈으니, 여기 온 --format은 보고서에 적용되지 않는다.
     if let (true, Some(f)) = (reverse, a.get("format")) {
         return Err(format!(
             "impact --format {f} is not supported; impact prints its JSON report without --format, \
-             or a traversal document with --format language-traversal"
+             or a traversal with --format language-traversal or --format agent"
         ));
     }
     cli_args::reject_unused(a, &[cli_args::DOCUMENT_FLAGS, &["depth", "max"]], 1)?;
