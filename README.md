@@ -41,11 +41,11 @@ over it, with a deterministic JSON contract meant for coding agents:
 ```bash
 brew install ictechgy/tap/rustograph
 # or
-cargo install --locked --git https://github.com/ictechgy/rustograph --tag v0.8.1 rustograph
+cargo install --locked --git https://github.com/ictechgy/rustograph --tag v0.9.0 rustograph
 ```
 
 The source-install command is pinned to the
-[v0.8.1 release](https://github.com/ictechgy/rustograph/releases/tag/v0.8.1)
+[v0.9.0 release](https://github.com/ictechgy/rustograph/releases/tag/v0.9.0)
 and its committed dependency lockfile. Homebrew availability follows the tap
 formula separately; this GitHub release does not establish crates.io publication.
 
