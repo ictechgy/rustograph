@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+## [0.10.0] - 2027-01-02
+
+### Changed
+
+- Align `rustograph mcp` to the 9-tool common MCP v1 standard: 4-version negotiation, canonical short tool names (`rustograph_*` kept as callable aliases), 1 MiB frame limit (`-32700`), batch rejection (`-32600`), and dual `structuredContent` output.
+
 ## [0.9.0] - 2027-01-01
 
 ### Added

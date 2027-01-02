@@ -74,8 +74,8 @@ With rustograph on your `PATH`, isthmus runs it for directories with a `Cargo.to
 | Method | Command |
 | --- | --- |
 | Homebrew, prebuilt (macOS, Linux) | `brew install ictechgy/tap/rustograph` |
-| Cargo, from source (Rust 1.96+) | `cargo install --locked --git https://github.com/ictechgy/rustograph --tag v0.9.0 rustograph` |
-| Release archive (macOS, Linux, Windows) | [Download **v0.9.0**](https://github.com/ictechgy/rustograph/releases/tag/v0.9.0) |
+| Cargo, from source (Rust 1.96+) | `cargo install --locked --git https://github.com/ictechgy/rustograph --tag v0.10.0 rustograph` |
+| Release archive (macOS, Linux, Windows) | [Download **v0.10.0**](https://github.com/ictechgy/rustograph/releases/tag/v0.10.0) |
 
 rustograph runs `cargo` and `rustc` to read the workspace, so both must be on your `PATH`. The Cargo command uses the dependency lockfile committed at that tag. The Homebrew tap is updated separately, so check `rustograph --version` after installing.
 
