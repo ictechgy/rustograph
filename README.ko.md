@@ -74,8 +74,8 @@ npx isthmus-cli try ./server ./web     # 클라이언트 호출이 모두 서버
 | 방법 | 명령 |
 | --- | --- |
 | Homebrew, 미리 빌드된 바이너리(macOS·Linux) | `brew install ictechgy/tap/rustograph` |
-| Cargo, 소스에서 빌드(Rust 1.96 이상) | `cargo install --locked --git https://github.com/ictechgy/rustograph --tag v0.9.0 rustograph` |
-| 릴리스 압축 파일(macOS·Linux·Windows) | [**v0.9.0** 내려받기](https://github.com/ictechgy/rustograph/releases/tag/v0.9.0) |
+| Cargo, 소스에서 빌드(Rust 1.96 이상) | `cargo install --locked --git https://github.com/ictechgy/rustograph --tag v0.10.0 rustograph` |
+| 릴리스 압축 파일(macOS·Linux·Windows) | [**v0.10.0** 내려받기](https://github.com/ictechgy/rustograph/releases/tag/v0.10.0) |
 
 rustograph는 워크스페이스를 읽을 때 `cargo`와 `rustc`를 실행하므로 둘 다 `PATH`에 있어야 합니다. Cargo 명령은 해당 태그에 커밋된 의존성 잠금 파일을 그대로 씁니다. Homebrew tap은 따로 갱신되니 설치한 뒤 `rustograph --version`으로 버전을 확인하세요.
 
