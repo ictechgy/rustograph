@@ -348,12 +348,12 @@ mcp_out="$(printf '%s\n' \
 	echo "FAIL mcp: exit $? " >&2
 	fails=$((fails+1))
 }
-echo "$mcp_out" | grep -q "rustograph_rules" || {
-	echo "FAIL mcp: tools/list missing rustograph_rules" >&2
+echo "$mcp_out" | grep -q '"name":"rules"' || {
+	echo "FAIL mcp: tools/list missing rules" >&2
 	fails=$((fails+1))
 }
-for tool in rustograph_paths rustograph_search rustograph_deps; do
-	echo "$mcp_out" | grep -q "$tool" || {
+for tool in path discover deps; do
+	echo "$mcp_out" | grep -q "\"name\":\"$tool\"" || {
 		echo "FAIL mcp: tools/list missing $tool" >&2
 		fails=$((fails+1))
 	}
@@ -367,8 +367,8 @@ big_out="$({
 	echo "FAIL mcp oversized line: exit $?" >&2
 	fails=$((fails+1))
 }
-if ! echo "$big_out" | grep -q '"code":-32600' || ! echo "$big_out" | grep -q '"id":2,"result"'; then
-	echo "FAIL mcp oversized line: expected a -32600 error and then the next ping answered" >&2
+if ! echo "$big_out" | grep -q '"code":-32700' || ! echo "$big_out" | grep -q '"id":2,"result"'; then
+	echo "FAIL mcp oversized line: expected a -32700 error and then the next ping answered" >&2
 	fails=$((fails+1))
 fi
 
