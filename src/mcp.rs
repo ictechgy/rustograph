@@ -124,13 +124,21 @@ fn end_request_line(
 
 /// 상한을 넘은 요청 줄에 대한 답 — 줄을 파싱하지 않았으니 id를 알 수 없어 null이다(JSON-RPC 2.0이
 /// Invalid Request에 정한 대로). 서버는 이 답을 쓰고 다음 줄을 계속 읽는다.
+/// 공통 MCP 규격 v1 지원 프로토콜 버전 목록(최신 우선)이다.
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
+
 fn oversized_request_error() -> Response {
     Response {
         jsonrpc: "2.0",
         id: serde_json::Value::Null,
         result: None,
         error: Some(RpcError {
-            code: -32600,
+            code: -32700,
             message: format!(
                 "request line exceeds the 1 MiB limit ({MAX_REQUEST_LINE_BYTES} bytes) and was \
                  discarded; send each request as one shorter line"
@@ -260,6 +268,18 @@ impl<'d> Server<'d> {
 
     /// 메시지 하나를 디스패치한다. 알림(id 없음)은 None을 돌려 응답을 생략한다.
     fn handle(&self, line: &str, protocol: &mut String) -> Option<Response> {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('[') && serde_json::from_str::<Vec<serde_json::Value>>(trimmed).is_ok() {
+            return Some(Response {
+                jsonrpc: "2.0",
+                id: serde_json::Value::Null,
+                result: None,
+                error: Some(RpcError {
+                    code: -32600,
+                    message: "batch requests are not supported".to_string(),
+                }),
+            });
+        }
         let req: Request = match serde_json::from_str(line) {
             Ok(r) => r,
             Err(e) => {
@@ -295,9 +315,46 @@ impl<'d> Server<'d> {
         };
         match req.method.as_str() {
             "initialize" => {
-                if let Some(p) = req.params.get("protocolVersion").and_then(|v| v.as_str()) {
-                    *protocol = p.to_string();
+                let Some(params_obj) = req.params.as_object() else {
+                    return reply(Err(RpcError {
+                        code: -32602,
+                        message: "initialize params must be an object".to_string(),
+                    }));
+                };
+                let Some(requested) = params_obj.get("protocolVersion").and_then(|v| v.as_str()) else {
+                    return reply(Err(RpcError {
+                        code: -32602,
+                        message: "initialize.params.protocolVersion must be a non-empty string".to_string(),
+                    }));
+                };
+                if requested.is_empty() {
+                    return reply(Err(RpcError {
+                        code: -32602,
+                        message: "initialize.params.protocolVersion must be a non-empty string".to_string(),
+                    }));
                 }
+                if let Some(caps) = params_obj.get("capabilities") {
+                    if !caps.is_object() {
+                        return reply(Err(RpcError {
+                            code: -32602,
+                            message: "initialize.params.capabilities must be an object".to_string(),
+                        }));
+                    }
+                }
+                if let Some(info) = params_obj.get("clientInfo") {
+                    if !info.is_object() {
+                        return reply(Err(RpcError {
+                            code: -32602,
+                            message: "initialize.params.clientInfo must be an object".to_string(),
+                        }));
+                    }
+                }
+                let negotiated = if SUPPORTED_PROTOCOL_VERSIONS.contains(&requested) {
+                    requested
+                } else {
+                    SUPPORTED_PROTOCOL_VERSIONS[0]
+                };
+                *protocol = negotiated.to_string();
                 reply(Ok(serde_json::json!({
                     "protocolVersion": protocol,
                     "capabilities": {"tools": {}},
@@ -331,9 +388,19 @@ impl<'d> Server<'d> {
     /// 도구 하나를 실행해 MCP 도구 결과를 만든다.
     fn call_tool(&self, name: &str, args: &serde_json::Value) -> serde_json::Value {
         match self.run_tool(name, args) {
-            Ok(text) => serde_json::json!({
-                "content": [{"type": "text", "text": text}],
-            }),
+            Ok(text) => {
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if parsed.is_object() {
+                        return serde_json::json!({
+                            "content": [{"type": "text", "text": text}],
+                            "structuredContent": parsed,
+                        });
+                    }
+                }
+                serde_json::json!({
+                    "content": [{"type": "text", "text": text}],
+                })
+            }
             Err(e) => serde_json::json!({
                 "content": [{"type": "text", "text": e}],
                 "isError": true,
@@ -346,18 +413,20 @@ impl<'d> Server<'d> {
         if !args.is_object() {
             return Err(format!("invalid arguments {args} — expected an object"));
         }
+        let stripped = name.strip_prefix("rustograph_").unwrap_or(name);
+        let canonical = match stripped {
+            "paths" => "path",
+            "search" => "discover",
+            other => other,
+        };
         if matches!(
-            name,
-            "rustograph_query"
-                | "rustograph_impact"
-                | "rustograph_paths"
-                | "rustograph_dead"
-                | "rustograph_rules"
+            canonical,
+            "query" | "impact" | "path" | "dead" | "rules"
         ) {
             self.doc.require_level(Level::Symbol)?;
         }
-        match name {
-            "rustograph_summary" => Ok(export::to_json(&serde_json::json!({
+        match canonical {
+            "summary" => Ok(export::to_json(&serde_json::json!({
                 "version": self.doc.version,
                 "level": self.doc.level,
                 "root": self.doc.root,
@@ -367,7 +436,7 @@ impl<'d> Server<'d> {
                 "edges": self.doc.edges.len(),
                 "limitations": self.doc.limitations,
             }))),
-            "rustograph_query" => {
+            "query" => {
                 let id = arg_str(args, "id")?.ok_or("query needs an \"id\" argument")?;
                 let id = self.require_id(id)?;
                 // depth 0은 CLI `--depth 0`과 같은 해석 함수로 "깊이 제한 없음"이다 — 보고에는 요청값을 싣는다.
@@ -378,7 +447,7 @@ impl<'d> Server<'d> {
                 r.depth = depth;
                 Ok(export::to_json(&r))
             }
-            "rustograph_change_impact" => {
+            "change_impact" => {
                 if self.snapshot {
                     return Err(
                         "change impact needs a source session; restart MCP without --graph".into(),
@@ -402,7 +471,7 @@ impl<'d> Server<'d> {
                     max: arg_usize(args, "max")?.unwrap_or(200),
                 })
             }
-            "rustograph_impact" => {
+            "impact" => {
                 let id = arg_str(args, "id")?.ok_or("impact needs an \"id\" argument")?;
                 let id = self.require_id(id)?;
                 // 기본 깊이는 0(깊이 제한 없음)이다 — query와 같은 해석 함수를 지나고 보고에는 요청값을 싣는다.
@@ -413,7 +482,7 @@ impl<'d> Server<'d> {
                 r.depth = depth;
                 Ok(export::to_json(&r))
             }
-            "rustograph_paths" => {
+            "path" => {
                 let from = arg_str(args, "from")?.ok_or("paths needs \"from\" and \"to\"")?;
                 let to = arg_str(args, "to")?.ok_or("paths needs \"from\" and \"to\"")?;
                 let from = self.require_id(from)?;
@@ -423,15 +492,15 @@ impl<'d> Server<'d> {
                 cli_args::check_paths_limits(cli_args::ArgSpelling::ToolArgument, max, budget)?;
                 Ok(export::to_json(&self.index.paths(&from, &to, max, budget)))
             }
-            "rustograph_search" => {
+            "discover" => {
                 let q = arg_str(args, "q")?.ok_or("search needs a \"q\" argument")?;
                 let max = arg_usize(args, "max")?.unwrap_or(20);
                 cli_args::check_search_limit(cli_args::ArgSpelling::ToolArgument, max)?;
                 Ok(export::to_json(&analysis::search(self.doc, q, max)))
             }
             // 첫 호출에 한 번 만들어 메모한다(오류도 세션 내내 같다).
-            "rustograph_deps" => self.deps_report.get_or_init(|| self.deps_json()).clone(),
-            "rustograph_cycles" => {
+            "deps" => self.deps_report.get_or_init(|| self.deps_json()).clone(),
+            "cycles" => {
                 let level = match arg_str(args, "level")? {
                     Some(l) => Level::parse(l)
                         .ok_or_else(|| format!("unknown level {l} (crate|module|type|symbol)"))?,
@@ -439,7 +508,7 @@ impl<'d> Server<'d> {
                 };
                 self.cycles_report(level)
             }
-            "rustograph_dead" => {
+            "dead" => {
                 // 문서 루트에 retainPublic·추가 루트를 얹은 루트 목록으로 판정한다 —
                 // 도구 호출이 서빙하는 스냅샷 자체를 흔들면 안 되고, 루트만 바꾼
                 // 문서 사본도 만들지 않는다.
@@ -475,7 +544,7 @@ impl<'d> Server<'d> {
                 }
                 Ok(export::to_json(&out))
             }
-            "rustograph_rules" => {
+            "rules" => {
                 let Some(cfg_path) = &self.cfg_path else {
                     return Err("no .rustograph.yml found — pass --config".to_string());
                 };
@@ -579,12 +648,12 @@ fn tool_list() -> serde_json::Value {
     let (max_paths, max_budget) = (cli_args::MAX_PATHS, cli_args::MAX_PATH_BUDGET);
     serde_json::json!([
         {
-            "name": "rustograph_summary",
+            "name": "summary",
             "description": "Document metadata: level, root, vertex/edge counts, measured limitations",
             "inputSchema": {"type": "object", "properties": {}},
         },
         {
-            "name": "rustograph_query",
+            "name": "query",
             "description": "Bidirectional neighbors of a vertex: what it depends on and what depends on it",
             "inputSchema": {
                 "type": "object",
@@ -597,7 +666,7 @@ fn tool_list() -> serde_json::Value {
             },
         },
         {
-            "name": "rustograph_impact",
+            "name": "impact",
             "description": "Current-snapshot reverse dependencies for review; static candidates do not predict failures. Use rustograph_change_impact for Git patches.",
             "inputSchema": {
                 "type": "object",
@@ -610,7 +679,7 @@ fn tool_list() -> serde_json::Value {
             },
         },
         {
-            "name": "rustograph_cycles",
+            "name": "cycles",
             "description": "Dependency cycles at a level (default: the document's level)",
             "inputSchema": {
                 "type": "object",
@@ -620,7 +689,7 @@ fn tool_list() -> serde_json::Value {
             },
         },
         {
-            "name": "rustograph_dead",
+            "name": "dead",
             "description": "Symbols unreachable from retention roots — graph facts, not delete verdicts",
             "inputSchema": {
                 "type": "object",
@@ -632,7 +701,7 @@ fn tool_list() -> serde_json::Value {
             },
         },
         {
-            "name": "rustograph_paths",
+            "name": "path",
             "description": "Shortest-first dependency paths between two vertices (bounded BFS)",
             "inputSchema": {
                 "type": "object",
@@ -646,7 +715,7 @@ fn tool_list() -> serde_json::Value {
             },
         },
         {
-            "name": "rustograph_change_impact",
+            "name": "change_impact",
             "description": "Fresh independent before/after Git source captures; retains deleted callers, file-wide seed precision, content freshness and bounded review paths. This explicitly refreshes source instead of using the session snapshot.",
             "inputSchema": {
                 "type": "object",
@@ -661,7 +730,7 @@ fn tool_list() -> serde_json::Value {
             }
         },
         {
-            "name": "rustograph_search",
+            "name": "discover",
             "description": "Find vertices by ID — exact first, then suffix, then substring. Use before query/impact when unsure of an ID",
             "inputSchema": {
                 "type": "object",
@@ -673,12 +742,12 @@ fn tool_list() -> serde_json::Value {
             },
         },
         {
-            "name": "rustograph_deps",
+            "name": "deps",
             "description": "Cargo dependency report: unused declared deps and duplicate versions, from the tool's own harvest of the --dir workspace (with --graph, only when that is the workspace the snapshot was harvested from)",
             "inputSchema": {"type": "object", "properties": {}},
         },
         {
-            "name": "rustograph_rules",
+            "name": "rules",
             "description": "Check layer rules from .rustograph.yml; returns violations and unmapped vertices. A rules file with an unknown key, a rule keyed by a component that components does not define, or no component is an error, and so is a baseline: path that leaves the --dir directory",
             "inputSchema": {"type": "object", "properties": {}},
         },
@@ -829,7 +898,7 @@ mod tests {
     /// 상한을 넘은 줄의 답 — id를 알 수 없어 null인 -32600(Invalid Request)이고 원인·해결이 담긴다.
     fn assert_oversized_answer(r: &serde_json::Value) {
         assert_eq!(r["id"], serde_json::Value::Null, "{r}");
-        assert_eq!(r["error"]["code"], -32600, "{r}");
+        assert_eq!(r["error"]["code"], -32700, "{r}");
         let message = r["error"]["message"].as_str().unwrap();
         assert!(message.contains("1 MiB"), "{message}");
         assert_eq!(r.get("result"), None, "{r}");
@@ -1562,13 +1631,13 @@ mod tests {
             t["inputSchema"]["properties"][field]["maximum"].clone()
         };
         for (tool, field, limit) in [
-            ("rustograph_query", "max", 10_000),
-            ("rustograph_query", "depth", 64),
-            ("rustograph_impact", "max", 10_000),
-            ("rustograph_impact", "depth", 64),
-            ("rustograph_search", "max", 10_000),
-            ("rustograph_paths", "max", 1_024),
-            ("rustograph_paths", "budget", 1_000_000),
+            ("query", "max", 10_000),
+            ("query", "depth", 64),
+            ("impact", "max", 10_000),
+            ("impact", "depth", 64),
+            ("discover", "max", 10_000),
+            ("path", "max", 1_024),
+            ("path", "budget", 1_000_000),
         ] {
             assert_eq!(maximum(tool, field), limit, "{tool}.{field}");
         }
