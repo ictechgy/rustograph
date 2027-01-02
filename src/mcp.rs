@@ -125,12 +125,8 @@ fn end_request_line(
 /// 상한을 넘은 요청 줄에 대한 답 — 줄을 파싱하지 않았으니 id를 알 수 없어 null이다(JSON-RPC 2.0이
 /// Invalid Request에 정한 대로). 서버는 이 답을 쓰고 다음 줄을 계속 읽는다.
 /// 공통 MCP 규격 v1 지원 프로토콜 버전 목록(최신 우선)이다.
-const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
-    "2025-11-25",
-    "2025-06-18",
-    "2025-03-26",
-    "2024-11-05",
-];
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
+    &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 fn oversized_request_error() -> Response {
     Response {
@@ -269,7 +265,9 @@ impl<'d> Server<'d> {
     /// 메시지 하나를 디스패치한다. 알림(id 없음)은 None을 돌려 응답을 생략한다.
     fn handle(&self, line: &str, protocol: &mut String) -> Option<Response> {
         let trimmed = line.trim_start();
-        if trimmed.starts_with('[') && serde_json::from_str::<Vec<serde_json::Value>>(trimmed).is_ok() {
+        if trimmed.starts_with('[')
+            && serde_json::from_str::<Vec<serde_json::Value>>(trimmed).is_ok()
+        {
             return Some(Response {
                 jsonrpc: "2.0",
                 id: serde_json::Value::Null,
@@ -321,16 +319,19 @@ impl<'d> Server<'d> {
                         message: "initialize params must be an object".to_string(),
                     }));
                 };
-                let Some(requested) = params_obj.get("protocolVersion").and_then(|v| v.as_str()) else {
+                let Some(requested) = params_obj.get("protocolVersion").and_then(|v| v.as_str())
+                else {
                     return reply(Err(RpcError {
                         code: -32602,
-                        message: "initialize.params.protocolVersion must be a non-empty string".to_string(),
+                        message: "initialize.params.protocolVersion must be a non-empty string"
+                            .to_string(),
                     }));
                 };
                 if requested.is_empty() {
                     return reply(Err(RpcError {
                         code: -32602,
-                        message: "initialize.params.protocolVersion must be a non-empty string".to_string(),
+                        message: "initialize.params.protocolVersion must be a non-empty string"
+                            .to_string(),
                     }));
                 }
                 if let Some(caps) = params_obj.get("capabilities") {
@@ -419,10 +420,7 @@ impl<'d> Server<'d> {
             "search" => "discover",
             other => other,
         };
-        if matches!(
-            canonical,
-            "query" | "impact" | "path" | "dead" | "rules"
-        ) {
+        if matches!(canonical, "query" | "impact" | "path" | "dead" | "rules") {
             self.doc.require_level(Level::Symbol)?;
         }
         match canonical {
